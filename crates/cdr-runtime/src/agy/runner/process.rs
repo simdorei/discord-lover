@@ -14,9 +14,11 @@ pub(in crate::agy) fn launch_piped(
     args: &[String],
     cwd: &Path,
 ) -> Result<(Child, Writer, Reader, Reader)> {
-    let (exe, args) = if exe
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("ps1"))
+    // Test stubs are PowerShell scripts; production launches native executables only.
+    let (exe, args) = if cfg!(test)
+        && exe
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("ps1"))
     {
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
         let shell = Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");

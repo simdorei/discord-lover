@@ -52,10 +52,11 @@ mod persistent {
         time::Duration,
     };
 
-    /// Minimal ACP stdio stub: logs every received line; a prompt of `hang`
-    /// answers only after `session/cancel`; `perm` asks permission mid-turn;
-    /// `big` streams past the output limit; `__EXIT__` lets one variant exit
-    /// after its first prompt.
+    /// Minimal ACP stdio stub: logs every received line; `session/new` hands
+    /// out `acp-conv-1`, `acp-conv-2`, ...; a prompt of `hang` answers only
+    /// after `session/cancel`; `wedge` never answers; `hold` answers on the
+    /// next `session/resume`; `perm` asks permission mid-turn; `big` streams
+    /// past the output limit; `__EXIT__` lets one variant exit after its first prompt.
     const STUB: &str = r#"
 $log = Join-Path $PSScriptRoot 'acp.log'
 function Log($text) {
@@ -65,21 +66,36 @@ function Log($text) {
   $f.Write($b, 0, $b.Length)
   $f.Close()
 }
-$u = '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-conv-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"'
+function Chunk($sid, $text) {
+  [Console]::Out.WriteLine('{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"' + $sid + '","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"' + $text + '"}}}}')
+}
+$count = 0
 $hang = $null
+$hold = $null
 while ($true) {
   $line = [Console]::In.ReadLine()
   if ($null -eq $line) { break }
   Log $line
   $m = $line | ConvertFrom-Json
   $head = '{"jsonrpc":"2.0","id":' + $m.id + ','
+  $sid = $m.params.sessionId
   switch ($m.method) {
     'initialize' { [Console]::Out.WriteLine($head + '"result":{"protocolVersion":1}}') }
-    'session/new' { [Console]::Out.WriteLine($head + '"result":{"sessionId":"acp-conv-1"}}') }
-    'session/resume' { [Console]::Out.WriteLine($head + '"result":{}}') }
+    'session/new' {
+      $count++
+      [Console]::Out.WriteLine($head + '"result":{"sessionId":"acp-conv-' + $count + '"}}')
+    }
+    'session/resume' {
+      [Console]::Out.WriteLine($head + '"result":{}}')
+      if ($null -ne $hold) {
+        Chunk $hold[1] ('held pid=' + $PID)
+        [Console]::Out.WriteLine($hold[0] + '"result":{"stopReason":"end_turn"}}')
+        $hold = $null
+      }
+    }
     'session/cancel' {
       if ($null -ne $hang) {
-        [Console]::Out.WriteLine($u + 'late"}}}}')
+        Chunk $sid 'late'
         [Console]::Out.WriteLine($hang + '"result":{"stopReason":"cancelled"}}')
         $hang = $null
       }
@@ -87,23 +103,25 @@ while ($true) {
     'session/prompt' {
       $text = $m.params.prompt[0].text
       if ($text -eq 'hang') { $hang = $head; break }
+      if ($text -eq 'wedge') { break }
+      if ($text -eq 'hold') { $hold = @($head, $sid); break }
       if ($text -eq 'big') {
         $big = 'x' * 400000
-        1..3 | ForEach-Object { [Console]::Out.WriteLine($u + $big + '"}}}}') }
+        1..3 | ForEach-Object { Chunk $sid $big }
         [Console]::Out.WriteLine($head + '"result":{"stopReason":"end_turn"}}')
         break
       }
       if ($text -eq 'perm') {
-        [Console]::Out.WriteLine('{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"acp-conv-1","options":[{"optionId":"no","kind":"reject_once"},{"optionId":"yes","kind":"allow_once"}]}}')
+        [Console]::Out.WriteLine('{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"' + $sid + '","options":[{"optionId":"no","kind":"reject_once"},{"optionId":"yes","kind":"allow_once"}]}}')
         $reply = [Console]::In.ReadLine()
         Log $reply
         $verdict = if ($reply -match '"optionId":"yes"') { 'approved' } elseif ($reply -match '-32000') { 'denied' } else { 'unexpected' }
-        [Console]::Out.WriteLine($u + $verdict + ' pid=' + $PID + '"}}}}')
+        Chunk $sid ($verdict + ' pid=' + $PID)
         [Console]::Out.WriteLine($head + '"result":{"stopReason":"end_turn"}}')
         break
       }
-      [Console]::Out.WriteLine($u + '\uccab "}}}}')
-      [Console]::Out.WriteLine($u + '\ub2f5\ubcc0 pid=' + $PID + '"}}}}')
+      Chunk $sid '\uccab '
+      Chunk $sid ('\ub2f5\ubcc0 pid=' + $PID)
       [Console]::Out.WriteLine($head + '"result":{"stopReason":"end_turn"}}')
       __EXIT__
     }
@@ -292,6 +310,101 @@ while ($true) {
             1,
             "{log}"
         );
+        processes.cleanup_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wedged_cancel_isolates_sibling_session_and_retires_server_only_when_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = config(stub(temp.path(), false), temp.path());
+        let processes = Processes::default();
+        let spawn = |prompt: &'static str,
+                     conversation: Option<&'static str>,
+                     stop: watch::Receiver<bool>| {
+            let (config, processes) = (config.clone(), processes.clone());
+            let cwd = temp.path().to_path_buf();
+            tokio::spawn(async move {
+                execute(
+                    &config,
+                    prompt,
+                    conversation,
+                    &cwd,
+                    stop,
+                    &processes,
+                    |_| std::future::ready(Ok(())),
+                )
+                .await
+            })
+        };
+        let (stop_first, stop) = watch::channel(false);
+        let wedged = spawn("wedge", None, stop);
+        wait_for_log(temp.path(), r#""text":"wedge""#).await;
+        let (_keep, stop) = watch::channel(false);
+        let held = spawn("hold", None, stop);
+        wait_for_log(temp.path(), r#""text":"hold""#).await;
+        // acp-conv-1 never answers its cancel; acp-conv-2 is still mid-turn.
+        stop_first.send(true).unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), wedged)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome, Err(AgyError::Stopped)), "{outcome:?}");
+        // The cancelled session is forgotten, so this turn resumes it, which releases acp-conv-2.
+        let (_sender, stop) = watch::channel(false);
+        let resumed = execute(
+            &config,
+            "again",
+            Some("acp-conv-1"),
+            temp.path(),
+            stop,
+            &processes,
+            |_| std::future::ready(Ok(())),
+        )
+        .await
+        .unwrap();
+        let sibling = tokio::time::timeout(Duration::from_secs(5), held)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(sibling.starts_with("held pid="), "{sibling}");
+        assert_eq!(
+            pid(&sibling),
+            pid(&resumed),
+            "both sessions share one server"
+        );
+        let text = log(temp.path());
+        assert_eq!(
+            text.matches(r#""method":"initialize""#).count(),
+            1,
+            "{text}"
+        );
+        assert!(text.contains(r#""method":"session/resume""#), "{text}");
+        let server = pid(&resumed);
+        assert!(alive(server));
+        // Alone, a wedged turn retires the server so the next turn starts clean.
+        let (stop_alone, stop) = watch::channel(false);
+        let alone = spawn("wedge", Some("acp-conv-1"), stop);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while log(temp.path()).matches(r#""text":"wedge""#).count() < 2 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        stop_alone.send(true).unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), alone)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome, Err(AgyError::Stopped)), "{outcome:?}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while alive(server) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("a wedged server with no sibling turns must be killed");
         processes.cleanup_all().await.unwrap();
     }
 

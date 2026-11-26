@@ -7,13 +7,19 @@ pub(super) enum Activation {
     Blocked(Phase, String),
     Prepared(PreparedAgy, u64),
 }
+#[derive(Debug)]
 pub(in crate::agy) enum Evidence {
     Unverified(String),
     Missing,
     Verified { cutoff: u64 },
 }
 pub(in crate::agy) trait Probe: Send + Sync {
-    fn check<'a>(&'a self, config: &'a AgyConfig) -> ProbeFuture<'a>;
+    /// Must return `Err(AgyError::Stopped)` promptly, with nothing left running, once `cancel` is set.
+    fn check<'a>(
+        &'a self,
+        config: &'a AgyConfig,
+        cancel: &'a std::sync::atomic::AtomicBool,
+    ) -> ProbeFuture<'a>;
 }
 const UNVERIFIED: &str = "CLI의 안전한 인증 조회와 입력 시작 경계가 아직 실증되지 않았습니다. 로그인 종료·버전 출력만으로 활성화하지 않습니다.";
 /// Discord snowflake for the current instant: messages newer than this were sent after activation.
@@ -36,7 +42,11 @@ pub(in crate::agy) fn discord_snowflake_now() -> u64 {
 /// Proves the CLI speaks ACP and holds a usable login via `initialize` + read-only `session/list`.
 pub(in crate::agy) struct AcpProbe;
 impl Probe for AcpProbe {
-    fn check<'a>(&'a self, config: &'a AgyConfig) -> ProbeFuture<'a> {
+    fn check<'a>(
+        &'a self,
+        config: &'a AgyConfig,
+        cancel: &'a std::sync::atomic::AtomicBool,
+    ) -> ProbeFuture<'a> {
         Box::pin(async move {
             let cwd = config
                 .projects
@@ -49,12 +59,17 @@ impl Probe for AcpProbe {
             )?;
             // Diagnostics may contain credentials: drain them unread to avoid pipe deadlock.
             tokio::spawn(async move { tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await });
-            let evidence = tokio::time::timeout(
-                std::time::Duration::from_secs(15),
-                acp_handshake(stdin, stdout),
-            )
-            .await
-            .unwrap_or_else(|_| Evidence::Unverified(UNVERIFIED.into()));
+            let stopped = async {
+                while !cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            };
+            let evidence = tokio::select! {
+                biased;
+                () = stopped => Err(AgyError::Stopped),
+                evidence = acp_handshake(stdin, stdout) => evidence,
+            };
+            // Every outcome, including cancellation, reaps the probe tree first.
             let _ = child.kill();
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
             while !child.terminate_tree_now().unwrap_or(false) {
@@ -63,14 +78,20 @@ impl Probe for AcpProbe {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-            Ok(evidence)
+            evidence
         })
     }
 }
+/// Before `initialize` succeeds any failure only means "not proven"; once the
+/// binary has proven it is an ACP server, a broken `session/list` is a protocol fault.
+#[allow(
+    clippy::too_many_lines,
+    reason = "two-step initialize + session/list handshake keeps pre/post-init fault boundary explicit"
+)]
 async fn acp_handshake(
     mut stdin: crate::agy::runner::process::Writer,
     stdout: crate::agy::runner::process::Reader,
-) -> Evidence {
+) -> Result<Evidence> {
     use tokio::io::AsyncWriteExt;
     async fn send(
         stdin: &mut crate::agy::runner::process::Writer,
@@ -79,16 +100,35 @@ async fn acp_handshake(
         stdin.write_all(line.as_bytes()).await?;
         stdin.flush().await
     }
-    let unverified = || Evidence::Unverified(UNVERIFIED.into());
+    let fail = |initialized: bool, reason: &str| {
+        if initialized {
+            Err(AgyError::Protocol(format!(
+                "AGY ACP session/list failed after initialize: {reason}"
+            )))
+        } else {
+            Ok(Evidence::Unverified(UNVERIFIED.into()))
+        }
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
     let mut stdout = tokio::io::BufReader::new(stdout);
     let mut buffer = Vec::new();
     if send(&mut stdin, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}\n").await.is_err() {
-        return unverified();
+        return fail(false, "write failed");
     }
     let mut initialized = false;
-    // Non-JSON log lines and server notifications/requests are skipped;
-    // EOF, oversized lines or read errors mean unverified.
-    while let Ok(Some(line)) = crate::agy::runner::bounded_line(&mut stdout, &mut buffer).await {
+    // Non-JSON log lines and server notifications/requests are skipped.
+    loop {
+        let line = match tokio::time::timeout_at(
+            deadline,
+            crate::agy::runner::bounded_line(&mut stdout, &mut buffer),
+        )
+        .await
+        {
+            Ok(Ok(Some(line))) => line,
+            Ok(Ok(None)) => return fail(initialized, "server exited"),
+            Ok(Err(_)) => return fail(initialized, "unreadable output"),
+            Err(_) => return fail(initialized, "timed out"),
+        };
         let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
@@ -105,20 +145,26 @@ async fn acp_handshake(
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default()
                 .to_lowercase();
-            return if ["not logged in", "unauthenticated", "login required"]
-                .iter()
-                .any(|needle| text.contains(needle))
+            if [
+                "not logged in",
+                "unauthenticated",
+                "unauthorized",
+                "login required",
+                "auth required",
+            ]
+            .iter()
+            .any(|needle| text.contains(needle))
             {
-                Evidence::Missing
-            } else {
-                unverified()
-            };
+                return Ok(Evidence::Missing);
+            }
+            let detail: String = text.chars().take(300).collect();
+            return fail(initialized, &detail);
         }
         let result = message.get("result");
         match id {
             Some(1) if !initialized => {
                 if result.and_then(|r| r.get("protocolVersion")) != Some(&serde_json::json!(1)) {
-                    return unverified();
+                    return fail(false, "unsupported protocolVersion");
                 }
                 initialized = true;
                 if send(
@@ -128,7 +174,7 @@ async fn acp_handshake(
                 .await
                 .is_err()
                 {
-                    return unverified();
+                    return fail(true, "write failed");
                 }
             }
             Some(2) if initialized => {
@@ -136,17 +182,16 @@ async fn acp_handshake(
                     .and_then(|r| r.get("sessions"))
                     .is_some_and(serde_json::Value::is_array)
                 {
-                    Evidence::Verified {
+                    Ok(Evidence::Verified {
                         cutoff: discord_snowflake_now(),
-                    }
+                    })
                 } else {
-                    unverified()
+                    fail(true, "result.sessions is not an array")
                 };
             }
-            _ => return unverified(),
+            _ => return fail(initialized, "unexpected response id"),
         }
     }
-    unverified()
 }
 pub(super) async fn prepare(
     resources: Resources,
@@ -161,7 +206,7 @@ pub(super) async fn prepare(
     if let Err(error) = worker.call(move || validated.validate()).await {
         return Ok(Activation::Blocked(Phase::SetupRequired, error.to_string()));
     }
-    match probe.check(&config).await? {
+    match probe.check(&config, &cancel).await? {
         Evidence::Missing => Ok(Activation::Blocked(
             Phase::AuthRequired,
             "AGY 로그인이 필요합니다.".into(),

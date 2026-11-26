@@ -340,7 +340,7 @@ impl Manager {
                     let (_stop, shutdown) = watch::channel(true);
                     confirmed &= prepared.run(shutdown).await.is_ok();
                 }
-                Ok((_, Ok(Activation::Blocked(_, _)))) => {}
+                Ok((_, Ok(Activation::Blocked(_, _)) | Err(AgyError::Stopped))) => {}
                 _ => confirmed = false,
             }
         }

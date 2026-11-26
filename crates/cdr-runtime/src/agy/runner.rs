@@ -43,10 +43,12 @@ pub(super) fn acp_arguments(config: &AgyConfig) -> Vec<String> {
 /// One live ACP server connection: responses are routed by request id and
 /// `session/update` notifications by session id, so concurrent turns share it.
 pub(super) struct Acp {
-    stdin: tokio::sync::Mutex<process::Writer>,
+    /// Whole JSON-RPC lines for the single stdin writer task: each line is
+    /// written atomically and no caller ever awaits pipe I/O directly.
+    writer: mpsc::Sender<Vec<u8>>,
     next: AtomicU64,
     pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
-    sessions: Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>,
+    sessions: Mutex<HashMap<String, mpsc::Sender<Value>>>,
     loaded: Mutex<HashSet<String>>,
     closed: AtomicBool,
 }
@@ -57,21 +59,22 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
         .map_err(|_| AgyError::Invalid("AGY ACP state unavailable".into()))
 }
 
+fn encode(message: &Value) -> Vec<u8> {
+    let mut line = message.to_string().into_bytes();
+    line.push(b'\n');
+    line
+}
+
 impl Acp {
     async fn write(&self, message: &Value) -> Result<()> {
-        let mut line = serde_json::to_vec(message)?;
-        line.push(b'\n');
-        let mut stdin = self.stdin.lock().await;
-        let written = async {
-            stdin.write_all(&line).await?;
-            stdin.flush().await
-        }
-        .await;
-        if written.is_err() {
+        if self.writer.send(encode(message)).await.is_err() {
             // Wake every waiter now instead of when the reader notices EOF.
             self.close();
+            return Err(AgyError::Protocol(
+                "AGY ACP server stopped accepting input".into(),
+            ));
         }
-        written.map_err(|_| AgyError::Protocol("AGY ACP server stopped accepting input".into()))
+        Ok(())
     }
 
     async fn send(&self, method: &str, params: Value) -> Result<Request<'_>> {
@@ -178,22 +181,27 @@ async fn read(acp: Arc<Acp>, stdout: process::Reader, auto_approve: bool) {
         };
         match (message["method"].as_str(), message.get("id")) {
             // Server requests are always answered so the server never deadlocks.
+            // `try_send` keeps stdout draining; a full queue means stdin is wedged.
             (Some(method), Some(id)) => {
                 let reply = if method == "session/request_permission" {
                     permission_reply(auto_approve, id, &message["params"])
                 } else {
                     error_reply(id, -32601, "method not supported by this client")
                 };
-                if acp.write(&reply).await.is_err() {
+                if acp.writer.try_send(encode(&reply)).is_err() {
                     break;
                 }
             }
             (Some("session/update"), None) => {
                 let session = message["params"]["sessionId"].as_str().unwrap_or_default();
-                if let Ok(sessions) = acp.sessions.lock()
-                    && let Some(sender) = sessions.get(session)
-                {
-                    let _ = sender.send(message["params"]["update"].clone());
+                let sender = acp
+                    .sessions
+                    .lock()
+                    .ok()
+                    .and_then(|sessions| sessions.get(session).cloned());
+                if let Some(sender) = sender {
+                    // Waits only while the turn's queue is full; a finished turn drops its receiver.
+                    let _ = sender.send(message["params"]["update"].clone()).await;
                 }
             }
             (None, Some(id)) => {
@@ -230,13 +238,27 @@ async fn connect(
         processes.launch_piped(ACP_KEY, &config.executable, &acp_arguments(config), cwd)?;
     // Diagnostics may contain credentials: drain them unread to avoid pipe deadlock.
     tokio::spawn(async move { tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await });
+    let (writer, mut lines) = mpsc::channel::<Vec<u8>>(64);
     let acp = Arc::new(Acp {
-        stdin: tokio::sync::Mutex::new(stdin),
+        writer,
         next: AtomicU64::new(1),
         pending: Mutex::default(),
         sessions: Mutex::default(),
         loaded: Mutex::default(),
         closed: AtomicBool::new(false),
+    });
+    // Weak: the task ends once the connection is dropped, never keeping it alive.
+    let owner = Arc::downgrade(&acp);
+    tokio::spawn(async move {
+        let mut stdin = stdin;
+        while let Some(line) = lines.recv().await {
+            if stdin.write_all(&line).await.is_err() || stdin.flush().await.is_err() {
+                if let Some(acp) = owner.upgrade() {
+                    acp.close();
+                }
+                break;
+            }
+        }
     });
     tokio::spawn(read(Arc::clone(&acp), stdout, config.auto_approve));
     let initialized = tokio::select! {
@@ -324,10 +346,11 @@ fn append(text: &mut String, update: &Value) -> Result<()> {
 
 async fn prompt_turn(
     acp: &Acp,
+    processes: &Processes,
     session: &str,
     prompt: &str,
     stop: &mut watch::Receiver<bool>,
-    updates: &mut mpsc::UnboundedReceiver<Value>,
+    updates: &mut mpsc::Receiver<Value>,
 ) -> Result<String> {
     let mut request = acp
         .send(
@@ -350,9 +373,11 @@ async fn prompt_turn(
         Ok(response) => response,
         Err(error) => {
             // ACP cancel is a notification; the server stays up for later turns.
-            let _ = acp
-                .write(&json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}}))
-                .await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                acp.write(&json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}})),
+            )
+            .await;
             // Consume the cancelled turn's trailing chunks so a later turn on
             // this session never sees them.
             let settled = tokio::time::timeout(Duration::from_millis(500), async {
@@ -366,8 +391,16 @@ async fn prompt_turn(
             })
             .await;
             if settled.is_err() {
-                // Unknown server state: retire it so the next turn starts clean.
-                acp.close();
+                // Unknown session state: a later turn must resume it afresh.
+                if let Ok(mut loaded) = acp.loaded.lock() {
+                    loaded.remove(session);
+                }
+                // Retire a wedged server only when no sibling turn is using it.
+                // ponytail: a sibling still opening its session is not counted yet.
+                if !acp.sessions.lock().is_ok_and(|s| s.len() > 1) {
+                    acp.close();
+                    let _ = processes.kill(ACP_KEY);
+                }
             }
             return Err(error);
         }
@@ -414,13 +447,26 @@ pub(super) async fn execute<Fut: Future<Output = Result<()>> + Send>(
     if *stop.borrow() {
         return Err(AgyError::Stopped);
     }
-    let (sender, mut updates) = mpsc::unbounded_channel();
+    let (sender, mut updates) = mpsc::channel(256);
     lock(&acp.sessions)?.insert(session.clone(), sender);
-    let outcome = prompt_turn(&acp, &session, prompt, &mut stop, &mut updates).await;
-    if let Ok(mut sessions) = acp.sessions.lock() {
-        sessions.remove(&session);
+    let _registered = SessionGuard {
+        acp: &acp,
+        session: &session,
+    };
+    prompt_turn(&acp, processes, &session, prompt, &mut stop, &mut updates).await
+}
+
+/// Unregisters a turn's update route on every exit path, including unwinding.
+struct SessionGuard<'a> {
+    acp: &'a Acp,
+    session: &'a str,
+}
+impl Drop for SessionGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut sessions) = self.acp.sessions.lock() {
+            sessions.remove(self.session);
+        }
     }
-    outcome
 }
 
 pub(in crate::agy) async fn bounded_line(

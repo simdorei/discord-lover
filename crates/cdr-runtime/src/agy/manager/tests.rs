@@ -271,7 +271,11 @@ async fn delayed_create_after_off_retains_receipt_without_ready_or_more_creation
         .unwrap();
 }
 impl Probe for HeldProbe {
-    fn check<'a>(&'a self, _: &'a AgyConfig) -> ProbeFuture<'a> {
+    fn check<'a>(
+        &'a self,
+        _: &'a AgyConfig,
+        _: &'a std::sync::atomic::AtomicBool,
+    ) -> ProbeFuture<'a> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let permit = self.release.acquire().await.unwrap();
@@ -356,18 +360,36 @@ async fn off_is_lazy_and_late_verified_probe_cannot_create_rooms_or_reenable() {
 #[tokio::test]
 async fn acp_probe_verifies_authenticated_cli_and_classifies_logged_out_or_non_acp_binaries() {
     use activation::Evidence;
+    use std::sync::atomic::AtomicBool;
+    let a = activation::discord_snowflake_now();
+    let b = activation::discord_snowflake_now();
+    assert!(b >= a && a > 0);
     let temp = tempfile::tempdir().unwrap();
-    let check = |exe: std::path::PathBuf| {
+    let alive = |pid: &str| {
+        let output = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).contains(&format!(" {pid} "))
+    };
+    let pid = |name: &str| {
+        std::fs::read_to_string(temp.path().join(format!("{name}.pid")))
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
+    let check = |exe: std::path::PathBuf, cancel: Arc<AtomicBool>| {
         let mut config = settings(temp.path(), false).config;
         config.executable = exe;
-        async move { activation::AcpProbe.check(&config).await.unwrap() }
+        async move { activation::AcpProbe.check(&config, &cancel).await }
     };
     let fake = |name: &str, list: &str| {
-        let path = temp.path().join(name);
+        let path = temp.path().join(format!("{name}.ps1"));
         std::fs::write(
             &path,
             format!(
-                r#"$null = [Console]::In.ReadLine()
+                r#"Set-Content -Path (Join-Path $PSScriptRoot '{name}.pid') -Value $PID
+$null = [Console]::In.ReadLine()
 [Console]::Out.WriteLine('{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}')
 $null = [Console]::In.ReadLine()
 [Console]::Out.WriteLine('{list}')
@@ -378,20 +400,51 @@ Start-Sleep -Seconds 30
         .unwrap();
         path
     };
-    let ok = fake(
-        "ok.ps1",
-        r#"{"jsonrpc":"2.0","id":2,"result":{"sessions":[]}}"#,
-    );
+    let live = || Arc::new(AtomicBool::new(false));
+    let ok = fake("ok", r#"{"jsonrpc":"2.0","id":2,"result":{"sessions":[]}}"#);
     let out = fake(
-        "out.ps1",
+        "out",
         r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"You are not logged into Antigravity."}}"#,
     );
-    assert!(matches!(check(ok).await, Evidence::Verified { cutoff } if cutoff > 0));
-    assert!(matches!(check(out).await, Evidence::Missing));
+    let broken = fake(
+        "broken",
+        r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"internal failure"}}"#,
+    );
+    assert!(matches!(check(ok, live()).await, Ok(Evidence::Verified { cutoff }) if cutoff > 0));
+    assert!(
+        !pid("ok").is_empty() && !alive(&pid("ok")),
+        "probe must reap its child"
+    );
+    assert!(matches!(check(out, live()).await, Ok(Evidence::Missing)));
+    let outcome = check(broken, live()).await;
+    assert!(matches!(outcome, Err(AgyError::Protocol(_))), "{outcome:?}");
     assert!(matches!(
-        check(std::env::current_exe().unwrap()).await,
-        Evidence::Unverified(_)
+        check(std::env::current_exe().unwrap(), live()).await,
+        Ok(Evidence::Unverified(_))
     ));
+    // `!stop` mid-handshake aborts the probe and still reaps the server.
+    let hung = temp.path().join("hung.ps1");
+    std::fs::write(
+        &hung,
+        "Set-Content -Path (Join-Path $PSScriptRoot 'hung.pid') -Value $PID\nStart-Sleep -Seconds 60\n",
+    )
+    .unwrap();
+    let cancel = live();
+    let probe = tokio::spawn(check(hung, Arc::clone(&cancel)));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while pid("hung").is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    cancel.store(true, Ordering::Release);
+    let outcome = tokio::time::timeout(Duration::from_secs(3), probe)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(outcome, Err(AgyError::Stopped)), "{outcome:?}");
+    assert!(!alive(&pid("hung")), "cancelled probe must reap its child");
 }
 #[cfg(windows)]
 #[tokio::test]
