@@ -352,6 +352,47 @@ async fn off_is_lazy_and_late_verified_probe_cannot_create_rooms_or_reenable() {
         .await
         .unwrap();
 }
+#[cfg(windows)]
+#[tokio::test]
+async fn acp_probe_verifies_authenticated_cli_and_classifies_logged_out_or_non_acp_binaries() {
+    use activation::Evidence;
+    let temp = tempfile::tempdir().unwrap();
+    let check = |exe: std::path::PathBuf| {
+        let mut config = settings(temp.path(), false).config;
+        config.executable = exe;
+        async move { activation::AcpProbe.check(&config).await.unwrap() }
+    };
+    let fake = |name: &str, list: &str| {
+        let path = temp.path().join(name);
+        std::fs::write(
+            &path,
+            format!(
+                r#"$null = [Console]::In.ReadLine()
+[Console]::Out.WriteLine('{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}')
+$null = [Console]::In.ReadLine()
+[Console]::Out.WriteLine('{list}')
+Start-Sleep -Seconds 30
+"#
+            ),
+        )
+        .unwrap();
+        path
+    };
+    let ok = fake(
+        "ok.ps1",
+        r#"{"jsonrpc":"2.0","id":2,"result":{"sessions":[]}}"#,
+    );
+    let out = fake(
+        "out.ps1",
+        r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"You are not logged into Antigravity."}}"#,
+    );
+    assert!(matches!(check(ok).await, Evidence::Verified { cutoff } if cutoff > 0));
+    assert!(matches!(check(out).await, Evidence::Missing));
+    assert!(matches!(
+        check(std::env::current_exe().unwrap()).await,
+        Evidence::Unverified(_)
+    ));
+}
 #[tokio::test]
 async fn real_manager_ready_off_recheck_and_corrupt_settings_remain_optional() {
     let temp = tempfile::tempdir().unwrap();

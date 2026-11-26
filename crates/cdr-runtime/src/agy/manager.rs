@@ -22,7 +22,7 @@ use twilight_http::Client;
 
 mod activation;
 mod login;
-use activation::{Activation, Probe, UnverifiedProbe};
+use activation::{Activation, Probe};
 
 #[derive(Clone)]
 pub(crate) struct Resources {
@@ -93,7 +93,7 @@ impl Drop for ServiceLease {
 
 impl AgyManager {
     pub(crate) async fn start(resources: Resources, shutdown: watch::Receiver<bool>) -> ManagedAgy {
-        Self::start_with_probe(resources, shutdown, Arc::new(UnverifiedProbe)).await
+        Self::start_with_probe(resources, shutdown, Arc::new(activation::AcpProbe)).await
     }
     async fn start_with_probe(
         resources: Resources,

@@ -7,10 +7,6 @@ pub(super) enum Activation {
     Blocked(Phase, String),
     Prepared(PreparedAgy, u64),
 }
-#[allow(
-    dead_code,
-    reason = "unverified production probes cannot manufacture authentication/cutoff evidence"
-)]
 pub(in crate::agy) enum Evidence {
     Unverified(String),
     Missing,
@@ -19,13 +15,120 @@ pub(in crate::agy) enum Evidence {
 pub(in crate::agy) trait Probe: Send + Sync {
     fn check<'a>(&'a self, config: &'a AgyConfig) -> ProbeFuture<'a>;
 }
-pub(in crate::agy) struct UnverifiedProbe;
-impl Probe for UnverifiedProbe {
-    fn check<'a>(&'a self, _config: &'a AgyConfig) -> ProbeFuture<'a> {
-        Box::pin(async {
-            Ok(Evidence::Unverified("CLI의 안전한 인증 조회와 입력 시작 경계가 아직 실증되지 않았습니다. 로그인 종료·버전 출력만으로 활성화하지 않습니다.".into()))
+const UNVERIFIED: &str = "CLI의 안전한 인증 조회와 입력 시작 경계가 아직 실증되지 않았습니다. 로그인 종료·버전 출력만으로 활성화하지 않습니다.";
+/// Discord snowflake for the current instant: messages newer than this were sent after activation.
+pub(in crate::agy) fn discord_snowflake_now() -> u64 {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    u64::try_from(millis)
+        .unwrap_or(u64::MAX)
+        .saturating_sub(1_420_070_400_000)
+        << 22
+}
+/// Proves the CLI speaks ACP and holds a usable login via `initialize` + read-only `session/list`.
+pub(in crate::agy) struct AcpProbe;
+impl Probe for AcpProbe {
+    fn check<'a>(&'a self, config: &'a AgyConfig) -> ProbeFuture<'a> {
+        Box::pin(async move {
+            let cwd = config
+                .projects
+                .first()
+                .map_or_else(|| std::path::Path::new("."), |p| p.cwd.as_path());
+            let (mut child, stdin, stdout, _stderr) = crate::agy::runner::process::launch_piped(
+                &config.executable,
+                &["acp".into(), "--stdio".into()],
+                cwd,
+            )?;
+            let evidence = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                acp_handshake(stdin, stdout),
+            )
+            .await
+            .unwrap_or_else(|_| Evidence::Unverified(UNVERIFIED.into()));
+            // Best-effort teardown: the job object still kills the tree when `child` drops.
+            let _ = child.kill();
+            let _ = child.terminate_tree_now();
+            Ok(evidence)
         })
     }
+}
+async fn acp_handshake(
+    mut stdin: crate::agy::runner::process::Writer,
+    stdout: crate::agy::runner::process::Reader,
+) -> Evidence {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    async fn send(
+        stdin: &mut crate::agy::runner::process::Writer,
+        line: &str,
+    ) -> std::io::Result<()> {
+        stdin.write_all(line.as_bytes()).await?;
+        stdin.flush().await
+    }
+    let unverified = || Evidence::Unverified(UNVERIFIED.into());
+    let mut lines = tokio::io::BufReader::new(stdout).lines();
+    if send(&mut stdin, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}\n").await.is_err() {
+        return unverified();
+    }
+    let mut initialized = false;
+    // Non-JSON log lines and notifications are skipped; EOF or read errors mean unverified.
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let id = message.get("id").and_then(serde_json::Value::as_u64);
+        if !matches!(id, Some(1 | 2)) {
+            continue;
+        }
+        if let Some(error) = message.get("error") {
+            let text = error
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_lowercase();
+            return if ["not logged in", "unauthenticated", "login required"]
+                .iter()
+                .any(|needle| text.contains(needle))
+            {
+                Evidence::Missing
+            } else {
+                unverified()
+            };
+        }
+        let result = message.get("result");
+        match id {
+            Some(1) if !initialized => {
+                if result.and_then(|r| r.get("protocolVersion")).is_none() {
+                    return unverified();
+                }
+                initialized = true;
+                if send(
+                    &mut stdin,
+                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/list\",\"params\":{}}\n",
+                )
+                .await
+                .is_err()
+                {
+                    return unverified();
+                }
+            }
+            Some(2) if initialized => {
+                return if result
+                    .and_then(|r| r.get("sessions"))
+                    .is_some_and(serde_json::Value::is_array)
+                {
+                    Evidence::Verified {
+                        cutoff: discord_snowflake_now(),
+                    }
+                } else {
+                    unverified()
+                };
+            }
+            _ => return unverified(),
+        }
+    }
+    unverified()
 }
 pub(super) async fn prepare(
     resources: Resources,
