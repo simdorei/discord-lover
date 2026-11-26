@@ -196,11 +196,15 @@ impl AgyRuntime {
     pub(super) async fn close_admission(&self) {
         self.acceptance.lock().await.open = false;
     }
-    pub(super) fn quiescent(&self) -> bool {
+    /// No job work remains; the shared ACP server may still be alive.
+    pub(super) fn work_drained(&self) -> bool {
         self.active().is_ok_and(|a| a.is_empty())
-            && self.processes.count() == 0
+            && self.processes.job_count() == 0
             && self.store.worker.idle()
             && self.handlers.load(std::sync::atomic::Ordering::Acquire) == 0
+    }
+    pub(super) fn quiescent(&self) -> bool {
+        self.work_drained() && self.processes.count() == 0
     }
     pub(super) fn stop_all(&self) -> Result<()> {
         for active in self.active()?.values() {

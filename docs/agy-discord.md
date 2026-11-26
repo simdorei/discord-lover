@@ -4,9 +4,11 @@
 
 ## 현재 사용 가능 범위
 
-트레이 메뉴, 설정 저장, 상태 전환, 별도 입력 경로, 방 소유권 보호와 종료 관리 코드를 구현했다. 실제 인증을 안전하게 증명하는 수단과 Discord 접수 경계를 실증하는 관문은 남아 있다. 따라서 **현재 production 어댑터는 VerificationRequired에서 멈추며 실제 AGY 작업이나 카테고리 생성을 시작하지 않는다.** 가짜 환경의 Ready 검사는 실제 로그인·배포 성공을 뜻하지 않는다.
+트레이 메뉴, 설정 저장, 상태 전환, 별도 입력 경로, 방 소유권 보호, `AcpProbe` 기반 0-토큰 공식 CLI 로그인/프로토콜 검증(`agy.exe acp --stdio` -> JSON-RPC `initialize` + `session/list` + Discord snowflake 접수 경계 산출), 그리고 **자동 유휴 종료 없이 상주하는 `agy.exe acp --stdio` 실행 엔진**을 구현했다.
 
-실제 CLI 로그인·모델 호출·Discord 쓰기·5060 통합·기존 봇 재시작은 사용자가 보류한 범위다. 토큰이나 쿠키를 읽거나 옮기지 않는다.
+- **인증 및 접수 경계 검증 (`AcpProbe`)**: 활성화(`Enable`) 또는 재확인(`Check again`) 시 `agy.exe acp --stdio`에 `initialize`와 `session/list`를 전송해 토큰 소모나 더미 대화 생성 없이 공식 CLI 로그인 상태를 확인하고, 현재 시각 기반 Discord snowflake `cutoff`를 기록하여 `Ready` 상태로 전환한다.
+- **상주형 ACP 실행 엔진 (`Processes` & `runner.rs`)**: 매 질문마다 프로세스를 새로 띄우지 않고 단일 `agy.exe acp --stdio` 서버 프로세스를 Windows Job Object 아래 상주 상태로 유지한다. 새 스레드는 `session/new`, 기존 스레드는 `session/resume`(서버 재기동 시 자동 복구) 및 `session/prompt`로 처리하며, 스레드별 `!stop`은 프로세스를 죽이지 않고 JSON-RPC `session/cancel` 알림만 보낸다. AGY `Off` 또는 런타임 종료 시에만 `cleanup_all()`로 상주 ACP 서버 프로세스 트리를 종료·회수한다.
+- 토큰이나 쿠키를 직접 읽거나 옮기지 않으며, 공식 CLI가 인증과 도구를 소유한다.
 
 ## 설정과 트레이
 
@@ -27,7 +29,7 @@
 
 트레이의 AGY 메뉴는 Enable, Disable after current work, Stop AGY work now, Open official AGY login, Check again, AGY settings로 구성된다. 설정은 런타임만 저장하며, 다른 창에서 먼저 바뀐 설정을 덮어쓰지 않는다. 같은 설정 파일을 두 런타임이 동시에 쓰지 못하게 잠근다. 기존 Discord 서버·봇·허용 사용자 설정을 재사용한다.
 
-공식 로그인은 사용자가 메뉴를 눌렀을 때 같은 Windows 사용자·대화형 세션에서만 연다. 창 종료만으로 인증 성공을 판단하지 않는다. 자동 로그인이나 자동 인증 조회는 하지 않는다. 네트워크·사용량·모델 오류를 로그아웃으로 추측하지 않으며, 실제 오류 형식별 인증 판정은 위 미완료 관문에 속한다.
+공식 로그인은 사용자가 메뉴를 눌렀을 때 같은 Windows 사용자·대화형 세션에서만 연다. 창 종료만으로 인증 성공을 판단하지 않는다. 자동 로그인이나 자동 인증 조회는 하지 않는다. 네트워크·사용량·모델 오류를 로그아웃으로 추측하지 않으며, 실제 인증 확인은 `AcpProbe`(`agy.exe acp --stdio` -> `initialize` + `session/list`)를 통해서만 수행한다.
 
 트레이는 백그라운드에서 상태를 조회한다. 응답이 오래되면 Unavailable을 표시하고 조작을 막는다. 연결이 끊긴 변경 요청은 같은 ID의 결과만 확인하며 재실행하지 않는다. 런타임이 바뀌면 이전 명령을 재전송하지 않는다. 트레이를 닫아도 봇을 재시작하거나 AGY 설정을 바꾸지 않는다.
 
@@ -43,4 +45,4 @@ Off는 새 접수를 막고 이미 접수한 작업을 기다린다. 즉시 중�
 
 계획 기준과 최신 검사 결과는 [구현 기록](agy-implementation-progress.md)에 남긴다. 로컬 검사는 임시 DB·가짜 Discord·소유한 출력용 프로세스·Windows 로컬 pipe를 사용한다. 실제 AGY 서비스에 접속하지 않는다.
 
-개발 브랜치는 `feat/agy-discord-category-20261028`, 기준 커밋은 `2aaddf8`이다. 개발 빌드 경로는 `D:/codex-work/cdr-agy-target-20261028`이며, 운영 `target/release/cdr-runtime.exe`를 덮어쓰지 않는다. 실제 통합 전에는 인증/접수 관문, 기존 AGY 봇의 중복 응답 방지, 세션 이관 여부를 확인해야 한다.
+통합 브랜치는 `feat/latest-cdr-persistent-acp-20261127`, 기준 커밋은 최신 운영 베이스인 `d3b2b30`이다. 운영 `target/release/cdr-runtime.exe`를 즉시 덮어쓰거나 기존 봇을 자동 재시작하지 않으며, 실제 배포 전에는 기존 AGY 봇의 중복 응답 방지 및 세션 이관 여부를 확인해야 한다.

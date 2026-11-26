@@ -46,6 +46,12 @@ impl Processes {
     pub fn count(&self) -> usize {
         self.children.lock().map_or(usize::MAX, |p| p.len())
     }
+    /// Children excluding the shared ACP server.
+    pub fn job_count(&self) -> usize {
+        self.children
+            .lock()
+            .map_or(usize::MAX, |p| p.keys().filter(|k| *k != ACP_KEY).count())
+    }
     pub fn try_wait(&self, id: &str) -> Result<Option<i32>> {
         self.children()?
             .get_mut(id)

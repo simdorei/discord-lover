@@ -393,6 +393,60 @@ Start-Sleep -Seconds 30
         Evidence::Unverified(_)
     ));
 }
+#[cfg(windows)]
+#[tokio::test]
+async fn graceful_off_reaps_persistent_acp_server_and_reaches_off() {
+    let temp = tempfile::tempdir().unwrap();
+    let r = resources(temp.path());
+    settings(temp.path(), false)
+        .write(&r.settings_path)
+        .unwrap();
+    let (stop, shutdown) = watch::channel(false);
+    let managed = AgyManager::start_with_probe(
+        r,
+        shutdown,
+        Arc::new(HeldProbe {
+            calls: Arc::new(AtomicUsize::new(0)),
+            release: Arc::new(tokio::sync::Semaphore::new(1)),
+            verified: true,
+        }),
+    )
+    .await;
+    managed
+        .handle
+        .command(Command::On {
+            expected_revision: 1,
+        })
+        .await
+        .unwrap();
+    until(&managed.handle, Phase::Ready).await;
+    let service = managed.handle.service().unwrap();
+    let server = temp.path().join("acp-server.ps1");
+    std::fs::write(&server, "Start-Sleep -Seconds 60").unwrap();
+    drop(
+        service
+            .processes
+            .launch_piped(crate::agy::processes::ACP_KEY, &server, &[], temp.path())
+            .unwrap(),
+    );
+    assert!(service.work_drained() && !service.quiescent());
+    managed
+        .handle
+        .command(Command::Off {
+            expected_revision: 2,
+            immediate: false,
+        })
+        .await
+        .unwrap();
+    until(&managed.handle, Phase::Off).await;
+    assert_eq!(service.processes.count(), 0, "ACP server must be reaped");
+    assert!(managed.handle.service().is_none());
+    stop.send(true).unwrap();
+    managed
+        .join(tokio::time::Instant::now() + Duration::from_secs(3))
+        .await
+        .unwrap();
+}
 #[tokio::test]
 async fn real_manager_ready_off_recheck_and_corrupt_settings_remain_optional() {
     let temp = tempfile::tempdir().unwrap();

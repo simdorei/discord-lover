@@ -628,7 +628,8 @@ impl Manager {
             && let Some(service) = self.handle.service()
         {
             service.close_admission().await;
-            if service.quiescent()
+            // The persistent ACP server only exits via the worker's cleanup_all.
+            if service.work_drained()
                 && let Some(worker) = &self.worker
             {
                 let _ = worker.stop.send(true);

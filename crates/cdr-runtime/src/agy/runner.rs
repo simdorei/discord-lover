@@ -68,14 +68,15 @@ impl Acp {
         }
         .await;
         if written.is_err() {
-            self.closed.store(true, Ordering::Release);
+            // Wake every waiter now instead of when the reader notices EOF.
+            self.close();
         }
         written.map_err(|_| AgyError::Protocol("AGY ACP server stopped accepting input".into()))
     }
 
-    async fn send(&self, method: &str, params: Value) -> Result<oneshot::Receiver<Value>> {
+    async fn send(&self, method: &str, params: Value) -> Result<Request<'_>> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let (sender, receiver) = oneshot::channel();
+        let (sender, response) = oneshot::channel();
         {
             // Checked under the lock `close` clears, so no waiter is stranded.
             let mut pending = lock(&self.pending)?;
@@ -84,14 +85,20 @@ impl Acp {
             }
             pending.insert(id, sender);
         }
+        // Built before writing so a cancelled caller never leaks its pending entry.
+        let request = Request {
+            acp: self,
+            id,
+            response,
+        };
         self.write(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await?;
-        Ok(receiver)
+        Ok(request)
     }
 
     async fn call(&self, method: &str, params: Value) -> Result<Value> {
-        let response = self.send(method, params).await?;
-        result(method, response.await)
+        let mut request = self.send(method, params).await?;
+        result(method, (&mut request.response).await)
     }
 
     fn close(&self) {
@@ -101,6 +108,21 @@ impl Acp {
         }
         if let Ok(mut sessions) = self.sessions.lock() {
             sessions.clear();
+        }
+    }
+}
+
+/// An in-flight request; dropping it forgets the pending entry, so callers
+/// that time out or are cancelled leave nothing behind in `Acp::pending`.
+struct Request<'a> {
+    acp: &'a Acp,
+    id: u64,
+    response: oneshot::Receiver<Value>,
+}
+impl Drop for Request<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.acp.pending.lock() {
+            pending.remove(&self.id);
         }
     }
 }
@@ -121,11 +143,14 @@ fn result(
             .collect();
         return Err(AgyError::Protocol(format!("{method} failed: {detail}")));
     }
-    Ok(response.get_mut("result").map(Value::take).unwrap_or_default())
+    Ok(response
+        .get_mut("result")
+        .map(Value::take)
+        .unwrap_or_default())
 }
 
-fn error_reply(id: &Value, message: &str) -> Value {
-    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":message}})
+fn error_reply(id: &Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
 fn permission_reply(auto_approve: bool, id: &Value, params: &Value) -> Value {
@@ -139,7 +164,8 @@ fn permission_reply(auto_approve: bool, id: &Value, params: &Value) -> Value {
     match option {
         Some(option) if auto_approve => json!({"jsonrpc":"2.0","id":id,
             "result":{"outcome":{"outcome":"selected","optionId":option}}}),
-        _ => error_reply(id, "AGY permission requests require auto_approve"),
+        // Application-level denial, not an unknown method.
+        _ => error_reply(id, -32000, "AGY permission requests require auto_approve"),
     }
 }
 
@@ -156,7 +182,7 @@ async fn read(acp: Arc<Acp>, stdout: process::Reader, auto_approve: bool) {
                 let reply = if method == "session/request_permission" {
                     permission_reply(auto_approve, id, &message["params"])
                 } else {
-                    error_reply(id, "method not supported by this client")
+                    error_reply(id, -32601, "method not supported by this client")
                 };
                 if acp.write(&reply).await.is_err() {
                     break;
@@ -184,7 +210,12 @@ async fn read(acp: Arc<Acp>, stdout: process::Reader, auto_approve: bool) {
     acp.close();
 }
 
-async fn connect(config: &AgyConfig, cwd: &Path, processes: &Processes) -> Result<Arc<Acp>> {
+async fn connect(
+    config: &AgyConfig,
+    cwd: &Path,
+    processes: &Processes,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<Arc<Acp>> {
     let mut slot = processes.acp.lock().await;
     if let Some(acp) = slot.as_ref()
         && !acp.closed.load(Ordering::Acquire)
@@ -208,20 +239,25 @@ async fn connect(config: &AgyConfig, cwd: &Path, processes: &Processes) -> Resul
         closed: AtomicBool::new(false),
     });
     tokio::spawn(read(Arc::clone(&acp), stdout, config.auto_approve));
-    let initialized = tokio::time::timeout(
-        Duration::from_secs(30),
-        acp.call(
-            "initialize",
-            json!({"protocolVersion":1,"clientCapabilities":{}}),
-        ),
-    )
-    .await;
+    let initialized = tokio::select! {
+        biased;
+        _ = stop.changed() => None,
+        initialized = tokio::time::timeout(
+            Duration::from_secs(30),
+            acp.call(
+                "initialize",
+                json!({"protocolVersion":1,"clientCapabilities":{}}),
+            ),
+        ) => Some(initialized),
+    };
     match initialized {
-        Ok(Ok(result)) if result.get("protocolVersion").is_some() => {}
+        Some(Ok(Ok(result))) if result.get("protocolVersion") == Some(&json!(1)) => {}
         failure => {
+            acp.close();
             processes.cleanup(ACP_KEY).await?;
             return Err(match failure {
-                Ok(Err(error)) => error,
+                None => AgyError::Stopped,
+                Some(Ok(Err(error))) => error,
                 _ => AgyError::Protocol("AGY ACP initialize did not complete".into()),
             });
         }
@@ -278,7 +314,9 @@ fn append(text: &mut String, update: &Value) -> Result<()> {
         return Ok(());
     };
     if text.len().saturating_add(chunk.len()) > MAX_OUTPUT_BYTES {
-        return Err(AgyError::Protocol("AGY response exceeds output limit".into()));
+        return Err(AgyError::Protocol(
+            "AGY response exceeds output limit".into(),
+        ));
     }
     text.push_str(chunk);
     Ok(())
@@ -291,7 +329,7 @@ async fn prompt_turn(
     stop: &mut watch::Receiver<bool>,
     updates: &mut mpsc::UnboundedReceiver<Value>,
 ) -> Result<String> {
-    let mut response = acp
+    let mut request = acp
         .send(
             "session/prompt",
             json!({"sessionId":session,"prompt":[{"type":"text","text":prompt}]}),
@@ -305,7 +343,7 @@ async fn prompt_turn(
             Some(update) = updates.recv() => if let Err(error) = append(&mut text, &update) {
                 break Err(error);
             },
-            response = &mut response => break Ok(response),
+            response = &mut request.response => break Ok(response),
         }
     };
     let response = match outcome {
@@ -315,6 +353,22 @@ async fn prompt_turn(
             let _ = acp
                 .write(&json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}}))
                 .await;
+            // Consume the cancelled turn's trailing chunks so a later turn on
+            // this session never sees them.
+            let settled = tokio::time::timeout(Duration::from_millis(500), async {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut request.response => break,
+                        Some(_) = updates.recv() => {},
+                    }
+                }
+            })
+            .await;
+            if settled.is_err() {
+                // Unknown server state: retire it so the next turn starts clean.
+                acp.close();
+            }
             return Err(error);
         }
     };
@@ -348,7 +402,7 @@ pub(super) async fn execute<Fut: Future<Output = Result<()>> + Send>(
     if *stop.borrow() {
         return Err(AgyError::Stopped);
     }
-    let acp = connect(config, cwd, processes).await?;
+    let acp = connect(config, cwd, processes, &mut stop).await?;
     let cwd = cwd.to_string_lossy();
     let session = tokio::select! {
         biased;
@@ -357,6 +411,9 @@ pub(super) async fn execute<Fut: Future<Output = Result<()>> + Send>(
     };
     // The identity is durable before any prompt can create unrecoverable work.
     persist(session.clone()).await?;
+    if *stop.borrow() {
+        return Err(AgyError::Stopped);
+    }
     let (sender, mut updates) = mpsc::unbounded_channel();
     lock(&acp.sessions)?.insert(session.clone(), sender);
     let outcome = prompt_turn(&acp, &session, prompt, &mut stop, &mut updates).await;
@@ -366,7 +423,7 @@ pub(super) async fn execute<Fut: Future<Output = Result<()>> + Send>(
     outcome
 }
 
-async fn bounded_line(
+pub(in crate::agy) async fn bounded_line(
     reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
     bytes: &mut Vec<u8>,
 ) -> Result<Option<String>> {

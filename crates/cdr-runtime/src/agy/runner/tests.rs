@@ -39,6 +39,7 @@ fn permission_requests_are_approved_only_with_auto_approve() {
     assert_eq!(approved["result"]["outcome"]["optionId"], "yes");
     let denied = permission_reply(false, &json!(7), &params);
     assert!(denied.get("error").is_some() && denied.get("result").is_none());
+    assert_eq!(denied["error"]["code"], -32000);
 }
 
 #[cfg(windows)]
@@ -51,23 +52,56 @@ mod persistent {
         time::Duration,
     };
 
-    /// Minimal ACP stdio stub: logs every request line; a prompt of `hang`
-    /// never answers; `__EXIT__` lets one variant exit after its first prompt.
+    /// Minimal ACP stdio stub: logs every received line; a prompt of `hang`
+    /// answers only after `session/cancel`; `perm` asks permission mid-turn;
+    /// `big` streams past the output limit; `__EXIT__` lets one variant exit
+    /// after its first prompt.
     const STUB: &str = r#"
 $log = Join-Path $PSScriptRoot 'acp.log'
+function Log($text) {
+  # Shared append so the test can read the log while the stub writes it.
+  $f = [System.IO.File]::Open($log, 'Append', 'Write', 'ReadWrite')
+  $b = [System.Text.Encoding]::UTF8.GetBytes($text + "`n")
+  $f.Write($b, 0, $b.Length)
+  $f.Close()
+}
 $u = '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-conv-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"'
+$hang = $null
 while ($true) {
   $line = [Console]::In.ReadLine()
   if ($null -eq $line) { break }
-  Add-Content -LiteralPath $log -Value $line
+  Log $line
   $m = $line | ConvertFrom-Json
   $head = '{"jsonrpc":"2.0","id":' + $m.id + ','
   switch ($m.method) {
     'initialize' { [Console]::Out.WriteLine($head + '"result":{"protocolVersion":1}}') }
     'session/new' { [Console]::Out.WriteLine($head + '"result":{"sessionId":"acp-conv-1"}}') }
     'session/resume' { [Console]::Out.WriteLine($head + '"result":{}}') }
+    'session/cancel' {
+      if ($null -ne $hang) {
+        [Console]::Out.WriteLine($u + 'late"}}}}')
+        [Console]::Out.WriteLine($hang + '"result":{"stopReason":"cancelled"}}')
+        $hang = $null
+      }
+    }
     'session/prompt' {
-      if ($m.params.prompt[0].text -eq 'hang') { break }
+      $text = $m.params.prompt[0].text
+      if ($text -eq 'hang') { $hang = $head; break }
+      if ($text -eq 'big') {
+        $big = 'x' * 400000
+        1..3 | ForEach-Object { [Console]::Out.WriteLine($u + $big + '"}}}}') }
+        [Console]::Out.WriteLine($head + '"result":{"stopReason":"end_turn"}}')
+        break
+      }
+      if ($text -eq 'perm') {
+        [Console]::Out.WriteLine('{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"acp-conv-1","options":[{"optionId":"no","kind":"reject_once"},{"optionId":"yes","kind":"allow_once"}]}}')
+        $reply = [Console]::In.ReadLine()
+        Log $reply
+        $verdict = if ($reply -match '"optionId":"yes"') { 'approved' } elseif ($reply -match '-32000') { 'denied' } else { 'unexpected' }
+        [Console]::Out.WriteLine($u + $verdict + ' pid=' + $PID + '"}}}}')
+        [Console]::Out.WriteLine($head + '"result":{"stopReason":"end_turn"}}')
+        break
+      }
       [Console]::Out.WriteLine($u + '\uccab "}}}}')
       [Console]::Out.WriteLine($u + '\ub2f5\ubcc0 pid=' + $PID + '"}}}}')
       [Console]::Out.WriteLine($head + '"result":{"stopReason":"end_turn"}}')
@@ -246,10 +280,58 @@ while ($true) {
         )
         .await
         .unwrap();
-        assert_ne!(pid(&first), pid(&second), "a fresh server must serve turn 2");
+        assert_ne!(
+            pid(&first),
+            pid(&second),
+            "a fresh server must serve turn 2"
+        );
         let log = log(temp.path());
         assert_eq!(log.matches(r#""method":"initialize""#).count(), 2, "{log}");
-        assert_eq!(log.matches(r#""method":"session/resume""#).count(), 1, "{log}");
+        assert_eq!(
+            log.matches(r#""method":"session/resume""#).count(),
+            1,
+            "{log}"
+        );
+        processes.cleanup_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mid_prompt_permission_requests_follow_auto_approve() {
+        for (auto_approve, verdict) in [(true, "approved"), (false, "denied")] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut config = config(stub(temp.path(), false), temp.path());
+            config.auto_approve = auto_approve;
+            let processes = Processes::default();
+            let (_sender, stop) = watch::channel(false);
+            let text = execute(&config, "perm", None, temp.path(), stop, &processes, |_| {
+                std::future::ready(Ok(()))
+            })
+            .await
+            .unwrap();
+            assert!(
+                text.starts_with(&format!("{verdict} pid=")),
+                "{text}: {}",
+                log(temp.path())
+            );
+            processes.cleanup_all().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_chunks_beyond_output_limit_fail_the_turn_and_cancel_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = config(stub(temp.path(), false), temp.path());
+        let processes = Processes::default();
+        let (_sender, stop) = watch::channel(false);
+        let outcome = execute(&config, "big", None, temp.path(), stop, &processes, |_| {
+            std::future::ready(Ok(()))
+        })
+        .await;
+        assert!(
+            matches!(&outcome, Err(AgyError::Protocol(m)) if m.contains("output limit")),
+            "{outcome:?}"
+        );
+        wait_for_log(temp.path(), r#""method":"session/cancel""#).await;
         processes.cleanup_all().await.unwrap();
     }
 }

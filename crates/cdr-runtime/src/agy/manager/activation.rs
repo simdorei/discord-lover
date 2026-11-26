@@ -17,15 +17,21 @@ pub(in crate::agy) trait Probe: Send + Sync {
 }
 const UNVERIFIED: &str = "CLI의 안전한 인증 조회와 입력 시작 경계가 아직 실증되지 않았습니다. 로그인 종료·버전 출력만으로 활성화하지 않습니다.";
 /// Discord snowflake for the current instant: messages newer than this were sent after activation.
+/// Never decreases within the process, even if the wall clock steps back.
 pub(in crate::agy) fn discord_snowflake_now() -> u64 {
+    static LAST_CUTOFF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    u64::try_from(millis)
+    let now = (u64::try_from(millis)
         .unwrap_or(u64::MAX)
         .saturating_sub(1_420_070_400_000)
-        << 22
+        << 22)
+        .max(1);
+    LAST_CUTOFF
+        .fetch_max(now, std::sync::atomic::Ordering::AcqRel)
+        .max(now)
 }
 /// Proves the CLI speaks ACP and holds a usable login via `initialize` + read-only `session/list`.
 pub(in crate::agy) struct AcpProbe;
@@ -36,20 +42,27 @@ impl Probe for AcpProbe {
                 .projects
                 .first()
                 .map_or_else(|| std::path::Path::new("."), |p| p.cwd.as_path());
-            let (mut child, stdin, stdout, _stderr) = crate::agy::runner::process::launch_piped(
+            let (mut child, stdin, stdout, mut stderr) = crate::agy::runner::process::launch_piped(
                 &config.executable,
                 &["acp".into(), "--stdio".into()],
                 cwd,
             )?;
+            // Diagnostics may contain credentials: drain them unread to avoid pipe deadlock.
+            tokio::spawn(async move { tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await });
             let evidence = tokio::time::timeout(
                 std::time::Duration::from_secs(15),
                 acp_handshake(stdin, stdout),
             )
             .await
             .unwrap_or_else(|_| Evidence::Unverified(UNVERIFIED.into()));
-            // Best-effort teardown: the job object still kills the tree when `child` drops.
             let _ = child.kill();
-            let _ = child.terminate_tree_now();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !child.terminate_tree_now().unwrap_or(false) {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(AgyError::CleanupUnconfirmed);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
             Ok(evidence)
         })
     }
@@ -58,7 +71,7 @@ async fn acp_handshake(
     mut stdin: crate::agy::runner::process::Writer,
     stdout: crate::agy::runner::process::Reader,
 ) -> Evidence {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     async fn send(
         stdin: &mut crate::agy::runner::process::Writer,
         line: &str,
@@ -67,16 +80,21 @@ async fn acp_handshake(
         stdin.flush().await
     }
     let unverified = || Evidence::Unverified(UNVERIFIED.into());
-    let mut lines = tokio::io::BufReader::new(stdout).lines();
+    let mut stdout = tokio::io::BufReader::new(stdout);
+    let mut buffer = Vec::new();
     if send(&mut stdin, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}\n").await.is_err() {
         return unverified();
     }
     let mut initialized = false;
-    // Non-JSON log lines and notifications are skipped; EOF or read errors mean unverified.
-    while let Ok(Some(line)) = lines.next_line().await {
+    // Non-JSON log lines and server notifications/requests are skipped;
+    // EOF, oversized lines or read errors mean unverified.
+    while let Ok(Some(line)) = crate::agy::runner::bounded_line(&mut stdout, &mut buffer).await {
         let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
+        if message.get("method").is_some() {
+            continue;
+        }
         let id = message.get("id").and_then(serde_json::Value::as_u64);
         if !matches!(id, Some(1 | 2)) {
             continue;
@@ -99,7 +117,7 @@ async fn acp_handshake(
         let result = message.get("result");
         match id {
             Some(1) if !initialized => {
-                if result.and_then(|r| r.get("protocolVersion")).is_none() {
+                if result.and_then(|r| r.get("protocolVersion")) != Some(&serde_json::json!(1)) {
                     return unverified();
                 }
                 initialized = true;
