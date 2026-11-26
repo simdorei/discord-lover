@@ -14,6 +14,7 @@ impl MirrorSynchronizer {
         let store = CodexThreadStore::open(&self.state_db)?;
         for mut intent in cleanup::pending(&self.mirror_db)? {
             let reconcile=async {
+                let custody=self.custody(discord_id(intent.channel)?).await?;
                 if intent.guild!=db_id(guild)? { return Err(invalid("cleanup guild changed")); }
                 cleanup::verify_mapping(&self.mirror_db,&intent)?;
                 if matches!(intent.phase.as_str(),"prepared"|"delete_rejected") {
@@ -28,6 +29,7 @@ impl MirrorSynchronizer {
                         }
                         intent=cleanup::transition(&self.mirror_db,&intent,"deleted","authoritative Discord 404 during reconciliation",now()?)?;
                     }
+                    self.validate_before_retirement(&custody,discord_id(intent.channel)?,super::delete_guard::CleanupOutcome::PreviouslyConfirmed)?;
                     cleanup::retire_mapping(&self.mirror_db,&intent,now()?)?;
                     result.archived+=1;
                     for (family,amount) in cleanup::counts(&self.mirror_db,&intent)? {*result.records_preserved.entry(family).or_default()+=amount;}
@@ -56,6 +58,7 @@ impl MirrorSynchronizer {
         archived: &ThreadInfo,
     ) -> Result<bool, MirrorSyncError> {
         let room = discord_id(row.discord_thread_id)?;
+        let custody = self.custody(room).await?;
         let owners = mapping::mirror_targets(&self.mirror_db, i64::MAX)?
             .into_iter()
             .filter(|m| m.discord_thread_id == row.discord_thread_id)
@@ -98,7 +101,7 @@ impl MirrorSynchronizer {
         let mut intent=cleanup::prepare(&self.mirror_db,&cleanup::Prepare {
             channel:db_id(room)?,target:&row.thread_id,parent:db_id(parent)?,guild:db_id(guild)?,
             origin:&super::SYNC_ORIGIN.try_with(Clone::clone).unwrap_or_else(|_|serde_json::json!({"command":"mirror sync","origin":"direct maintenance API"})),now:now()?,
-        },||verify_archive(store,archived))?;
+        },|| { custody.validate().map_err(|e|cdr_store::StoreError::Integrity(e.to_string()))?; verify_archive(store,archived) })?;
         if matches!(intent.phase.as_str(), "delete_attempted" | "delete_unknown") {
             if remote.is_some() {
                 return Err(invalid(&format!(
@@ -115,6 +118,11 @@ impl MirrorSynchronizer {
             )?;
         }
         if intent.phase == "deleted" {
+            self.validate_before_retirement(
+                &custody,
+                room,
+                super::delete_guard::CleanupOutcome::PreviouslyConfirmed,
+            )?;
             cleanup::retire_mapping(&self.mirror_db, &intent, now()?)?;
             return Ok(true);
         }
@@ -173,7 +181,7 @@ impl MirrorSynchronizer {
                 "native source changed before DELETE; room preserved",
             ));
         }
-        if current.is_some() {
+        let outcome = if current.is_some() {
             let attempt = cleanup::transition_checked(
                 &self.mirror_db,
                 &intent,
@@ -181,6 +189,9 @@ impl MirrorSynchronizer {
                 "final archived revision validated; DELETE boundary",
                 now()?,
                 || {
+                    custody
+                        .validate()
+                        .map_err(|e| cdr_store::StoreError::Integrity(e.to_string()))?;
                     if verify_archive(store, archived)? != intent.source_json {
                         return Err(cdr_store::StoreError::Integrity(
                             "native source changed before DELETE".into(),
@@ -241,6 +252,7 @@ impl MirrorSynchronizer {
                     )));
                 }
             }
+            super::delete_guard::CleanupOutcome::Deleted
         } else {
             intent = cleanup::transition(
                 &self.mirror_db,
@@ -249,7 +261,9 @@ impl MirrorSynchronizer {
                 "authoritative Discord 404; no DELETE needed",
                 now()?,
             )?;
-        }
+            super::delete_guard::CleanupOutcome::ObservedMissing
+        };
+        self.validate_before_retirement(&custody, room, outcome)?;
         cleanup::retire_mapping(&self.mirror_db, &intent, now()?)?;
         Ok(true)
     }

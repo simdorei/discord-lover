@@ -97,7 +97,11 @@ impl Args {
             "codex-selected-command" => &["--selection-json", "--arguments-json", "--codex-home"],
             #[cfg(windows)]
             "codex-version" | "codex-version-worker" => &["--pid", "--identity", "--bot-identity"],
-            "backup-store" | "active-queue-count" | "retire-automatic-reserve" => &[],
+            "backup-store"
+            | "active-queue-count"
+            | "retire-automatic-reserve"
+            | "inspect-upgrade"
+            | "backup-upgrade" => &[],
             "authorize-saved-final" => &["--request-file"],
             "list-threads" => &["--limit"],
             "archive-thread" => &["--thread-id"],
