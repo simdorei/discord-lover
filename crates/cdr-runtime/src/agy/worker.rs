@@ -290,7 +290,6 @@ async fn execute(service: &AgyRuntime, job: &Job, target: &mut u64) -> Result<St
         &session.cwd,
         job.stop.clone(),
         &service.processes,
-        &job.id,
         move |id| {
             let database = database.clone();
             async move { database.save_conversation(target, &id).await }

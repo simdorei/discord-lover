@@ -32,10 +32,10 @@ async fn failed_result_and_sibling_panic_join_process_db_and_handlers_before_rec
     // account, or external service is invoked by this failure fixture.
     let exe = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
         .join("System32/WindowsPowerShell/v1.0/powershell.exe");
-    let (out, err) = f
+    let (stdin, out, err) = f
         .service
         .processes
-        .launch(
+        .launch_piped(
             "message:101",
             &exe,
             &[
@@ -47,7 +47,7 @@ async fn failed_result_and_sibling_panic_join_process_db_and_handlers_before_rec
             root,
         )
         .unwrap();
-    drop((out, err));
+    drop((stdin, out, err));
     f.service
         .submit(
             "message:101",

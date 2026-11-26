@@ -1,7 +1,10 @@
 //! Retain native process ownership until the complete owned tree is confirmed gone.
 use super::{
     AgyError, Result,
-    runner::process::{Child, Reader},
+    runner::{
+        Acp,
+        process::{Child, Reader, Writer},
+    },
 };
 use std::time::Duration;
 use std::{
@@ -10,54 +13,53 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// Custody key of the shared `agy acp --stdio` server. Job ids never collide
+/// with it, so per-job `cleanup` leaves the server alive; `cleanup_all` reaps it.
+pub(super) const ACP_KEY: &str = "acp:server";
+
 #[derive(Clone, Default)]
-pub(super) struct Processes(Arc<Mutex<HashMap<String, Child>>>);
+pub(super) struct Processes {
+    children: Arc<Mutex<HashMap<String, Child>>>,
+    pub acp: Arc<tokio::sync::Mutex<Option<Arc<Acp>>>>,
+}
 impl Processes {
-    pub fn launch(
+    fn children(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, Child>>> {
+        self.children
+            .lock()
+            .map_err(|_| AgyError::Invalid("AGY process custody unavailable".into()))
+    }
+    pub fn launch_piped(
         &self,
         id: &str,
         exe: &Path,
         args: &[String],
         cwd: &Path,
-    ) -> Result<(Reader, Reader)> {
-        let mut processes = self
-            .0
-            .lock()
-            .map_err(|_| AgyError::Invalid("AGY process custody unavailable".into()))?;
+    ) -> Result<(Writer, Reader, Reader)> {
+        let mut processes = self.children()?;
         if processes.contains_key(id) {
             return Err(AgyError::Invalid("AGY process already exists".into()));
         }
-        let (child, out, err) = super::runner::process::launch(exe, args, cwd)?;
+        let (child, stdin, out, err) = super::runner::process::launch_piped(exe, args, cwd)?;
         processes.insert(id.into(), child);
-        Ok((out, err))
+        Ok((stdin, out, err))
     }
     pub fn count(&self) -> usize {
-        self.0.lock().map_or(usize::MAX, |p| p.len())
+        self.children.lock().map_or(usize::MAX, |p| p.len())
     }
     pub fn try_wait(&self, id: &str) -> Result<Option<i32>> {
-        self.0
-            .lock()
-            .map_err(|_| AgyError::Invalid("AGY process custody unavailable".into()))?
+        self.children()?
             .get_mut(id)
             .ok_or_else(|| AgyError::Invalid("AGY process custody missing".into()))?
             .try_wait()
     }
     pub fn kill(&self, id: &str) -> Result<()> {
-        if let Some(child) = self
-            .0
-            .lock()
-            .map_err(|_| AgyError::Invalid("AGY process custody unavailable".into()))?
-            .get_mut(id)
-        {
+        if let Some(child) = self.children()?.get_mut(id) {
             child.kill()?;
         }
         Ok(())
     }
     fn reap(&self, id: &str) -> Result<bool> {
-        let mut all = self
-            .0
-            .lock()
-            .map_err(|_| AgyError::Invalid("AGY process custody unavailable".into()))?;
+        let mut all = self.children()?;
         let Some(child) = all.get_mut(id) else {
             return Ok(true);
         };
@@ -82,13 +84,9 @@ impl Processes {
         }
     }
     pub async fn cleanup_all(&self) -> Result<()> {
-        let ids: Vec<String> = self
-            .0
-            .lock()
-            .map_err(|_| AgyError::Invalid("AGY process custody unavailable".into()))?
-            .keys()
-            .cloned()
-            .collect();
+        // Forget the shared ACP connection first so no turn reuses a server being reaped.
+        *self.acp.lock().await = None;
+        let ids: Vec<String> = self.children()?.keys().cloned().collect();
         let mut tasks = tokio::task::JoinSet::new();
         for id in ids {
             let owner = self.clone();

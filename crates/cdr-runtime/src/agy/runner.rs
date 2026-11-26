@@ -1,155 +1,38 @@
-//! The official CLI owns authentication and tools. This adapter only consumes
-//! its documented print/stream-json protocol; it never reads Google tokens.
-use super::{AgyError, Result, config::AgyConfig};
-use futures_util::FutureExt;
-use serde::Deserialize;
-use std::future::Future;
-use std::path::Path;
+//! The official CLI owns authentication and tools. This adapter speaks ACP
+//! JSON-RPC to one persistent `agy acp --stdio` server shared by every turn;
+//! it never reads Google tokens.
+use super::{
+    AgyError, Result,
+    config::AgyConfig,
+    processes::{ACP_KEY, Processes},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    path::Path,
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+use std::{sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-    sync::watch,
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    sync::{mpsc, oneshot, watch},
 };
 
 pub(super) mod process;
 
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
-#[derive(Deserialize)]
-#[serde(tag = "event")]
-enum Event {
-    #[serde(rename = "init")]
-    Init { conversation_id: String },
-    #[serde(rename = "step_update")]
-    Step { step_update: Step },
-    #[serde(rename = "result")]
-    Result { result: Final },
-    #[serde(other)]
-    Other,
-}
-#[derive(Deserialize)]
-struct Step {
-    conversation_id: Option<String>,
-    text_delta: Option<String>,
-}
-#[derive(Deserialize)]
-struct Final {
-    conversation_id: Option<String>,
-    status: Option<String>,
-    response: Option<String>,
-}
-
-#[derive(Default)]
-struct Output {
-    conversation: Option<String>,
-    text: String,
-    result: Option<Final>,
-}
-
-impl Output {
-    fn consume(&mut self, line: &str, persist: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
-        if line.trim().is_empty() {
-            return Ok(());
-        }
-        if line.len() > MAX_OUTPUT_BYTES {
-            return Err(AgyError::Protocol("AGY event exceeds output limit".into()));
-        }
-        let event: Event = serde_json::from_str(line).map_err(|_| {
-            AgyError::Protocol(
-                "AGY returned malformed stream-json; check the CLI version and login".into(),
-            )
-        })?;
-        let id = match &event {
-            Event::Init { conversation_id } => Some(conversation_id.as_str()),
-            Event::Step { step_update } => step_update.conversation_id.as_deref(),
-            Event::Result { result } => result.conversation_id.as_deref(),
-            Event::Other => None,
-        };
-        if let Some(id) = id.filter(|id| !id.is_empty()) {
-            if self.conversation.as_deref().is_some_and(|old| old != id) {
-                return Err(AgyError::Protocol(
-                    "AGY conversation identity changed during execution".into(),
-                ));
-            }
-            if self.conversation.is_none() {
-                persist(id)?;
-                self.conversation = Some(id.to_owned());
-            }
-        }
-        match event {
-            Event::Step { step_update } => {
-                if let Some(delta) = step_update.text_delta {
-                    if self.text.len().saturating_add(delta.len()) > MAX_OUTPUT_BYTES {
-                        return Err(AgyError::Protocol(
-                            "AGY response exceeds output limit".into(),
-                        ));
-                    }
-                    self.text.push_str(&delta);
-                }
-            }
-            Event::Result { result } => {
-                if self.result.is_some() {
-                    return Err(AgyError::Protocol(
-                        "AGY emitted more than one final result".into(),
-                    ));
-                }
-                self.result = Some(result);
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn finish(self, code: i32, _stderr: &str) -> Result<String> {
-        if code != 0 {
-            return Err(AgyError::Protocol(format!(
-                "AGY exited with code {code}; CLI diagnostics were withheld because they may contain credentials"
-            )));
-        }
-        let result = self.result.ok_or_else(|| {
-            AgyError::Protocol(
-                "AGY exited without a final result; check login or pending CLI permissions".into(),
-            )
-        })?;
-        if result.status.as_deref() != Some("SUCCESS") {
-            return Err(AgyError::Protocol("AGY returned an unsuccessful result; no automatic retry or credential change was performed".into()));
-        }
-        if self.conversation.is_none() {
-            return Err(AgyError::Protocol(
-                "AGY completed without a conversation id".into(),
-            ));
-        }
-        let text = result
-            .response
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(self.text);
-        if text.trim().is_empty() {
-            return Err(AgyError::Protocol(
-                "AGY completed without response text".into(),
-            ));
-        }
-        Ok(text)
-    }
-}
-
-pub(super) fn arguments(
-    config: &AgyConfig,
-    prompt: &str,
-    conversation: Option<&str>,
-    cwd: &Path,
-) -> Vec<String> {
-    let mut args = vec![
-        "-p".into(),
-        prompt.into(),
-        "--output-format".into(),
-        "stream-json".into(),
-        "--add-dir".into(),
-        cwd.to_string_lossy().into_owned(),
-    ];
-    if let Some(id) = conversation {
-        args.extend(["--conversation".into(), id.into()]);
-    }
-    if let Some(model) = &config.model {
-        args.extend(["--model".into(), model.clone()]);
+pub(super) fn acp_arguments(config: &AgyConfig) -> Vec<String> {
+    let mut args = vec!["acp".into(), "--stdio".into()];
+    for project in &config.projects {
+        args.extend([
+            "--add-dir".into(),
+            project.cwd.to_string_lossy().into_owned(),
+        ]);
     }
     if config.auto_approve {
         args.push("--dangerously-skip-permissions".into());
@@ -157,107 +40,330 @@ pub(super) fn arguments(
     args
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one CLI request carries persistence, cancellation and owned-process dependencies"
-)]
+/// One live ACP server connection: responses are routed by request id and
+/// `session/update` notifications by session id, so concurrent turns share it.
+pub(super) struct Acp {
+    stdin: tokio::sync::Mutex<process::Writer>,
+    next: AtomicU64,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
+    sessions: Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>,
+    loaded: Mutex<HashSet<String>>,
+    closed: AtomicBool,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
+    mutex
+        .lock()
+        .map_err(|_| AgyError::Invalid("AGY ACP state unavailable".into()))
+}
+
+impl Acp {
+    async fn write(&self, message: &Value) -> Result<()> {
+        let mut line = serde_json::to_vec(message)?;
+        line.push(b'\n');
+        let mut stdin = self.stdin.lock().await;
+        let written = async {
+            stdin.write_all(&line).await?;
+            stdin.flush().await
+        }
+        .await;
+        if written.is_err() {
+            self.closed.store(true, Ordering::Release);
+        }
+        written.map_err(|_| AgyError::Protocol("AGY ACP server stopped accepting input".into()))
+    }
+
+    async fn send(&self, method: &str, params: Value) -> Result<oneshot::Receiver<Value>> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = oneshot::channel();
+        {
+            // Checked under the lock `close` clears, so no waiter is stranded.
+            let mut pending = lock(&self.pending)?;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(AgyError::Protocol("AGY ACP server has exited".into()));
+            }
+            pending.insert(id, sender);
+        }
+        self.write(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await?;
+        Ok(receiver)
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let response = self.send(method, params).await?;
+        result(method, response.await)
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.clear();
+        }
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.clear();
+        }
+    }
+}
+
+fn result(
+    method: &str,
+    response: std::result::Result<Value, oneshot::error::RecvError>,
+) -> Result<Value> {
+    let mut response = response
+        .map_err(|_| AgyError::Protocol(format!("AGY ACP server exited during {method}")))?;
+    if let Some(error) = response.get("error") {
+        let detail: String = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error")
+            .chars()
+            .take(300)
+            .collect();
+        return Err(AgyError::Protocol(format!("{method} failed: {detail}")));
+    }
+    Ok(response.get_mut("result").map(Value::take).unwrap_or_default())
+}
+
+fn error_reply(id: &Value, message: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":message}})
+}
+
+fn permission_reply(auto_approve: bool, id: &Value, params: &Value) -> Value {
+    let option = params["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|o| o["kind"].as_str().is_some_and(|k| k.starts_with("allow")))
+        .min_by_key(|o| o["kind"] != "allow_once")
+        .and_then(|o| o["optionId"].as_str());
+    match option {
+        Some(option) if auto_approve => json!({"jsonrpc":"2.0","id":id,
+            "result":{"outcome":{"outcome":"selected","optionId":option}}}),
+        _ => error_reply(id, "AGY permission requests require auto_approve"),
+    }
+}
+
+async fn read(acp: Arc<Acp>, stdout: process::Reader, auto_approve: bool) {
+    let mut stdout = BufReader::new(stdout);
+    let mut buffer = Vec::new();
+    while let Ok(Some(line)) = bounded_line(&mut stdout, &mut buffer).await {
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        match (message["method"].as_str(), message.get("id")) {
+            // Server requests are always answered so the server never deadlocks.
+            (Some(method), Some(id)) => {
+                let reply = if method == "session/request_permission" {
+                    permission_reply(auto_approve, id, &message["params"])
+                } else {
+                    error_reply(id, "method not supported by this client")
+                };
+                if acp.write(&reply).await.is_err() {
+                    break;
+                }
+            }
+            (Some("session/update"), None) => {
+                let session = message["params"]["sessionId"].as_str().unwrap_or_default();
+                if let Ok(sessions) = acp.sessions.lock()
+                    && let Some(sender) = sessions.get(session)
+                {
+                    let _ = sender.send(message["params"]["update"].clone());
+                }
+            }
+            (None, Some(id)) => {
+                let waiter = id
+                    .as_u64()
+                    .and_then(|id| acp.pending.lock().ok()?.remove(&id));
+                if let Some(waiter) = waiter {
+                    let _ = waiter.send(message);
+                }
+            }
+            _ => {}
+        }
+    }
+    acp.close();
+}
+
+async fn connect(config: &AgyConfig, cwd: &Path, processes: &Processes) -> Result<Arc<Acp>> {
+    let mut slot = processes.acp.lock().await;
+    if let Some(acp) = slot.as_ref()
+        && !acp.closed.load(Ordering::Acquire)
+        && matches!(processes.try_wait(ACP_KEY), Ok(None))
+    {
+        return Ok(Arc::clone(acp));
+    }
+    *slot = None;
+    // A crashed or disconnected server is reaped before its replacement starts.
+    processes.cleanup(ACP_KEY).await?;
+    let (stdin, stdout, mut stderr) =
+        processes.launch_piped(ACP_KEY, &config.executable, &acp_arguments(config), cwd)?;
+    // Diagnostics may contain credentials: drain them unread to avoid pipe deadlock.
+    tokio::spawn(async move { tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await });
+    let acp = Arc::new(Acp {
+        stdin: tokio::sync::Mutex::new(stdin),
+        next: AtomicU64::new(1),
+        pending: Mutex::default(),
+        sessions: Mutex::default(),
+        loaded: Mutex::default(),
+        closed: AtomicBool::new(false),
+    });
+    tokio::spawn(read(Arc::clone(&acp), stdout, config.auto_approve));
+    let initialized = tokio::time::timeout(
+        Duration::from_secs(30),
+        acp.call(
+            "initialize",
+            json!({"protocolVersion":1,"clientCapabilities":{}}),
+        ),
+    )
+    .await;
+    match initialized {
+        Ok(Ok(result)) if result.get("protocolVersion").is_some() => {}
+        failure => {
+            processes.cleanup(ACP_KEY).await?;
+            return Err(match failure {
+                Ok(Err(error)) => error,
+                _ => AgyError::Protocol("AGY ACP initialize did not complete".into()),
+            });
+        }
+    }
+    *slot = Some(Arc::clone(&acp));
+    Ok(acp)
+}
+
+async fn open_session(
+    acp: &Acp,
+    config: &AgyConfig,
+    conversation: Option<&str>,
+    cwd: &str,
+) -> Result<String> {
+    let session = match conversation {
+        Some(id) if lock(&acp.loaded)?.contains(id) => return Ok(id.to_owned()),
+        Some(id) => {
+            acp.call(
+                "session/resume",
+                json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
+            )
+            .await?;
+            id.to_owned()
+        }
+        None => acp
+            .call("session/new", json!({"cwd":cwd,"mcpServers":[]}))
+            .await?
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| AgyError::Protocol("AGY session/new returned no sessionId".into()))?
+            .to_owned(),
+    };
+    if let Some(model) = config.model.as_deref().filter(|m| !m.is_empty())
+        && let Err(error) = acp
+            .call(
+                "session/set_model",
+                json!({"sessionId":session,"modelId":model}),
+            )
+            .await
+    {
+        // The session stays usable on the CLI default model.
+        eprintln!("agy_set_model_failed model={model} error={error}");
+    }
+    lock(&acp.loaded)?.insert(session.clone());
+    Ok(session)
+}
+
+fn append(text: &mut String, update: &Value) -> Result<()> {
+    if update["sessionUpdate"] != "agent_message_chunk" {
+        return Ok(());
+    }
+    let Some(chunk) = update["content"]["text"].as_str() else {
+        return Ok(());
+    };
+    if text.len().saturating_add(chunk.len()) > MAX_OUTPUT_BYTES {
+        return Err(AgyError::Protocol("AGY response exceeds output limit".into()));
+    }
+    text.push_str(chunk);
+    Ok(())
+}
+
+async fn prompt_turn(
+    acp: &Acp,
+    session: &str,
+    prompt: &str,
+    stop: &mut watch::Receiver<bool>,
+    updates: &mut mpsc::UnboundedReceiver<Value>,
+) -> Result<String> {
+    let mut response = acp
+        .send(
+            "session/prompt",
+            json!({"sessionId":session,"prompt":[{"type":"text","text":prompt}]}),
+        )
+        .await?;
+    let mut text = String::new();
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            _ = stop.changed() => break Err(AgyError::Stopped),
+            Some(update) = updates.recv() => if let Err(error) = append(&mut text, &update) {
+                break Err(error);
+            },
+            response = &mut response => break Ok(response),
+        }
+    };
+    let response = match outcome {
+        Ok(response) => response,
+        Err(error) => {
+            // ACP cancel is a notification; the server stays up for later turns.
+            let _ = acp
+                .write(&json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}}))
+                .await;
+            return Err(error);
+        }
+    };
+    // The reader routes updates before the response, so all chunks are queued.
+    while let Ok(update) = updates.try_recv() {
+        append(&mut text, &update)?;
+    }
+    let result = result("session/prompt", response)?;
+    let text = result
+        .get("response")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map_or(text, str::to_owned);
+    if text.trim().is_empty() {
+        return Err(AgyError::Protocol(
+            "AGY completed without response text".into(),
+        ));
+    }
+    Ok(text)
+}
+
 pub(super) async fn execute<Fut: Future<Output = Result<()>> + Send>(
     config: &AgyConfig,
     prompt: &str,
     conversation: Option<&str>,
     cwd: &Path,
-    stop: watch::Receiver<bool>,
-    processes: &super::processes::Processes,
-    request: &str,
-    persist: impl FnMut(String) -> Fut + Send,
-) -> Result<String> {
-    execute_owned(
-        &config.executable,
-        &arguments(config, prompt, conversation, cwd),
-        cwd,
-        stop,
-        processes,
-        request,
-        persist,
-    )
-    .await
-}
-
-async fn execute_owned<Fut: Future<Output = Result<()>> + Send>(
-    executable: &Path,
-    args: &[String],
-    cwd: &Path,
     mut stop: watch::Receiver<bool>,
-    processes: &super::processes::Processes,
-    request: &str,
+    processes: &Processes,
     mut persist: impl FnMut(String) -> Fut + Send,
 ) -> Result<String> {
     if *stop.borrow() {
         return Err(AgyError::Stopped);
     }
-    let (stdout, stderr) = processes.launch(request, executable, args, cwd)?;
-    let mut stdout = BufReader::new(stdout);
-    let mut line_buffer = Vec::new();
-    let mut stderr = BufReader::new(stderr);
-    // Keep a bounded diagnostic prefix but continue draining to avoid pipe deadlock.
-    let mut stderr_task = tokio::spawn(async move {
-        let mut bytes = Vec::new();
-        (&mut stderr).take(8192).read_to_end(&mut bytes).await?;
-        tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await?;
-        Ok::<_, std::io::Error>(String::from_utf8_lossy(&bytes).into_owned())
-    });
-    let result=std::panic::AssertUnwindSafe(async {
-        let mut output=Output::default();
-        let mut exited=None;
-        let mut exited_at=None;
-        let mut poll=tokio::time::interval(std::time::Duration::from_millis(100));
-        loop {
-            tokio::select! {
-                biased;
-                _=stop.changed()=>return Err(AgyError::Stopped),
-                line=bounded_line(&mut stdout,&mut line_buffer)=> {
-                    let Some(line)=line? else { break; };
-                    let mut identity=None;
-                    output.consume(&line,&mut |id| {identity=Some(id.to_owned());Ok(())})?;
-                    if let Some(identity)=identity {persist(identity).await?;}
-                }
-                _=poll.tick()=> {
-                    if exited.is_none() && let Some(code)=processes.try_wait(request)? {
-                        exited=Some(code); exited_at=Some(tokio::time::Instant::now()); processes.kill(request)?;
-                    }
-                    if exited_at.is_some_and(|at|at.elapsed()>std::time::Duration::from_secs(3)) {
-                        return Err(AgyError::Protocol("AGY stdout did not close after process exit".into()));
-                    }
-                }
-            }
-        }
-        let code=loop {
-            if let Some(code)=exited { break code; }
-            if let Some(code)=processes.try_wait(request)? { break code; }
-            tokio::select! {
-                _=stop.changed()=>return Err(AgyError::Stopped),
-                ()=tokio::time::sleep(std::time::Duration::from_millis(50))=>{}
-            }
-        };
-        Ok((output,code))
-    }).catch_unwind().await.unwrap_or_else(|_|Err(AgyError::Protocol("AGY stream task panicked".into())));
-    // Dropping the Windows Job Object also kills spawned tools, including on an
-    // error or cancellation before the first stream event.
-    let cleanup = processes.cleanup(request).await;
-    let stderr = if let Ok(result) =
-        tokio::time::timeout(std::time::Duration::from_secs(3), &mut stderr_task).await
-    {
-        result.map_err(|_| AgyError::Protocol("AGY stderr reader failed".into()))??
-    } else {
-        stderr_task.abort();
-        let _ = stderr_task.await;
-        return Err(AgyError::Protocol(
-            "AGY stderr did not close after cleanup".into(),
-        ));
+    let acp = connect(config, cwd, processes).await?;
+    let cwd = cwd.to_string_lossy();
+    let session = tokio::select! {
+        biased;
+        _ = stop.changed() => return Err(AgyError::Stopped),
+        session = open_session(&acp, config, conversation, &cwd) => session?,
     };
-    cleanup?;
-    let (output, code) = result?;
-    output.finish(code, &stderr)
+    // The identity is durable before any prompt can create unrecoverable work.
+    persist(session.clone()).await?;
+    let (sender, mut updates) = mpsc::unbounded_channel();
+    lock(&acp.sessions)?.insert(session.clone(), sender);
+    let outcome = prompt_turn(&acp, &session, prompt, &mut stop, &mut updates).await;
+    if let Ok(mut sessions) = acp.sessions.lock() {
+        sessions.remove(&session);
+    }
+    outcome
 }
 
 async fn bounded_line(
@@ -280,21 +386,6 @@ async fn bounded_line(
     let line = String::from_utf8(std::mem::take(bytes))
         .map_err(|_| AgyError::Protocol("AGY output is not UTF-8".into()))?;
     Ok(Some(line))
-}
-
-#[cfg(all(test, windows))]
-async fn execute_process(
-    executable: &Path,
-    args: &[String],
-    cwd: &Path,
-    stop: watch::Receiver<bool>,
-    mut persist: impl FnMut(&str) -> Result<()> + Send,
-) -> Result<String> {
-    let processes = super::processes::Processes::default();
-    execute_owned(executable, args, cwd, stop, &processes, "test", move |id| {
-        std::future::ready(persist(&id))
-    })
-    .await
 }
 
 #[cfg(test)]
