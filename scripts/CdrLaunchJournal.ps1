@@ -1,4 +1,4 @@
-# Detached Windows PowerShell can inherit a PowerShell 7 module path.
+﻿# Detached Windows PowerShell can inherit a PowerShell 7 module path.
 # Load the utility module for this host so Get-FileHash remains available.
 Import-Module -Name (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1') -ErrorAction Stop
 if (-not (Get-Command Get-CdrProcessObservation -ErrorAction SilentlyContinue)) {
@@ -120,7 +120,7 @@ function Set-CdrLaunchStarting {
     if ($script:CdrLaunchJournalPath) {
         $record = Read-CdrLaunchJournal $script:CdrLaunchJournalPath
         if ($record.Phase -ne 'prepared') { throw 'Launch already attempted; refusing duplicate start' }
-        $isMaintenanceLaunch = ($record.Operation -like 'maintenance:*' -or $record.Operation -like 'deployment:*')
+        $isMaintenanceLaunch = ($record.Operation -like 'maintenance:*' -or $record.Operation -like 'deployment:*' -or $record.Operation -like 'upgrade:*')
     }
     $callerRepoRoot = Get-Variable -Name RepoRoot -ValueOnly -ErrorAction SilentlyContinue
     $callerBinaryPath = [string](Get-Variable -Name BinaryPath -ValueOnly -ErrorAction SilentlyContinue)
