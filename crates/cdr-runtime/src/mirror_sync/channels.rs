@@ -121,6 +121,7 @@ impl MirrorSynchronizer {
             now()?,
             keys_match,
         )?;
+        let _ = self.ownership.remember_codex(channel.id);
         Ok(channel)
     }
 

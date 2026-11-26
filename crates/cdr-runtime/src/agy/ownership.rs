@@ -150,7 +150,7 @@ impl AgyOwnership {
         let guild = self.guild;
         match self
             .worker()?
-            .call_with_budget(super::blocking::OWNERSHIP_BUDGET, move || {
+            .call_with_budget(super::blocking::DB_BUDGET, move || {
                 read_snapshot(&root, &mirror, guild)
             })
             .await
@@ -239,6 +239,12 @@ impl AgyOwnership {
             s.agy.insert(id, parent);
         })
     }
+    /// Record a freshly created or synced Codex room so AGY routing immediately permits it.
+    pub fn remember_codex(&self, id: u64) -> Result<()> {
+        self.update(|s| {
+            s.codex.insert(id);
+        })
+    }
     pub(super) fn creations_settled(&self, receipt: &str) -> Result<()> {
         self.update(|s| {
             s.pending_creations.remove(receipt);
@@ -266,12 +272,16 @@ impl AgyOwnership {
     fn classify_topology(&self, s: &Snapshot, t: &TopologySnapshot, id: u64) -> Owner {
         let mut cursor = Some(id);
         let mut agy = false;
+        let mut codex = s.codex.contains(&id);
         let mut verified = false;
         for depth in 0..4 {
             let Some(current) = cursor else {
                 verified = true;
                 break;
             };
+            if s.codex.contains(&current) {
+                codex = true;
+            }
             if s.agy.contains_key(&current) {
                 agy = true;
                 break;
@@ -294,23 +304,19 @@ impl AgyOwnership {
             }
         }
         if agy {
-            return if s.codex.contains(&id) {
-                Owner::Conflict
-            } else {
-                Owner::Agy
-            };
+            return if codex { Owner::Conflict } else { Owner::Agy };
         }
         if s.never_configured && s.available {
-            return if s.codex.contains(&id) {
+            return if codex {
                 Owner::Codex
             } else {
                 Owner::Unmanaged
             };
         }
-        if !verified || (!s.available && !s.codex.contains(&id)) {
+        if !verified || (!s.available && !codex) {
             return Owner::Uncertain;
         }
-        if s.codex.contains(&id) {
+        if codex {
             Owner::Codex
         } else if !s.pending_creations.is_empty() {
             Owner::Uncertain

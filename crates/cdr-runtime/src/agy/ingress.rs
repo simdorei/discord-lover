@@ -8,7 +8,7 @@ use twilight_model::{
     http::interaction::InteractionResponse,
 };
 
-const HELP: &str = "AGY 전용 채널입니다. 프로젝트 채널에 질문하면 새 대화가 생기고, 대화 안에서는 이어서 답합니다.\n!new 질문 · !ask 질문 · !stop · !status\n/new · /ask · /stop · /status 도 사용할 수 있습니다. Codex sync·모델 설정은 Codex 채널에서 실행해 주세요.";
+const HELP: &str = "AGY 전용 채널입니다. 프로젝트 채널에 질문하면 새 대화가 생기고, 대화 안에서는 이어서 답합니다.\n!new 질문 · !task 질문 · !ask 질문 · !stop · !status\n/new · /ask · /stop · /status 도 사용할 수 있습니다. Codex sync·모델 설정은 Codex 채널에서 실행해 주세요.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Action {
@@ -33,11 +33,11 @@ fn parse(text: &str) -> Action {
     let (command, body) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     let body = body.trim();
     match command {
-        "!new" | "!ask" if !body.is_empty() => Action::Prompt {
+        "!new" | "!task" | "!ask" if !body.is_empty() => Action::Prompt {
             prompt: body.into(),
-            new: command == "!new",
+            new: matches!(command, "!new" | "!task"),
         },
-        "!new" | "!ask" => {
+        "!new" | "!task" | "!ask" => {
             Action::Reject("명령 뒤에 질문을 입력해 주세요. 예: !new 이 프로젝트를 살펴봐")
         }
         "!stop" if body.is_empty() => Action::Stop,
@@ -293,7 +293,7 @@ pub(super) fn slash_action(event: &Interaction) -> Action {
         );
     }
     match data.name.as_str() {
-        "new" | "ask" => {
+        "new" | "task" | "ask" => {
             let prompt = data.options.iter().find_map(|o| {
                 if let CommandOptionValue::String(value) = &o.value {
                     Some(value.trim())
@@ -305,7 +305,7 @@ pub(super) fn slash_action(event: &Interaction) -> Action {
                 Action::Reject("질문을 입력해 주세요."),
                 |prompt| Action::Prompt {
                     prompt: prompt.into(),
-                    new: data.name == "new",
+                    new: matches!(data.name.as_str(), "new" | "task"),
                 },
             )
         }

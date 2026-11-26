@@ -157,6 +157,15 @@ function Show-CdrAgySettings {
         if ($null -ne $Settings) {
             $exe.Text=[string]$Settings.config.executable
             foreach ($project in $Settings.config.projects) {[void]$grid.Rows.Add([string]$project.name,[string]$project.cwd);$existing[[string]$project.name]=$project}
+        } else {
+            $cmd=Get-Command agy.exe,agy.cmd -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($null -ne $cmd) {$exe.Text=[string]$cmd.Source}
+            elseif ($env:USERPROFILE -and (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.gemini\bin\agy.exe'))) {$exe.Text=(Join-Path $env:USERPROFILE '.gemini\bin\agy.exe')}
+            if ($script:AgyRoot -and (Test-Path -LiteralPath $script:AgyRoot)) {
+                $leaf=(Split-Path -Leaf $script:AgyRoot).ToLowerInvariant() -replace '[^a-z0-9-]+','-' -replace '^-+|-$',''
+                if (-not $leaf) {$leaf='workspace'}
+                [void]$grid.Rows.Add($leaf,$script:AgyRoot)
+            }
         }
         $save=New-Object Windows.Forms.Button;$save.Text='Save (keep AGY off)';$save.SetBounds(420,325,210,32);$save.DialogResult=[Windows.Forms.DialogResult]::OK;$form.Controls.Add($save)
         $cancel=New-Object Windows.Forms.Button;$cancel.Text='Cancel';$cancel.SetBounds(310,325,100,32);$cancel.DialogResult=[Windows.Forms.DialogResult]::Cancel;$form.Controls.Add($cancel)

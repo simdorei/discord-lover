@@ -8,7 +8,7 @@ use std::sync::{
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
-pub const DB_BUDGET: Duration = Duration::from_millis(250);
+pub const DB_BUDGET: Duration = Duration::from_secs(2);
 // Leave scheduling/publication headroom inside the 100 ms startup contract.
 pub const OWNERSHIP_BUDGET: Duration = Duration::from_millis(75);
 const CAPACITY: usize = 64;

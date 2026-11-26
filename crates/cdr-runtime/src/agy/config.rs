@@ -29,6 +29,123 @@ pub struct Project {
 }
 
 impl AgyConfig {
+    pub fn discover_executable() -> Option<PathBuf> {
+        let candidates = if cfg!(windows) {
+            &["agy.exe", "agy.cmd"][..]
+        } else {
+            &["agy"][..]
+        };
+        if let Some(paths) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                for name in candidates {
+                    let path = dir.join(name);
+                    if path.is_absolute() && path.is_file() {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+        for (var, suffix) in [
+            ("USERPROFILE", r".gemini\bin\agy.exe"),
+            ("LOCALAPPDATA", r"Programs\Antigravity\agy.exe"),
+        ] {
+            if let Some(base) = std::env::var_os(var) {
+                let path = PathBuf::from(base).join(suffix);
+                if path.is_absolute() && path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn default_projects(root: &Path, mirror_db: &Path) -> Vec<Project> {
+        let mut projects = Vec::new();
+        let mut names = BTreeSet::new();
+        let mut seen_cwds = BTreeSet::new();
+        let mut push = |raw_name: &str, cwd: PathBuf, projects: &mut Vec<Project>| {
+            if projects.len() >= 20 || !cwd.is_absolute() || !cwd.is_dir() {
+                return;
+            }
+            let key = cwd.to_string_lossy().to_lowercase();
+            if !seen_cwds.insert(key) {
+                return;
+            }
+            let base = sanitize_project_name(raw_name);
+            let mut name = base.clone();
+            let mut index = 2usize;
+            while !names.insert(name.clone()) {
+                let suffix = format!("-{index}");
+                let limit = 60usize.saturating_sub(suffix.len());
+                let stem: String = base.chars().take(limit).collect();
+                name = format!("{stem}{suffix}");
+                index += 1;
+            }
+            projects.push(Project {
+                name,
+                cwd,
+                channel_id: None,
+            });
+        };
+        if mirror_db.is_file()
+            && let Ok(db) = rusqlite::Connection::open_with_flags(
+                mirror_db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            && let Ok(mut stmt) = db.prepare(
+                "SELECT project_key, COALESCE(project_name, '') FROM mirror_projects ORDER BY rowid ASC",
+            )
+            && let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+        {
+            for (cwd_raw, label) in rows.flatten() {
+                let cwd = PathBuf::from(&cwd_raw);
+                let raw_name = if label.trim().is_empty() {
+                    cwd.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("workspace")
+                        .to_owned()
+                } else {
+                    label.trim().to_owned()
+                };
+                push(&raw_name, cwd, &mut projects);
+            }
+        }
+        if projects.is_empty() {
+            let fallback = root
+                .canonicalize()
+                .or_else(|_| std::path::absolute(root))
+                .unwrap_or_else(|_| root.to_owned());
+            let name = fallback
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("default")
+                .to_owned();
+            push(&name, fallback, &mut projects);
+        }
+        projects
+    }
+
+    pub fn discover_default(root: &Path, mirror_db: &Path) -> Result<Self> {
+        let executable = Self::discover_executable().ok_or_else(|| {
+            AgyError::Invalid(
+                "AGY 실행 파일(agy.exe)을 PATH 또는 기본 설치 경로에서 찾지 못했습니다. 트레이의 AGY settings... 에서 지정해 주세요."
+                    .into(),
+            )
+        })?;
+        let config = Self {
+            executable,
+            projects: Self::default_projects(root, mirror_db),
+            category_id: None,
+            model: None,
+            auto_approve: true,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
     pub fn from_environment(
         environment: &BTreeMap<String, String>,
         root: &Path,
@@ -161,4 +278,38 @@ pub(super) fn read_bounded(path: &Path) -> Result<Vec<u8>> {
         return Err(AgyError::Invalid("AGY settings exceed 128 KiB".into()));
     }
     Ok(bytes)
+}
+
+fn sanitize_project_name(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_hyphen = false;
+    for ch in raw.chars() {
+        let mapped = if ch.is_ascii_alphanumeric() {
+            Some(ch.to_ascii_lowercase())
+        } else if ch == '-' || ch == '_' || ch.is_whitespace() {
+            Some('-')
+        } else {
+            None
+        };
+        if let Some(c) = mapped {
+            if c == '-' {
+                if !out.is_empty() && !prev_hyphen {
+                    out.push('-');
+                    prev_hyphen = true;
+                }
+            } else {
+                out.push(c);
+                prev_hyphen = false;
+            }
+        }
+        if out.len() >= 55 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "workspace".into()
+    } else {
+        trimmed.into()
+    }
 }

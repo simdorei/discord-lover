@@ -135,6 +135,8 @@ impl MirrorSynchronizer {
                 },
                 expected,
             )?;
+            let _ = self.ownership.remember_codex(parent);
+            let _ = self.ownership.remember_codex(channel.id);
             result.threads += 1;
         }
         result.projects = projects.len();

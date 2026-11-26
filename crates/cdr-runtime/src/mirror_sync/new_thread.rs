@@ -88,6 +88,8 @@ impl MirrorSynchronizer {
             expected,
             project_key.as_deref(),
         )?;
+        let _ = self.ownership.remember_codex(parent);
+        let _ = self.ownership.remember_codex(channel.id);
         Ok(channel.id)
     }
 }

@@ -455,11 +455,24 @@ impl Manager {
                 let writer = self.writer.as_ref().ok_or_else(|| {
                     AgyError::Invalid("AGY 설정 작성 권한을 확인할 수 없습니다.".into())
                 })?;
+                let default_config = if self.handle.settings()?.is_none() {
+                    let root = self.resources.root.clone();
+                    let mirror_db = self.resources.mirror_db.clone();
+                    Some(
+                        self.handle
+                            .ownership
+                            .worker()?
+                            .call(move || AgyConfig::discover_default(&root, &mirror_db))
+                            .await?,
+                    )
+                } else {
+                    None
+                };
                 let saved = writer
                     .save_async(
                         &self.handle.ownership.worker()?,
                         expected_revision,
-                        None,
+                        default_config,
                         Some(true),
                     )
                     .await?;
@@ -697,12 +710,21 @@ impl Manager {
                 "AGY를 끄고 모든 작업 정리가 끝난 뒤 로그인해 주세요.".into(),
             ));
         }
-        let settings = self.handle.settings()?.ok_or_else(|| {
-            AgyError::Invalid("먼저 AGY 실행 파일과 프로젝트를 설정해 주세요.".into())
-        })?;
+        let settings = match self.handle.settings()? {
+            Some(s) => s.config,
+            None => {
+                let root = self.resources.root.clone();
+                let mirror_db = self.resources.mirror_db.clone();
+                self.handle
+                    .ownership
+                    .worker()?
+                    .call(move || AgyConfig::discover_default(&root, &mirror_db))
+                    .await?
+            }
+        };
         self.cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.login
-            .launch(settings.config, &self.handle.ownership.worker()?)
+            .launch(settings, &self.handle.ownership.worker()?)
             .await?;
         self.view.transition(
             Phase::Checking,
