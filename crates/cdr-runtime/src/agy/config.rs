@@ -29,6 +29,7 @@ pub struct Project {
 }
 
 impl AgyConfig {
+    #[must_use]
     pub fn discover_executable() -> Option<PathBuf> {
         let candidates = if cfg!(windows) {
             &["agy.exe", "agy.cmd"][..]
@@ -59,6 +60,7 @@ impl AgyConfig {
         None
     }
 
+    #[must_use]
     pub fn default_projects(root: &Path, mirror_db: &Path) -> Vec<Project> {
         let mut projects = Vec::new();
         let mut names = BTreeSet::new();

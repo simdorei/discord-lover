@@ -334,6 +334,10 @@ impl AgyOwnership {
         let epoch = self.topology_epoch();
         let mut current = Some(id);
         let mut observed = Vec::new();
+        // When pending_creations is non-empty, only channels already known to gateway
+        // topology or previously verified in this epoch could still be an unconfirmed
+        // new AGY room before confirm_container; an unknown channel cannot be resolved
+        // by REST without risking transient rate-limit/timeout faults during polling.
         for _ in 0..4 {
             let Some(channel) = current else {
                 break;
@@ -344,6 +348,17 @@ impl AgyOwnership {
                 .is_ok_and(|s| s.agy.contains_key(&channel))
             {
                 break;
+            }
+            if let Some(parent) = self
+                .topology
+                .read()
+                .ok()
+                .and_then(|t| t.read(|t| t.channels.get(&channel).map(|c| c.parent)))
+                .flatten()
+            {
+                current = parent;
+                observed.push((channel, parent));
+                continue;
             }
             let Some(item) = remote.channel(channel).await? else {
                 // Absence is sufficient for a previously known mapping only when custody is healthy.

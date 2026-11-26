@@ -710,17 +710,16 @@ impl Manager {
                 "AGY를 끄고 모든 작업 정리가 끝난 뒤 로그인해 주세요.".into(),
             ));
         }
-        let settings = match self.handle.settings()? {
-            Some(s) => s.config,
-            None => {
-                let root = self.resources.root.clone();
-                let mirror_db = self.resources.mirror_db.clone();
-                self.handle
-                    .ownership
-                    .worker()?
-                    .call(move || AgyConfig::discover_default(&root, &mirror_db))
-                    .await?
-            }
+        let settings = if let Some(s) = self.handle.settings()? {
+            s.config
+        } else {
+            let root = self.resources.root.clone();
+            let mirror_db = self.resources.mirror_db.clone();
+            self.handle
+                .ownership
+                .worker()?
+                .call(move || AgyConfig::discover_default(&root, &mirror_db))
+                .await?
         };
         self.cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.login

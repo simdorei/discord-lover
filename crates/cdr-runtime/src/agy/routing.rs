@@ -275,7 +275,10 @@ impl AgyRouting {
                 biased;
                 _=shutdown.changed()=>break,
                 Some(result)=tasks.join_next(),if !tasks.is_empty()=>{
-                    if !matches!(result,Ok(Ok(()))) {self.manager.fault("AGY 입력·전달 작업 실패. Codex 처리는 계속됩니다.".into());}
+                    if !matches!(result,Ok(Ok(()))) {
+                        eprintln!("agy_routing_lane_error result={result:?}");
+                        self.manager.fault("AGY 입력·전달 작업 실패. Codex 처리는 계속됩니다.".into());
+                    }
                 }
                 work=receiver.recv(),if tasks.len()<limit=>{
                     let Some(work)=work else {break;};let service=self.clone();
@@ -305,7 +308,12 @@ impl AgyRouting {
     async fn process(&self, work: Work) -> Result<()> {
         match work {
             Work::Lookup(id) => {
-                self.classify(id).await?;
+                if let Err(error) = self.classify(id).await {
+                    eprintln!("agy_background_lookup_failed channel={id} error={error}");
+                    if cfg!(test) {
+                        return Err(error);
+                    }
+                }
                 Ok(())
             }
             Work::Message(item) => {
