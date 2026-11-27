@@ -8,6 +8,41 @@ use std::{
 /// Upper bound on configured projects, including live `!project add`s.
 pub const MAX_PROJECTS: usize = 20;
 
+/// Values accepted by `session/set_config_option` `thought_level`.
+pub const THOUGHT_LEVELS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
+/// Major AGY model IDs shown by `!model`; other IDs are accepted with a warning.
+pub const KNOWN_MODELS: &[&str] = &[
+    "gemini-4-neon-xhigh",
+    "gemini-4-neon-high",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-low",
+    "claude-opus-5-5-high",
+    "claude-opus-5-5-medium",
+    "claude-opus-5-5-low",
+    "claude-sonnet-5-5-high",
+    "claude-sonnet-5-5-medium",
+    "claude-sonnet-5-5-low",
+    "gemini-4-hydrogen-xhigh",
+    "gemini-4-hydrogen-high",
+    "gemini-4-carbon-high",
+    "gemini-4-argon-high",
+    "gemini-pro-orchestrator-neon",
+    "gemini-3.8-flash-high",
+    "gpt-oss-120b-medium",
+];
+
+/// The known sibling of a tiered model ID (`…-high` → `…-xhigh`), if any.
+#[must_use]
+pub fn retier(model: &str, level: &str) -> Option<String> {
+    let (base, tier) = model.rsplit_once('-')?;
+    if !THOUGHT_LEVELS.contains(&tier) {
+        return None;
+    }
+    let next = format!("{base}-{level}");
+    (next != model && KNOWN_MODELS.contains(&next.as_str())).then_some(next)
+}
+
 /// Optional local CLI configuration. No bot token or Google credentials live here.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +53,8 @@ pub struct AgyConfig {
     pub category_id: Option<u64>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub thought_level: Option<String>,
     #[serde(default)]
     pub auto_approve: bool,
 }
@@ -81,6 +118,7 @@ impl AgyConfig {
             projects: Self::default_projects(root),
             category_id: None,
             model: None,
+            thought_level: None,
             auto_approve: true,
         };
         config.validate()?;
@@ -151,6 +189,15 @@ impl AgyConfig {
         {
             return Err(AgyError::Invalid(
                 "AGY model must be nonempty when specified".into(),
+            ));
+        }
+        if self
+            .thought_level
+            .as_deref()
+            .is_some_and(|level| !THOUGHT_LEVELS.contains(&level))
+        {
+            return Err(AgyError::Invalid(
+                "AGY thought_level must be low, medium, high or xhigh".into(),
             ));
         }
         Ok(())
@@ -388,6 +435,22 @@ pub(super) fn sanitize_project_name(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retier_moves_only_between_known_tiers() {
+        assert_eq!(
+            retier("gemini-4-neon-high", "xhigh").as_deref(),
+            Some("gemini-4-neon-xhigh")
+        );
+        assert_eq!(
+            retier("claude-opus-5-5-high", "low").as_deref(),
+            Some("claude-opus-5-5-low")
+        );
+        // No xhigh Opus exists, untiered IDs stay, and an unchanged tier is no-op.
+        assert_eq!(retier("claude-opus-5-5-high", "xhigh"), None);
+        assert_eq!(retier("gemini-pro-orchestrator-neon", "high"), None);
+        assert_eq!(retier("gemini-4-neon-high", "high"), None);
+    }
 
     #[test]
     fn default_projects_ignore_codex_mirror_and_default_to_gemini() {

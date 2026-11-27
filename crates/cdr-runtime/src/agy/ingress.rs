@@ -1,4 +1,4 @@
-use super::{AgyError, AgyRuntime, Result, Room};
+use super::{AgyError, AgyRuntime, Result, Room, config};
 use std::{fmt::Write, sync::Arc};
 use twilight_model::{
     application::interaction::{
@@ -8,17 +8,55 @@ use twilight_model::{
     http::interaction::InteractionResponse,
 };
 
-const HELP: &str = "AGY 전용 채널입니다. 프로젝트 채널에 질문하면 새 대화가 생기고, 대화 안에서는 이어서 답합니다.\n!new 질문 · !task 질문 · !ask 질문 · !stop · !status\n!project add 이름 [경로] · !project list (경로 생략 시 ~/.gemini/projects/이름 을 만듭니다)\n/new · /ask · /stop · /status 도 사용할 수 있습니다. Codex sync·모델 설정은 Codex 채널에서 실행해 주세요.";
+const HELP: &str = "AGY 전용 채널입니다. 프로젝트 채널에 질문하면 새 대화가 생기고, 대화 안에서는 이어서 답합니다.\n!new 질문 · !task 질문 · !ask 질문 · !stop · !status\n실행 중인 대화에 메시지(또는 !steer 지시)를 보내면 현재 단계를 중단하고 새 지시로 이어서 실행합니다.\n!model [모델ID|default] · !thinking [low|medium|high|xhigh|default] (별칭 !effort · !thought)\n!project add 이름 [경로] · !project list (경로 생략 시 ~/.gemini/projects/이름 을 만듭니다)\n/new · /ask · /stop · /status 도 사용할 수 있습니다. Codex sync는 Codex 채널에서 실행해 주세요.";
+const MODEL_USAGE: &str = "사용법: !model · !model 모델ID · !model default";
+const THINKING_USAGE: &str = "사용법: !thinking low|medium|high|xhigh|default";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Action {
-    Prompt { prompt: String, new: bool },
+    Prompt {
+        prompt: String,
+        new: bool,
+    },
     Stop,
     Status,
     Help,
-    ProjectAdd { name: String, path: Option<String> },
+    ProjectAdd {
+        name: String,
+        path: Option<String>,
+    },
     ProjectList,
+    ModelView,
+    /// `None` returns to the AGY CLI default model.
+    SetModel(Option<String>),
+    ThinkingView,
+    /// `None` returns to the model's default thought level.
+    SetThinking(Option<String>),
     Reject(&'static str),
+}
+
+fn parse_model(body: &str) -> Action {
+    match body {
+        "" | "list" => Action::ModelView,
+        "default" | "reset" => Action::SetModel(None),
+        id if id.len() <= 100
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')) =>
+        {
+            Action::SetModel(Some(id.into()))
+        }
+        _ => Action::Reject(MODEL_USAGE),
+    }
+}
+
+fn parse_thinking(body: &str) -> Action {
+    match body.to_ascii_lowercase().as_str() {
+        "" => Action::ThinkingView,
+        "default" | "reset" => Action::SetThinking(None),
+        level if config::THOUGHT_LEVELS.contains(&level) => Action::SetThinking(Some(level.into())),
+        _ => Action::Reject(THINKING_USAGE),
+    }
 }
 
 fn parse_project(body: &str) -> Action {
@@ -60,6 +98,14 @@ fn parse(text: &str) -> Action {
         "!new" | "!task" | "!ask" => {
             Action::Reject("명령 뒤에 질문을 입력해 주세요. 예: !new 이 프로젝트를 살펴봐")
         }
+        // Steers a running turn; otherwise it simply continues the conversation.
+        "!steer" if !body.is_empty() => Action::Prompt {
+            prompt: body.into(),
+            new: false,
+        },
+        "!steer" => Action::Reject("!steer 뒤에 새 지시사항을 입력해 주세요."),
+        "!model" => parse_model(body),
+        "!thinking" | "!effort" | "!thought" => parse_thinking(body),
         "!stop" if body.is_empty() => Action::Stop,
         "!status" | "!where" if body.is_empty() => Action::Status,
         "!help" if body.is_empty() => Action::Help,
@@ -206,11 +252,14 @@ impl AgyRuntime {
         }
         let response = match action {
             Action::Stop => {
-                let active = self.active()?;
+                let mut active = self.active()?;
                 let job = active
-                    .values()
+                    .values_mut()
                     .find(|a| a.origin == channel || a.target == Some(channel));
                 if let Some(job) = job {
+                    // A pending steer would otherwise restart the turn.
+                    job.steerable = false;
+                    job.steer = None;
                     let _ = job.stop.send(true);
                     "AGY 중단을 요청했습니다.".into()
                 } else {
@@ -219,6 +268,13 @@ impl AgyRuntime {
             }
             Action::Status => self.status(channel).await?,
             Action::Help => HELP.into(),
+            Action::ModelView => self.model_view(channel, &room).await?,
+            Action::SetModel(model) => self.set_model(channel, &room, model).await?,
+            Action::ThinkingView => format!(
+                "AGY 추론 수준: {}\n{THINKING_USAGE}",
+                self.config()?.thought_level.as_deref().unwrap_or("기본")
+            ),
+            Action::SetThinking(level) => self.set_thinking(channel, &room, level).await?,
             Action::ProjectAdd { name, path } => {
                 match self.add_project(&name, path.as_deref(), None).await {
                     Ok((project, id, warning)) => format!(
@@ -235,6 +291,99 @@ impl AgyRuntime {
         };
         self.store.finish(id, "control", &response).await?;
         Ok(response)
+    }
+
+    async fn model_view(&self, channel: u64, room: &Room) -> Result<String> {
+        let config = self.config()?;
+        let mut text = String::from("AGY 모델 설정");
+        if matches!(room, Room::Session(_)) {
+            let session = self.store.session(channel).await?;
+            let _ = write!(
+                text,
+                "\n- 이 대화: {}",
+                session
+                    .and_then(|s| s.model)
+                    .as_deref()
+                    .unwrap_or("전역 설정 사용")
+            );
+        }
+        let _ = write!(
+            text,
+            "\n- 전역 기본: {}\n- 추론 수준: {}\n사용 가능한 주요 모델:",
+            config.model.as_deref().unwrap_or("AGY CLI 기본"),
+            config.thought_level.as_deref().unwrap_or("기본")
+        );
+        for model in config::KNOWN_MODELS {
+            let _ = write!(text, "\n- {model}");
+        }
+        let _ = write!(text, "\n{MODEL_USAGE} · {THINKING_USAGE}");
+        Ok(text)
+    }
+
+    /// Sets the global model and, inside a conversation, its override too, so
+    /// the change reaches this thread's next turn and every new thread.
+    async fn set_model(&self, channel: u64, room: &Room, model: Option<String>) -> Result<String> {
+        let (_, warning) = self.update_config(|c| c.model.clone_from(&model)).await?;
+        if matches!(room, Room::Session(_)) {
+            self.store.set_session_model(channel, model.clone()).await?;
+        }
+        let mut text = format!(
+            "AGY 모델을 {}(으)로 변경했습니다. 다음 실행부터 적용됩니다.",
+            model.as_deref().unwrap_or("AGY CLI 기본")
+        );
+        if model
+            .as_deref()
+            .is_some_and(|m| !config::KNOWN_MODELS.contains(&m))
+        {
+            text.push_str(
+                "\n⚠️ 주요 모델 목록에 없는 ID입니다. AGY가 거부하면 기본 모델로 실행됩니다.",
+            );
+        }
+        text.push_str(&warning);
+        Ok(text)
+    }
+
+    /// Sets the thought level; a tiered model ID (`…-high`) moves to the
+    /// matching known tier, otherwise `session/set_config_option` carries it.
+    async fn set_thinking(
+        &self,
+        channel: u64,
+        room: &Room,
+        level: Option<String>,
+    ) -> Result<String> {
+        let mut session_model = if matches!(room, Room::Session(_)) {
+            self.store.session(channel).await?.and_then(|s| s.model)
+        } else {
+            None
+        };
+        let (next, warning) = self
+            .update_config(|c| {
+                c.thought_level.clone_from(&level);
+                if let (Some(model), Some(level)) = (c.model.as_deref(), &level)
+                    && let Some(tiered) = config::retier(model, level)
+                {
+                    c.model = Some(tiered);
+                }
+            })
+            .await?;
+        if matches!(room, Room::Session(_))
+            && let (Some(model), Some(level)) = (&session_model, &level)
+            && let Some(tiered) = config::retier(model, level)
+        {
+            self.store
+                .set_session_model(channel, Some(tiered.clone()))
+                .await?;
+            session_model = Some(tiered);
+        }
+        let mut text = format!(
+            "AGY 추론 수준을 {}(으)로 변경했습니다. 다음 실행부터 적용됩니다.",
+            level.as_deref().unwrap_or("기본")
+        );
+        if let Some(model) = session_model.or(next.model) {
+            let _ = write!(text, "\n적용 모델: {model}");
+        }
+        text.push_str(&warning);
+        Ok(text)
     }
 
     fn project_list(&self) -> Result<String> {
@@ -406,6 +555,55 @@ mod tests {
         ));
         assert!(matches!(parse("!new"), Action::Reject(_)));
         assert_eq!(strip_bot_mention("<@!42> !ask test", Some(42)), "!ask test");
+    }
+
+    #[test]
+    fn steer_model_and_thinking_commands_parse() {
+        assert_eq!(
+            parse("!steer  이 방향으로 바꿔 "),
+            Action::Prompt {
+                prompt: "이 방향으로 바꿔".into(),
+                new: false
+            }
+        );
+        assert!(matches!(parse("!steer"), Action::Reject(_)));
+        assert_eq!(parse("!model"), Action::ModelView);
+        assert_eq!(parse("!model list"), Action::ModelView);
+        for id in [
+            "claude-opus-5-5-high",
+            "gemini-4-neon-xhigh",
+            "gemini-3.8-flash-high",
+        ] {
+            assert_eq!(
+                parse(&format!("!model {id}")),
+                Action::SetModel(Some(id.into()))
+            );
+        }
+        assert_eq!(parse("!model default"), Action::SetModel(None));
+        assert_eq!(parse("!model reset"), Action::SetModel(None));
+        for bad in [
+            "!model a b",
+            "!model x;y",
+            &format!("!model {}", "a".repeat(101)),
+        ] {
+            assert_eq!(parse(bad), Action::Reject(MODEL_USAGE), "{bad}");
+        }
+        assert_eq!(parse("!thinking"), Action::ThinkingView);
+        for command in ["!thinking", "!effort", "!thought"] {
+            assert_eq!(
+                parse(&format!("{command} XHIGH")),
+                Action::SetThinking(Some("xhigh".into()))
+            );
+            assert_eq!(
+                parse(&format!("{command} default")),
+                Action::SetThinking(None)
+            );
+            assert_eq!(
+                parse(&format!("{command} max")),
+                Action::Reject(THINKING_USAGE)
+            );
+        }
+        assert!(HELP.contains("!model") && HELP.contains("!thinking") && HELP.contains("!steer"));
     }
 
     #[test]

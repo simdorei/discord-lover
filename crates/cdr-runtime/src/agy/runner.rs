@@ -26,6 +26,8 @@ pub(super) mod process;
 
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
+type Settings = (Option<String>, Option<String>);
+
 pub(super) fn acp_arguments(config: &AgyConfig) -> Vec<String> {
     let mut args = vec!["acp".into(), "--stdio".into()];
     for project in &config.projects {
@@ -50,6 +52,9 @@ pub(super) struct Acp {
     pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
     sessions: Mutex<HashMap<String, mpsc::Sender<Value>>>,
     loaded: Mutex<HashSet<String>>,
+    /// `(model, thought_level)` last sent per session, so `!model`/`!thinking`
+    /// reach an already-loaded session without repeating RPCs every turn.
+    applied: Mutex<HashMap<String, Settings>>,
     /// Workspaces granted by `--add-dir` when this server was launched.
     dirs: HashSet<PathBuf>,
     closed: AtomicBool,
@@ -277,6 +282,7 @@ async fn connect(
         pending: Mutex::default(),
         sessions: Mutex::default(),
         loaded: Mutex::default(),
+        applied: Mutex::default(),
         dirs: config.projects.iter().map(|p| p.cwd.clone()).collect(),
         closed: AtomicBool::new(false),
         active_turns: AtomicUsize::new(0),
@@ -329,13 +335,15 @@ async fn open_session(
     cwd: &str,
 ) -> Result<String> {
     let session = match conversation {
-        Some(id) if lock(&acp.loaded)?.contains(id) => return Ok(id.to_owned()),
+        Some(id) if lock(&acp.loaded)?.contains(id) => id.to_owned(),
         Some(id) => {
             acp.call(
                 "session/resume",
                 json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
             )
             .await?;
+            // A resumed session's server-side settings are unknown.
+            lock(&acp.applied)?.remove(id);
             id.to_owned()
         }
         None => acp
@@ -347,16 +355,49 @@ async fn open_session(
             .ok_or_else(|| AgyError::Protocol("AGY session/new returned no sessionId".into()))?
             .to_owned(),
     };
-    if let Some(model) = config.model.as_deref().filter(|m| !m.is_empty())
-        && let Err(error) = acp
-            .call(
-                "session/set_model",
-                json!({"sessionId":session,"modelId":model}),
-            )
-            .await
-    {
-        // The session stays usable on the CLI default model.
-        eprintln!("agy_set_model_failed model={model} error={error}");
+    let desired: Settings = (
+        config.model.clone().filter(|m| !m.is_empty()),
+        config.thought_level.clone(),
+    );
+    let previous = lock(&acp.applied)?.get(&session).cloned();
+    if previous.as_ref() != Some(&desired) {
+        // Failures keep the session usable on the CLI defaults; they are cached
+        // too, so a rejected model is retried only after the next change.
+        let model_to_send = desired.0.as_deref().or_else(|| {
+            previous
+                .as_ref()
+                .and_then(|(old_model, _)| old_model.as_ref())
+                .map(|_| "gemini-4-neon-high")
+        });
+        if let Some(model) = model_to_send
+            && let Err(error) = acp
+                .call(
+                    "session/set_model",
+                    json!({"sessionId":session,"modelId":model}),
+                )
+                .await
+        {
+            eprintln!("agy_set_model_failed model={model} error={error}");
+        }
+        // Models that encode the level in their ID (e.g. claude-opus-5-5-high)
+        // reject this option; that is expected and harmless.
+        let level_to_send = desired.1.as_deref().or_else(|| {
+            previous
+                .as_ref()
+                .and_then(|(_, old_level)| old_level.as_ref())
+                .map(|_| "high")
+        });
+        if let Some(level) = level_to_send
+            && let Err(error) = acp
+                .call(
+                    "session/set_config_option",
+                    json!({"sessionId":session,"configId":"thought_level","value":level}),
+                )
+                .await
+        {
+            eprintln!("agy_set_thought_level_failed level={level} error={error}");
+        }
+        lock(&acp.applied)?.insert(session.clone(), desired);
     }
     lock(&acp.loaded)?.insert(session.clone());
     Ok(session)
@@ -385,6 +426,7 @@ async fn prompt_turn(
     prompt: &str,
     stop: &mut watch::Receiver<bool>,
     updates: &mut mpsc::Receiver<Value>,
+    progress: &mut (dyn FnMut(&Value) + Send),
 ) -> Result<String> {
     let mut request = acp
         .send(
@@ -397,8 +439,11 @@ async fn prompt_turn(
         tokio::select! {
             biased;
             _ = stop.changed() => break Err(AgyError::Stopped),
-            Some(update) = updates.recv() => if let Err(error) = append(&mut text, &update) {
-                break Err(error);
+            Some(update) = updates.recv() => {
+                progress(&update);
+                if let Err(error) = append(&mut text, &update) {
+                    break Err(error);
+                }
             },
             response = &mut request.response => break Ok(response),
         }
@@ -441,9 +486,13 @@ async fn prompt_turn(
     };
     // The reader routes updates before the response, so all chunks are queued.
     while let Ok(update) = updates.try_recv() {
+        progress(&update);
         append(&mut text, &update)?;
     }
     let result = result("session/prompt", response)?;
+    if let Some(usage) = result.get("usage") {
+        progress(&json!({"sessionUpdate":"usage_update","usage":usage}));
+    }
     let text = result
         .get("response")
         .and_then(Value::as_str)
@@ -457,6 +506,12 @@ async fn prompt_turn(
     Ok(text)
 }
 
+/// `progress` sees every `session/update` of the turn (thoughts, tool calls,
+/// usage) for live status display; it must not block.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit turn dependencies keep cancellation and progress testable"
+)]
 pub(super) async fn execute<Fut: Future<Output = Result<()>> + Send>(
     config: &AgyConfig,
     prompt: &str,
@@ -465,8 +520,11 @@ pub(super) async fn execute<Fut: Future<Output = Result<()>> + Send>(
     mut stop: watch::Receiver<bool>,
     processes: &Processes,
     mut persist: impl FnMut(String) -> Fut + Send,
+    mut progress: impl FnMut(&Value) + Send,
 ) -> Result<String> {
-    if *stop.borrow() {
+    // Marks the current value seen: a steered job resets `stop` to false and
+    // its next turn must not wake on the earlier stop.
+    if *stop.borrow_and_update() {
         return Err(AgyError::Stopped);
     }
     let acp = connect(config, cwd, processes, &mut stop).await?;
@@ -487,7 +545,16 @@ pub(super) async fn execute<Fut: Future<Output = Result<()>> + Send>(
         acp: &acp,
         session: &session,
     };
-    prompt_turn(&acp, processes, &session, prompt, &mut stop, &mut updates).await
+    prompt_turn(
+        &acp,
+        processes,
+        &session,
+        prompt,
+        &mut stop,
+        &mut updates,
+        &mut progress,
+    )
+    .await
 }
 
 /// Unregisters a turn's update route on every exit path, including unwinding.
@@ -526,4 +593,4 @@ pub(in crate::agy) async fn bounded_line(
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::agy) mod tests;

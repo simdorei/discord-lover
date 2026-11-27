@@ -100,11 +100,39 @@ impl MirrorTransport for Remote {
     }
 }
 
+/// Sent messages; live progress card operations as `(channel, kind, text)`
+/// with kind `progress:start` or `progress:edit:<id>`; typing triggers.
 #[derive(Default)]
-pub(in crate::agy) struct Messages(pub Mutex<Vec<(u64, String)>>);
+pub(in crate::agy) struct Messages(
+    pub Mutex<Vec<(u64, String)>>,
+    pub Mutex<Vec<(u64, String, String)>>,
+    pub AtomicUsize,
+);
 impl Messenger for Messages {
     fn send<'a>(&'a self, channel: u64, _key: &'a str, text: &'a str) -> transport::SendFuture<'a> {
         self.0.lock().unwrap().push((channel, text.into()));
+        Box::pin(async { Ok(()) })
+    }
+    fn send_progress<'a>(&'a self, channel: u64, text: &'a str) -> transport::ProgressFuture<'a> {
+        let mut progress = self.1.lock().unwrap();
+        progress.push((channel, "progress:start".into(), text.into()));
+        let id = 9000 + u64::try_from(progress.len()).unwrap();
+        Box::pin(async move { Ok(Some(id)) })
+    }
+    fn edit_progress<'a>(
+        &'a self,
+        channel: u64,
+        message: u64,
+        text: &'a str,
+    ) -> transport::SendFuture<'a> {
+        self.1
+            .lock()
+            .unwrap()
+            .push((channel, format!("progress:edit:{message}"), text.into()));
+        Box::pin(async { Ok(()) })
+    }
+    fn trigger_typing(&self, _channel: u64) -> transport::SendFuture<'_> {
+        self.2.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
     }
 }
@@ -134,6 +162,7 @@ pub(in crate::agy) async fn fixture() -> Fixture {
         }],
         category_id: None,
         model: None,
+        thought_level: None,
         auto_approve: false,
     };
     let policy = Arc::new(

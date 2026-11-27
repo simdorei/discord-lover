@@ -16,6 +16,8 @@ pub struct Session {
     pub cwd: PathBuf,
     pub conversation: Option<String>,
     pub blocked: bool,
+    /// `!model` override for this conversation; `None` follows the global model.
+    pub model: Option<String>,
 }
 
 impl Store {
@@ -30,15 +32,26 @@ impl Store {
             CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, origin TEXT NOT NULL, target TEXT, state TEXT NOT NULL, result TEXT, generation TEXT NOT NULL DEFAULT '0');
             CREATE TABLE IF NOT EXISTS input_boundaries (channel TEXT PRIMARY KEY, generation TEXT NOT NULL, epoch TEXT NOT NULL, cutoff TEXT NOT NULL);
             INSERT OR IGNORE INTO identity(singleton,guild) VALUES(1,'');")?;
-        let has_generation: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('requests') WHERE name='generation')",
-            [],
-            |r| r.get(0),
-        )?;
-        if !has_generation {
-            connection.execute_batch(
+        for (table, column, migration) in [
+            (
+                "requests",
+                "generation",
                 "ALTER TABLE requests ADD COLUMN generation TEXT NOT NULL DEFAULT '0'",
+            ),
+            (
+                "sessions",
+                "model",
+                "ALTER TABLE sessions ADD COLUMN model TEXT",
+            ),
+        ] {
+            let present: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+                [table, column],
+                |r| r.get(0),
             )?;
+            if !present {
+                connection.execute_batch(migration)?;
+            }
         }
         let previous: String =
             connection.query_row("SELECT guild FROM identity WHERE singleton=1", [], |row| {
@@ -143,7 +156,7 @@ impl Store {
         Ok(self
             .db()?
             .query_row(
-                "SELECT project,cwd,conversation,blocked FROM sessions WHERE channel=?",
+                "SELECT project,cwd,conversation,blocked,model FROM sessions WHERE channel=?",
                 [channel.to_string()],
                 |row| {
                     Ok(Session {
@@ -152,6 +165,7 @@ impl Store {
                         cwd: PathBuf::from(row.get::<_, String>(1)?),
                         conversation: row.get(2)?,
                         blocked: row.get(3)?,
+                        model: row.get(4)?,
                     })
                 },
             )
@@ -161,7 +175,7 @@ impl Store {
     pub fn sessions(&self) -> Result<Vec<Session>> {
         let db = self.db()?;
         let mut statement =
-            db.prepare("SELECT channel,project,cwd,conversation,blocked FROM sessions")?;
+            db.prepare("SELECT channel,project,cwd,conversation,blocked,model FROM sessions")?;
         let rows = statement.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -169,19 +183,29 @@ impl Store {
                 row.get::<_, String>(2)?,
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, bool>(4)?,
+                row.get::<_, Option<String>>(5)?,
             ))
         })?;
         rows.map(|row| {
-            let (id, project, cwd, conversation, blocked) = row?;
+            let (id, project, cwd, conversation, blocked, model) = row?;
             Ok(Session {
                 channel: parse_id(&id)?,
                 project,
                 cwd: cwd.into(),
                 conversation,
                 blocked,
+                model,
             })
         })
         .collect()
+    }
+
+    pub fn set_session_model(&self, channel: u64, model: Option<&str>) -> Result<()> {
+        self.db()?.execute(
+            "UPDATE sessions SET model=? WHERE channel=?",
+            params![model, channel.to_string()],
+        )?;
+        Ok(())
     }
 
     pub fn create_session(&self, channel: u64, project: &str, cwd: &Path) -> Result<()> {

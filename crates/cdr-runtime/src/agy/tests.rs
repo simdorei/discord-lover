@@ -6,6 +6,9 @@ use support::{fixture, message};
 
 #[path = "tests/lifecycle_contract.rs"]
 mod lifecycle_contract;
+#[cfg(windows)]
+#[path = "tests/live_turns.rs"]
+mod live_turns;
 
 #[test]
 fn restart_retains_native_identity_and_never_reexecutes_uncertain_prompts() {
@@ -100,7 +103,7 @@ async fn codex_traffic_keeps_the_fast_path_and_wrong_user_or_guild_cannot_submit
 }
 
 #[tokio::test]
-async fn agy_prompts_are_deduplicated_and_stop_only_cancels_the_agy_conversation() {
+async fn agy_prompts_are_deduplicated_and_a_busy_conversation_is_steered_until_stop() {
     let mut f = fixture().await;
     let prompt = message(1, f.thread, "continue this conversation");
     assert!(f.service.handle_message(&prompt, Some(50)).await.unwrap());
@@ -120,20 +123,141 @@ async fn agy_prompts_are_deduplicated_and_stop_only_cancels_the_agy_conversation
     );
     assert!(f.receiver.try_recv().is_err());
     assert!(!*job.stop.borrow());
+    let steer = |f: &support::Fixture| f.service.active().unwrap()[&job.id].steer.clone();
+    let second = message(2, f.thread, "second prompt");
+    f.service.handle_message(&second, Some(50)).await.unwrap();
+    assert!(
+        *job.stop.borrow(),
+        "a prompt to a busy conversation cancels the running turn"
+    );
+    assert_eq!(steer(&f).as_deref(), Some("second prompt"));
+    assert_eq!(
+        f.messages.0.lock().unwrap().last().unwrap(),
+        &(f.thread, worker::STEERED.to_owned())
+    );
+    // A redelivered message is not applied twice; `!steer` adds to the pending steer.
+    f.service.handle_message(&second, Some(50)).await.unwrap();
     f.service
-        .handle_message(&message(2, f.thread, "second prompt"), Some(50))
+        .handle_message(&message(3, f.thread, "!steer and then this"), Some(50))
         .await
         .unwrap();
+    assert_eq!(steer(&f).as_deref(), Some("second prompt\n\nand then this"));
     assert!(
-        !*job.stop.borrow(),
-        "a new prompt must not silently cancel the active turn"
+        f.receiver.try_recv().is_err(),
+        "steering never queues a job"
     );
-    assert!(f.receiver.try_recv().is_err());
     f.service
-        .handle_message(&message(3, f.thread, "!stop"), Some(50))
+        .handle_message(&message(4, f.thread, "!stop"), Some(50))
         .await
         .unwrap();
     assert!(*job.stop.borrow());
+    assert_eq!(steer(&f), None, "!stop discards the pending steer");
+    // A new conversation from a busy thread is still refused, not steered.
+    f.service
+        .handle_message(&message(5, f.thread, "!new elsewhere"), Some(50))
+        .await
+        .unwrap();
+    assert!(f.receiver.try_recv().is_err());
+    assert_eq!(steer(&f), None);
+}
+
+#[tokio::test]
+async fn model_and_thinking_commands_update_live_config_session_and_settings_file() {
+    let f = fixture().await;
+    let send = |id: u64, channel: u64, text: &'static str| {
+        let service = Arc::clone(&f.service);
+        async move {
+            service
+                .handle_message(&message(id, channel, text), Some(50))
+                .await
+                .unwrap();
+        }
+    };
+    let reply = || f.messages.0.lock().unwrap().last().unwrap().1.clone();
+    let saved = || {
+        config::Settings::read(&f.temp.path().join("codex-agy.json"))
+            .unwrap()
+            .config
+    };
+    let session_model = || async {
+        f.service
+            .store
+            .session(f.thread)
+            .await
+            .unwrap()
+            .unwrap()
+            .model
+    };
+
+    send(1, f.thread, "!model").await;
+    let view = reply();
+    for line in [
+        "- 이 대화: 전역 설정 사용",
+        "- 전역 기본: AGY CLI 기본",
+        "- 추론 수준: 기본",
+        "- gemini-4-neon-xhigh",
+        "- claude-opus-5-5-high",
+        "- gpt-oss-120b-medium",
+    ] {
+        assert!(view.contains(line), "{line}: {view}");
+    }
+
+    send(2, f.thread, "!model claude-opus-5-5-high").await;
+    assert_eq!(
+        reply(),
+        "AGY 모델을 claude-opus-5-5-high(으)로 변경했습니다. 다음 실행부터 적용됩니다."
+    );
+    assert_eq!(
+        f.service.config().unwrap().model.as_deref(),
+        Some("claude-opus-5-5-high")
+    );
+    assert_eq!(saved().model.as_deref(), Some("claude-opus-5-5-high"));
+    assert_eq!(
+        session_model().await.as_deref(),
+        Some("claude-opus-5-5-high")
+    );
+
+    // From the project room only the global default changes.
+    send(3, f.project, "!model gemini-4-neon-high").await;
+    assert_eq!(saved().model.as_deref(), Some("gemini-4-neon-high"));
+    assert_eq!(
+        session_model().await.as_deref(),
+        Some("claude-opus-5-5-high")
+    );
+
+    // xhigh retiers the global neon model; Opus has no xhigh tier and stays.
+    send(4, f.thread, "!thinking XHigh").await;
+    let set = reply();
+    assert!(
+        set.starts_with("AGY 추론 수준을 xhigh(으)로 변경했습니다."),
+        "{set}"
+    );
+    assert!(set.contains("적용 모델: claude-opus-5-5-high"), "{set}");
+    let live = f.service.config().unwrap();
+    assert_eq!(
+        (live.model.as_deref(), live.thought_level.as_deref()),
+        (Some("gemini-4-neon-xhigh"), Some("xhigh"))
+    );
+    let file = saved();
+    assert_eq!(
+        (file.model.as_deref(), file.thought_level.as_deref()),
+        (Some("gemini-4-neon-xhigh"), Some("xhigh"))
+    );
+    send(5, f.thread, "!effort").await;
+    assert!(reply().starts_with("AGY 추론 수준: xhigh"));
+    send(6, f.thread, "!thought ultra").await;
+    assert!(reply().starts_with("사용법: !thinking"));
+
+    send(7, f.thread, "!model my-custom.model").await;
+    assert!(reply().contains("⚠️ 주요 모델 목록에 없는 ID입니다."));
+
+    send(8, f.thread, "!model default").await;
+    assert!(reply().starts_with("AGY 모델을 AGY CLI 기본(으)로 변경했습니다."));
+    assert_eq!(session_model().await, None);
+    assert_eq!(saved().model, None);
+    send(9, f.thread, "!thinking default").await;
+    assert_eq!(saved().thought_level, None);
+    assert_eq!(f.service.config().unwrap().thought_level, None);
 }
 
 #[tokio::test]

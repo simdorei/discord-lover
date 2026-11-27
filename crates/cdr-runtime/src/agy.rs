@@ -26,6 +26,7 @@ pub mod lifecycle;
 pub mod manager;
 pub mod ownership;
 mod processes;
+mod progress;
 mod rooms;
 pub(crate) mod routing;
 mod runner;
@@ -108,6 +109,11 @@ struct Active {
     origin: u64,
     target: Option<u64>,
     stop: watch::Sender<bool>,
+    /// True while `turns()` is still executing turns and can accept a steer.
+    steerable: bool,
+    /// Steering prompt waiting for the cancelled turn to end; the worker then
+    /// runs it as the next turn of the same conversation.
+    steer: Option<String>,
 }
 struct Job {
     id: String,
@@ -341,24 +347,61 @@ impl AgyRuntime {
         // Published only once the live config holds the project, so no message
         // can resolve this room to a project `worker::execute` cannot find.
         self.rooms.publish(&project.name, id)?;
-        let warning = match &self.writer {
-            None => String::new(),
-            Some(writer) => {
-                let writer = Arc::clone(writer);
-                let saved = self
-                    .store
-                    .worker
-                    .call(move || {
-                        let revision = writer.snapshot()?.map_or(0, |s| s.revision);
-                        writer.save(revision, Some(next), None)
-                    })
-                    .await;
-                saved.err().map_or_else(String::new, |e| {
-                    format!("\n설정 파일 저장 실패(재시작 시 채널에서 다시 연결됩니다): {e}")
-                })
-            }
-        };
+        let warning = self
+            .save_config(next)
+            .await
+            .err()
+            .map_or_else(String::new, |e| {
+                format!("\n설정 파일 저장 실패(재시작 시 채널에서 다시 연결됩니다): {e}")
+            });
         Ok((project, id, warning))
+    }
+
+    /// Persists the live config to `codex-agy.json` when a writer exists.
+    async fn save_config(&self, next: AgyConfig) -> Result<()> {
+        let Some(writer) = &self.writer else {
+            return Ok(());
+        };
+        let writer = Arc::clone(writer);
+        self.store
+            .worker
+            .call(move || {
+                let revision = writer.snapshot()?.map_or(0, |s| s.revision);
+                writer.save(revision, Some(next), None)
+            })
+            .await
+            .map(drop)
+    }
+
+    /// Applies `edit` to the live config, then persists it; the second value
+    /// is a user-facing save warning (empty when saved).
+    async fn update_config(
+        &self,
+        edit: impl FnOnce(&mut AgyConfig),
+    ) -> Result<(AgyConfig, String)> {
+        let _registration = self.registration.lock().await;
+        if self.draining.load(std::sync::atomic::Ordering::Acquire)
+            || !self.acceptance.lock().await.open
+        {
+            return Err(AgyError::Invalid(
+                "AGY가 종료 중이라 설정을 변경할 수 없습니다.".into(),
+            ));
+        }
+        let mut next = self.config()?;
+        edit(&mut next);
+        *self
+            .config
+            .write()
+            .map_err(|_| AgyError::Invalid("AGY configuration lock poisoned".into()))? =
+            next.clone();
+        let warning = self
+            .save_config(next.clone())
+            .await
+            .err()
+            .map_or_else(String::new, |e| {
+                format!("\n설정 파일 저장 실패(재시작하면 이전 설정으로 돌아갑니다): {e}")
+            });
+        Ok((next, warning))
     }
 
     pub(super) async fn close_admission(&self) {
@@ -377,7 +420,10 @@ impl AgyRuntime {
         self.work_drained() && self.processes.count() == 0
     }
     pub(super) fn stop_all(&self) -> Result<()> {
-        for active in self.active()?.values() {
+        for active in self.active()?.values_mut() {
+            // Shutdown must not be mistaken for a steer and start another turn.
+            active.steerable = false;
+            active.steer = None;
             let _ = active.stop.send(true);
         }
         Ok(())

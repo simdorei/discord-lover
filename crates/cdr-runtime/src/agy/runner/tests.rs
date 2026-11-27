@@ -10,6 +10,7 @@ fn config(executable: std::path::PathBuf, cwd: &Path) -> AgyConfig {
         }],
         category_id: None,
         model: None,
+        thought_level: None,
         auto_approve: false,
     }
 }
@@ -43,7 +44,7 @@ fn permission_requests_are_approved_only_with_auto_approve() {
 }
 
 #[cfg(windows)]
-mod persistent {
+pub(in crate::agy) mod persistent {
     use super::*;
     use crate::agy::processes::{ACP_KEY, Processes};
     use std::{
@@ -56,7 +57,9 @@ mod persistent {
     /// out `acp-conv-1`, `acp-conv-2`, ...; a prompt of `hang` answers only
     /// after `session/cancel`; `wedge` never answers; `hold` answers on the
     /// next `session/resume`; `perm` asks permission mid-turn; `big` streams
-    /// past the output limit; `__EXIT__` lets one variant exit after its first prompt.
+    /// past the output limit; `think` streams a thought and a tool call, waits
+    /// 2.5s, completes the tool and answers `done` with usage; `__EXIT__` lets
+    /// one variant exit after its first prompt.
     const STUB: &str = r#"
 $log = Join-Path $PSScriptRoot 'acp.log'
 function Log($text) {
@@ -68,6 +71,9 @@ function Log($text) {
 }
 function Chunk($sid, $text) {
   [Console]::Out.WriteLine('{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"' + $sid + '","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"' + $text + '"}}}}')
+}
+function Update($sid, $body) {
+  [Console]::Out.WriteLine('{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"' + $sid + '","update":' + $body + '}}')
 }
 $count = 0
 $hang = $null
@@ -100,11 +106,22 @@ while ($true) {
         $hang = $null
       }
     }
+    'session/set_model' { [Console]::Out.WriteLine($head + '"result":{}}') }
+    'session/set_config_option' { [Console]::Out.WriteLine($head + '"result":{}}') }
     'session/prompt' {
       $text = $m.params.prompt[0].text
       if ($text -eq 'hang') { $hang = $head; break }
       if ($text -eq 'wedge') { break }
       if ($text -eq 'hold') { $hold = @($head, $sid); break }
+      if ($text -eq 'think') {
+        Update $sid '{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"checking the workspace"}}'
+        Update $sid '{"sessionUpdate":"tool_call","toolCallId":"t1","name":"read_file","title":"README.md","status":"in_progress"}'
+        Start-Sleep -Milliseconds 2500
+        Update $sid '{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed"}'
+        Chunk $sid 'done'
+        [Console]::Out.WriteLine($head + '"result":{"stopReason":"end_turn","usage":{"thoughtTokens":42}}}')
+        break
+      }
       if ($text -eq 'big') {
         $big = 'x' * 400000
         1..3 | ForEach-Object { Chunk $sid $big }
@@ -129,18 +146,18 @@ while ($true) {
 }
 "#;
 
-    fn stub(dir: &Path, exit_after_prompt: bool) -> PathBuf {
+    pub(in crate::agy) fn stub(dir: &Path, exit_after_prompt: bool) -> PathBuf {
         let path = dir.join("fake-acp.ps1");
         let exit = if exit_after_prompt { "exit 0" } else { "" };
         std::fs::write(&path, STUB.replace("__EXIT__", exit)).unwrap();
         path
     }
 
-    fn log(dir: &Path) -> String {
+    pub(in crate::agy) fn log(dir: &Path) -> String {
         std::fs::read_to_string(dir.join("acp.log")).unwrap_or_default()
     }
 
-    async fn wait_for_log(dir: &Path, needle: &str) {
+    pub(in crate::agy) async fn wait_for_log(dir: &Path, needle: &str) {
         tokio::time::timeout(Duration::from_secs(10), async {
             while !log(dir).contains(needle) {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -187,6 +204,7 @@ while ($true) {
             stop.clone(),
             &processes,
             recorder(&saved),
+            |_| {},
         )
         .await
         .unwrap();
@@ -202,6 +220,7 @@ while ($true) {
             stop,
             &processes,
             recorder(&saved),
+            |_| {},
         )
         .await
         .unwrap();
@@ -229,6 +248,7 @@ while ($true) {
             stop.clone(),
             &processes,
             ok,
+            |_| {},
         )
         .await
         .unwrap();
@@ -239,14 +259,32 @@ while ($true) {
             cwd: added.clone(),
             channel_id: None,
         });
-        let second = execute(&config, "b", None, &added, stop.clone(), &processes, ok)
-            .await
-            .unwrap();
+        let second = execute(
+            &config,
+            "b",
+            None,
+            &added,
+            stop.clone(),
+            &processes,
+            ok,
+            |_| {},
+        )
+        .await
+        .unwrap();
         assert_ne!(pid(&first), pid(&second), "idle server must relaunch");
         assert!(!alive(pid(&first)), "the replaced server is reaped");
-        let third = execute(&config, "c", None, temp.path(), stop, &processes, ok)
-            .await
-            .unwrap();
+        let third = execute(
+            &config,
+            "c",
+            None,
+            temp.path(),
+            stop,
+            &processes,
+            ok,
+            |_| {},
+        )
+        .await
+        .unwrap();
         assert_eq!(
             pid(&third),
             pid(&second),
@@ -276,9 +314,18 @@ while ($true) {
             channel_id: None,
         });
         let ok = |_| std::future::ready(Ok(()));
-        let served = execute(&config, "b", None, &added, stop.clone(), &processes, ok)
-            .await
-            .unwrap();
+        let served = execute(
+            &config,
+            "b",
+            None,
+            &added,
+            stop.clone(),
+            &processes,
+            ok,
+            |_| {},
+        )
+        .await
+        .unwrap();
         assert!(
             !opening.closed.load(Ordering::Acquire),
             "the opening turn's server must not be killed: {}",
@@ -292,7 +339,7 @@ while ($true) {
             "{text}"
         );
         drop(opening);
-        let relaunched = execute(&config, "c", None, &added, stop, &processes, ok)
+        let relaunched = execute(&config, "c", None, &added, stop, &processes, ok, |_| {})
             .await
             .unwrap();
         assert_ne!(
@@ -313,9 +360,16 @@ while ($true) {
             let (config, processes) = (config.clone(), processes.clone());
             let cwd = temp.path().to_path_buf();
             async move {
-                execute(&config, "hang", None, &cwd, stop, &processes, |_| {
-                    std::future::ready(Ok(()))
-                })
+                execute(
+                    &config,
+                    "hang",
+                    None,
+                    &cwd,
+                    stop,
+                    &processes,
+                    |_| std::future::ready(Ok(())),
+                    |_| {},
+                )
                 .await
             }
         });
@@ -340,6 +394,7 @@ while ($true) {
             stop,
             &processes,
             |_| std::future::ready(Ok(())),
+            |_| {},
         )
         .await
         .unwrap();
@@ -366,6 +421,7 @@ while ($true) {
             stop.clone(),
             &processes,
             |_| std::future::ready(Ok(())),
+            |_| {},
         )
         .await
         .unwrap();
@@ -384,6 +440,7 @@ while ($true) {
             stop,
             &processes,
             |_| std::future::ready(Ok(())),
+            |_| {},
         )
         .await
         .unwrap();
@@ -421,6 +478,7 @@ while ($true) {
                     stop,
                     &processes,
                     |_| std::future::ready(Ok(())),
+                    |_| {},
                 )
                 .await
             })
@@ -448,6 +506,7 @@ while ($true) {
             stop,
             &processes,
             |_| std::future::ready(Ok(())),
+            |_| {},
         )
         .await
         .unwrap();
@@ -505,9 +564,16 @@ while ($true) {
             config.auto_approve = auto_approve;
             let processes = Processes::default();
             let (_sender, stop) = watch::channel(false);
-            let text = execute(&config, "perm", None, temp.path(), stop, &processes, |_| {
-                std::future::ready(Ok(()))
-            })
+            let text = execute(
+                &config,
+                "perm",
+                None,
+                temp.path(),
+                stop,
+                &processes,
+                |_| std::future::ready(Ok(())),
+                |_| {},
+            )
             .await
             .unwrap();
             assert!(
@@ -525,15 +591,118 @@ while ($true) {
         let config = config(stub(temp.path(), false), temp.path());
         let processes = Processes::default();
         let (_sender, stop) = watch::channel(false);
-        let outcome = execute(&config, "big", None, temp.path(), stop, &processes, |_| {
-            std::future::ready(Ok(()))
-        })
+        let outcome = execute(
+            &config,
+            "big",
+            None,
+            temp.path(),
+            stop,
+            &processes,
+            |_| std::future::ready(Ok(())),
+            |_| {},
+        )
         .await;
         assert!(
             matches!(&outcome, Err(AgyError::Protocol(m)) if m.contains("output limit")),
             "{outcome:?}"
         );
         wait_for_log(temp.path(), r#""method":"session/cancel""#).await;
+        processes.cleanup_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn progress_sees_thoughts_tool_calls_and_final_usage_of_the_turn() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = config(stub(temp.path(), false), temp.path());
+        let processes = Processes::default();
+        let (_sender, stop) = watch::channel(false);
+        let mut seen = Vec::new();
+        let text = execute(
+            &config,
+            "think",
+            None,
+            temp.path(),
+            stop,
+            &processes,
+            |_| std::future::ready(Ok(())),
+            |update: &Value| seen.push(update.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(text, "done");
+        let kinds: Vec<_> = seen
+            .iter()
+            .map(|u| u["sessionUpdate"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "agent_thought_chunk",
+                "tool_call",
+                "tool_call_update",
+                "agent_message_chunk",
+                "usage_update"
+            ]
+        );
+        assert_eq!(seen[4]["usage"]["thoughtTokens"], 42);
+        processes.cleanup_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_and_thought_level_reach_an_already_loaded_session_once_per_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = config(stub(temp.path(), false), temp.path());
+        config.model = Some("gemini-4-neon-high".into());
+        let processes = Processes::default();
+        let (_sender, stop) = watch::channel(false);
+        for conversation in [None, Some("acp-conv-1")] {
+            execute(
+                &config,
+                "hello",
+                conversation,
+                temp.path(),
+                stop.clone(),
+                &processes,
+                |_| std::future::ready(Ok(())),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        }
+        let text = log(temp.path());
+        let set_model = r#""method":"session/set_model""#;
+        assert_eq!(text.matches(set_model).count(), 1, "unchanged: {text}");
+        assert!(text.contains(r#""modelId":"gemini-4-neon-high""#), "{text}");
+        assert!(!text.contains("session/set_config_option"), "{text}");
+        // `!model` / `!thinking` mid-thread: the loaded session gets both.
+        config.model = Some("claude-opus-5-5-high".into());
+        config.thought_level = Some("xhigh".into());
+        execute(
+            &config,
+            "again",
+            Some("acp-conv-1"),
+            temp.path(),
+            stop,
+            &processes,
+            |_| std::future::ready(Ok(())),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let text = log(temp.path());
+        assert_eq!(text.matches(set_model).count(), 2, "{text}");
+        assert!(
+            text.contains(r#""modelId":"claude-opus-5-5-high""#),
+            "{text}"
+        );
+        assert!(text.contains(r#""configId":"thought_level""#), "{text}");
+        assert!(text.contains(r#""value":"xhigh""#), "{text}");
+        assert!(!text.contains("session/resume"), "{text}");
+        let set_model_at = text.rfind(set_model).unwrap();
+        assert!(
+            set_model_at < text.rfind(r#""text":"again""#).unwrap(),
+            "settings precede the prompt: {text}"
+        );
         processes.cleanup_all().await.unwrap();
     }
 }

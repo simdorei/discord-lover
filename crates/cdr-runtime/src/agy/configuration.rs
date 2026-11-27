@@ -173,6 +173,7 @@ mod tests {
             }],
             category_id: None,
             model: None,
+            thought_level: None,
             auto_approve: false,
         };
         let saved = first.save(0, Some(config), Some(false)).unwrap();

@@ -1,0 +1,191 @@
+//! Worker contracts for the live status card (Mode A) and in-turn steering,
+//! driven end to end through the fake ACP stub.
+use super::*;
+use crate::agy::runner::tests::persistent::{log, stub, wait_for_log};
+use std::time::Duration;
+
+async fn until(what: &str, mut ready: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !ready() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+fn answered(messages: &support::Messages, channel: u64, prefix: &str) -> bool {
+    messages
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(c, text)| *c == channel && text.starts_with(prefix))
+}
+
+/// Progress card texts in order: the initial card, then every edit.
+fn card_texts(messages: &support::Messages, channel: u64) -> Vec<String> {
+    let progress = messages.1.lock().unwrap();
+    assert_eq!(
+        (progress[0].0, progress[0].1.as_str()),
+        (channel, "progress:start")
+    );
+    for (c, kind, _) in &progress[1..] {
+        assert_eq!(*c, channel);
+        assert_eq!(kind, "progress:edit:9001", "edits target the started card");
+    }
+    progress.iter().map(|(_, _, text)| text.clone()).collect()
+}
+
+#[tokio::test]
+async fn live_card_shows_thoughts_and_tools_then_finalizes_before_the_answer() {
+    let support::Fixture {
+        temp,
+        service,
+        receiver,
+        messages,
+        thread,
+        ..
+    } = fixture().await;
+    service.config.write().unwrap().executable = stub(temp.path(), false);
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    let worker = tokio::spawn(worker::run(Arc::clone(&service), receiver, shutdown_rx));
+    service
+        .handle_message(&message(1, thread, "think"), Some(50))
+        .await
+        .unwrap();
+    until("the final answer", || answered(&messages, thread, "done")).await;
+
+    let cards = card_texts(&messages, thread);
+    assert!(
+        cards[0].starts_with("🧠 AGY 추론 및 작업 중… (기본 모델 · ")
+            && cards[0].contains("\n💭 생각 중…\n"),
+        "{cards:#?}"
+    );
+    assert!(
+        cards
+            .iter()
+            .any(|c| c.contains("💭 생각 중: checking the workspace")
+                && c.contains("🔧 도구 실행:\n- ⏳ read_file · README.md")),
+        "a live edit shows the thought and the running tool: {cards:#?}"
+    );
+    let last = cards.last().unwrap();
+    assert!(
+        last.starts_with("✅ AGY 작업 완료 (기본 모델 · ")
+            && last.contains("도구 1회 · 생각 42 토큰)")
+            && last.contains("\n- ✅ read_file · README.md"),
+        "{last}"
+    );
+    assert!(messages.2.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    // The card is final before the answer is delivered.
+    let answer_index = messages
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .position(|(_, t)| t == "done")
+        .unwrap();
+    assert_eq!(answer_index, messages.0.lock().unwrap().len() - 1);
+    assert_eq!(
+        service.store.last_result(thread).await.unwrap().unwrap().0,
+        "completed"
+    );
+    shutdown.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_message_to_a_busy_conversation_cancels_the_turn_and_runs_it_next() {
+    let support::Fixture {
+        temp,
+        service,
+        receiver,
+        messages,
+        thread,
+        ..
+    } = fixture().await;
+    service.config.write().unwrap().executable = stub(temp.path(), false);
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    let worker = tokio::spawn(worker::run(Arc::clone(&service), receiver, shutdown_rx));
+    service
+        .handle_message(&message(1, thread, "hang"), Some(50))
+        .await
+        .unwrap();
+    wait_for_log(temp.path(), r#""text":"hang""#).await;
+    service
+        .handle_message(&message(2, thread, "steered"), Some(50))
+        .await
+        .unwrap();
+    assert!(answered(&messages, thread, worker::STEERED));
+    until("the steered answer", || {
+        answered(&messages, thread, "첫 답변 pid=")
+    })
+    .await;
+
+    let text = log(temp.path());
+    let cancel = text.find(r#""method":"session/cancel""#).expect(&text);
+    let steered = text.find(r#""text":"steered""#).expect(&text);
+    assert!(
+        cancel < steered,
+        "the first turn is cancelled first: {text}"
+    );
+    assert_eq!(
+        text.matches(r#""method":"session/prompt""#).count(),
+        2,
+        "{text}"
+    );
+    assert_eq!(
+        text.matches(r#""method":"session/resume""#).count(),
+        1,
+        "the follow-up reuses the loaded conversation: {text}"
+    );
+    let cards = card_texts(&messages, thread);
+    assert!(
+        cards
+            .iter()
+            .any(|c| c.contains("🔄 방향 전환 반영 중: \"steered\"")),
+        "{cards:#?}"
+    );
+    assert!(cards.last().unwrap().starts_with("✅ AGY 작업 완료"));
+    assert_eq!(
+        service.store.last_result(thread).await.unwrap().unwrap().0,
+        "completed",
+        "one job served both turns"
+    );
+    shutdown.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_steer_while_queued_keeps_the_unsent_prompt() {
+    let support::Fixture {
+        temp,
+        service,
+        receiver,
+        messages,
+        thread,
+        ..
+    } = fixture().await;
+    service.config.write().unwrap().executable = stub(temp.path(), false);
+    // Steer before the worker runs: the first prompt never reached the model.
+    service
+        .handle_message(&message(1, thread, "first"), Some(50))
+        .await
+        .unwrap();
+    service
+        .handle_message(&message(2, thread, "second"), Some(50))
+        .await
+        .unwrap();
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    let worker = tokio::spawn(worker::run(Arc::clone(&service), receiver, shutdown_rx));
+    until("the answer", || answered(&messages, thread, "첫 답변 pid=")).await;
+    let text = log(temp.path());
+    assert_eq!(
+        text.matches(r#""method":"session/prompt""#).count(),
+        1,
+        "{text}"
+    );
+    assert!(text.contains(r#""text":"first\n\nsecond""#), "{text}");
+    shutdown.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+}

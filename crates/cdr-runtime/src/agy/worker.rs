@@ -1,9 +1,21 @@
-use super::{Active, AgyError, AgyRuntime, Job, Result, Room, rooms, runner};
+use super::{
+    Active, AgyError, AgyRuntime, Job, Result, Room,
+    progress::{self, Card},
+    rooms, runner,
+    transport::Messenger,
+};
 use futures_util::FutureExt;
-use std::sync::Arc;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{Notify, mpsc, watch},
     task::JoinSet,
+    time::Instant,
 };
 use twilight_model::channel::ChannelType;
 
@@ -110,20 +122,31 @@ impl AgyRuntime {
             .try_reserve()
             .map_err(|_| AgyError::Invalid("AGY 실행 대기열이 가득 찼거나 닫혔습니다.".into()))?;
         let permit = self.admission.try_enter()?;
-        {
+        let generation = gate.generation;
+        let steerable = {
             let active = self.active()?;
-            if active.len() >= 4
-                || active
+            // Only a job running in this very conversation and still inside `turns()` can be steered.
+            let steerable = !new
+                && matches!(room, Room::Session(_))
+                && active
                     .values()
-                    .any(|a| a.origin == origin || a.target == Some(origin))
+                    .any(|a| a.target == Some(origin) && a.steerable);
+            if !steerable
+                && (active.len() >= 4
+                    || active
+                        .values()
+                        .any(|a| a.origin == origin || a.target == Some(origin)))
             {
                 return Ok(
                     "AGY 작업이 진행 중입니다. 완료 후 다시 보내거나 !stop 으로 중단해 주세요.",
                 );
             }
+            steerable
+        };
+        if steerable {
+            return self.steer(id, origin, generation, prompt).await;
         }
         let owned = id.to_owned();
-        let generation = gate.generation;
         #[cfg(test)]
         self.submit_boundary(0).await;
         if !self
@@ -140,8 +163,12 @@ impl AgyRuntime {
             id.into(),
             Active {
                 origin,
-                target: None,
+                // A continuation runs in its own room from the start, so it is
+                // steerable while still queued.
+                target: (!new && matches!(room, Room::Session(_))).then_some(origin),
                 stop,
+                steerable: true,
+                steer: None,
             },
         );
         #[cfg(test)]
@@ -157,6 +184,113 @@ impl AgyRuntime {
             active: Arc::clone(&self.active),
         });
         Ok("AGY 요청을 접수했습니다.")
+    }
+
+    /// In-turn steering: a prompt sent to a busy conversation cancels the
+    /// running ACP turn (`session/cancel`) and becomes its next turn.
+    async fn steer(
+        &self,
+        id: &str,
+        channel: u64,
+        generation: u64,
+        prompt: String,
+    ) -> Result<&'static str> {
+        let owned = id.to_owned();
+        if !self
+            .store
+            .call(move |store| store.claim_generation(&owned, channel, generation))
+            .await?
+        {
+            return Ok("");
+        }
+        let reply = {
+            let mut active = self.active()?;
+            match active
+                .values_mut()
+                .find(|a| a.target == Some(channel) && a.steerable)
+            {
+                Some(job) => {
+                    job.steer = Some(match job.steer.take() {
+                        Some(earlier) => format!("{earlier}\n\n{prompt}"),
+                        None => prompt,
+                    });
+                    let _ = job.stop.send(true);
+                    STEERED
+                }
+                None => "AGY 작업이 방금 끝났습니다. 지시사항을 다시 보내 주세요.",
+            }
+        };
+        self.store.finish(id, "control", reply).await?;
+        Ok(reply)
+    }
+}
+
+pub(super) const STEERED: &str =
+    "🔄 AGY 방향 전환(Steering) 접수: 현재 단계를 중단하고 새 지시사항을 반영해 이어서 실행합니다.";
+
+/// Takes a pending steer and re-arms the job's stop signal for the next turn,
+/// or closes steering when no steer is waiting. Under the `active` lock, so a
+/// steer racing turn completion is never accepted and silently dropped.
+fn take_steer_or_close(
+    service: &AgyRuntime,
+    job: &Job,
+    can_continue: bool,
+) -> Result<Option<String>> {
+    let mut active = service.active()?;
+    let Some(entry) = active.get_mut(&job.id) else {
+        return Ok(None);
+    };
+    if can_continue && let Some(steer) = entry.steer.take() {
+        entry.stop.send_replace(false);
+        return Ok(Some(steer));
+    }
+    entry.steerable = false;
+    Ok(None)
+}
+
+/// Stopped for good: a stop raised by a pending steer still runs the job.
+fn stopped(service: &AgyRuntime, job: &Job) -> bool {
+    *job.stop.borrow()
+        && !service
+            .active()
+            .is_ok_and(|a| a.get(&job.id).is_some_and(|e| e.steer.is_some()))
+}
+
+const EDIT_INTERVAL: Duration = Duration::from_millis(1500);
+const TYPING_INTERVAL: Duration = Duration::from_secs(7);
+
+/// Rate-limited live card edits and typing indicator for one running turn;
+/// never returns, so callers race it against the turn.
+async fn show_progress(
+    messenger: &dyn Messenger,
+    target: u64,
+    message: Option<u64>,
+    card: &std::sync::Mutex<Card>,
+    changed: &Notify,
+) {
+    let _ = messenger.trigger_typing(target).await;
+    let mut typing = tokio::time::interval_at(Instant::now() + TYPING_INTERVAL, TYPING_INTERVAL);
+    let mut last_edit: Option<Instant> = None;
+    let mut dirty = false;
+    loop {
+        // The first change is shown at once, later ones at most every 1.5s.
+        let due = last_edit.map_or_else(Instant::now, |at| at + EDIT_INTERVAL);
+        tokio::select! {
+            () = changed.notified(), if !dirty => dirty = true,
+            () = tokio::time::sleep_until(due), if dirty && message.is_some() => {
+                let text = card.lock().map(|c| c.running()).unwrap_or_default();
+                if let Some(message) = message {
+                    let _ = messenger.edit_progress(target, message, &text).await;
+                }
+                last_edit = Some(Instant::now());
+                dirty = false;
+            }
+            _ = typing.tick() => {
+                let _ = messenger.trigger_typing(target).await;
+                // Also refreshes the elapsed time on a quiet turn.
+                dirty = true;
+            }
+        }
     }
 }
 
@@ -208,7 +342,7 @@ async fn perform(service: Arc<AgyRuntime>, job: Job) -> Result<()> {
 }
 
 async fn execute(service: &AgyRuntime, job: &Job, target: &mut u64) -> Result<String> {
-    if *job.stop.borrow() {
+    if stopped(service, job) {
         return Err(AgyError::Stopped);
     }
     let project_name = match &job.room {
@@ -263,7 +397,7 @@ async fn execute(service: &AgyRuntime, job: &Job, target: &mut u64) -> Result<St
         active.target = Some(*target);
     }
     service.store.running(&job.id, *target).await?;
-    if *job.stop.borrow() {
+    if stopped(service, job) {
         return Err(AgyError::Stopped);
     }
     if *target != job.origin {
@@ -276,29 +410,131 @@ async fn execute(service: &AgyRuntime, job: &Job, target: &mut u64) -> Result<St
             )
             .await?;
     }
-    service
-        .messenger
-        .send(
-            *target,
-            &format!("{}:start", job.id),
-            "AGY 실행 중… 중단하려면 !stop 을 보내 주세요.",
-        )
-        .await?;
-    let database = service.store.clone();
-    let target = *target;
-    runner::execute(
-        &config,
-        &job.prompt,
-        session.conversation.as_deref(),
-        &session.cwd,
-        job.stop.clone(),
-        &service.processes,
-        move |id| {
-            let database = database.clone();
-            async move { database.save_conversation(target, &id).await }
-        },
-    )
-    .await
+    let label = progress::label(
+        session.model.as_deref().or(config.model.as_deref()),
+        config.thought_level.as_deref(),
+    );
+    with_card(service, job, *target, label).await
+}
+
+/// Opens the live status card, runs the turns, then leaves the card final.
+async fn with_card(service: &AgyRuntime, job: &Job, target: u64, label: String) -> Result<String> {
+    let card = std::sync::Mutex::new(Card::new(label));
+    let initial = card.lock().map(|c| c.running()).unwrap_or_default();
+    let message = if let Ok(Some(message)) = service.messenger.send_progress(target, &initial).await
+    {
+        Some(message)
+    } else {
+        service
+            .messenger
+            .send(target, &format!("{}:start", job.id), &initial)
+            .await?;
+        None
+    };
+    let outcome = turns(service, job, target, &card, message).await;
+    if let Some(message) = message {
+        let headline = match &outcome {
+            Ok(_) => "✅ AGY 작업 완료",
+            Err(AgyError::Stopped) => "⏹️ AGY 작업 중단됨",
+            Err(_) => "⚠️ AGY 작업 실패",
+        };
+        let text = card
+            .lock()
+            .map(|c| c.finished(headline))
+            .unwrap_or_default();
+        if let Err(error) = service
+            .messenger
+            .edit_progress(target, message, &text)
+            .await
+        {
+            eprintln!(
+                "agy_progress_final_edit_failed request={} error={error}",
+                job.id
+            );
+        }
+    }
+    outcome
+}
+
+/// Runs the job's turn, then each steered follow-up on the same conversation.
+async fn turns(
+    service: &AgyRuntime,
+    job: &Job,
+    target: u64,
+    card: &std::sync::Mutex<Card>,
+    message: Option<u64>,
+) -> Result<String> {
+    let mut prompt = job.prompt.clone();
+    loop {
+        let changed = Notify::new();
+        // Re-read per turn: a steer may follow a `!model` or the first turn's
+        // newly persisted conversation id.
+        let session = service
+            .store
+            .session(target)
+            .await?
+            .ok_or_else(|| AgyError::Invalid("AGY session missing".into()))?;
+        let mut config = service.config()?;
+        if session.model.is_some() {
+            config.model = session.model;
+        }
+        if let Ok(mut card) = card.lock() {
+            card.label = progress::label(config.model.as_deref(), config.thought_level.as_deref());
+        }
+        let persisted = AtomicBool::new(false);
+        let flag = &persisted;
+        let database = service.store.clone();
+        let run = runner::execute(
+            &config,
+            &prompt,
+            session.conversation.as_deref(),
+            &session.cwd,
+            job.stop.clone(),
+            &service.processes,
+            move |id| {
+                flag.store(true, Ordering::Release);
+                let database = database.clone();
+                async move { database.save_conversation(target, &id).await }
+            },
+            |update| {
+                if card.lock().is_ok_and(|mut c| c.apply(update)) {
+                    changed.notify_one();
+                }
+            },
+        );
+        let outcome = tokio::select! {
+            biased;
+            outcome = run => outcome,
+            () = show_progress(service.messenger.as_ref(), target, message, card, &changed) => {
+                unreachable!("progress display never ends")
+            }
+        };
+        let can_continue = matches!(outcome, Ok(_) | Err(AgyError::Stopped));
+        let Some(steer) = take_steer_or_close(service, job, can_continue)? else {
+            return outcome;
+        };
+        let text = card.lock().map_or_else(
+            |_| String::new(),
+            |mut c| {
+                c.steer(&steer);
+                c.running()
+            },
+        );
+        // ponytail: "persisted" is set just before the prompt is sent, so a stop
+        // landing in that instant can still drop the earlier prompt.
+        prompt = if persisted.load(Ordering::Acquire) {
+            steer
+        } else {
+            // The cancelled turn never reached the model: keep its prompt.
+            format!("{prompt}\n\n{steer}")
+        };
+        if let Some(message) = message {
+            let _ = service
+                .messenger
+                .edit_progress(target, message, &text)
+                .await;
+        }
+    }
 }
 
 pub(super) async fn create_thread(

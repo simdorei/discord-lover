@@ -87,6 +87,7 @@ fn settings(root: &std::path::Path, enabled: bool) -> Settings {
             }],
             category_id: None,
             model: None,
+            thought_level: None,
             auto_approve: false,
         },
     }

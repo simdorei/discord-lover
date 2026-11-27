@@ -19,6 +19,7 @@ fn fixture_config(root: &Path, name: &str) -> AgyConfig {
         }],
         category_id: None,
         model: None,
+        thought_level: None,
         auto_approve: false,
     }
 }
@@ -209,6 +210,7 @@ async fn real_windows_pipe_identity_replay_oversize_disconnect_and_runtime_chang
             }],
             category_id: None,
             model: None,
+            thought_level: None,
             auto_approve: false,
         },
     };

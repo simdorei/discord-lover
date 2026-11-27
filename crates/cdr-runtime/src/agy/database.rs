@@ -59,6 +59,10 @@ impl Database {
         self.call(move |s| s.save_conversation(id, &conversation))
             .await
     }
+    pub async fn set_session_model(&self, id: u64, model: Option<String>) -> Result<()> {
+        self.call(move |s| s.set_session_model(id, model.as_deref()))
+            .await
+    }
     pub async fn claim(&self, id: &str, origin: u64) -> Result<bool> {
         let id = id.to_owned();
         self.call(move |s| s.claim(&id, origin)).await
