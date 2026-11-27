@@ -130,6 +130,15 @@ impl Store {
         Ok(())
     }
 
+    pub fn projects(&self) -> Result<Vec<(String, PathBuf)>> {
+        let db = self.db()?;
+        let mut statement = db.prepare("SELECT name,cwd FROM projects ORDER BY rowid")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?.into()))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn session(&self, channel: u64) -> Result<Option<Session>> {
         Ok(self
             .db()?

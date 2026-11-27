@@ -1,4 +1,6 @@
 use super::*;
+use crate::mirror_sync::MirrorChannel;
+use twilight_model::channel::ChannelType;
 pub(in crate::agy) mod support;
 use support::{fixture, message};
 
@@ -210,7 +212,7 @@ async fn overlapping_codex_ownership_and_uncertain_room_creation_are_rejected() 
     .unwrap();
     assert!(
         Rooms::prepare(
-            &f.service.config,
+            &f.service.config().unwrap(),
             &f.service.store,
             &f.service.remote,
             1,
@@ -234,7 +236,7 @@ async fn overlapping_codex_ownership_and_uncertain_room_creation_are_rejected() 
     let before = f.remote.channels.lock().unwrap().len();
     assert!(
         Rooms::prepare(
-            &f.service.config,
+            &f.service.config().unwrap(),
             &pending,
             &f.service.remote,
             1,
@@ -259,9 +261,14 @@ async fn newly_created_thread_is_busy_before_its_first_prompt_can_race() {
         .await
         .unwrap();
     let job = f.receiver.try_recv().unwrap();
-    let created = worker::create_thread(&f.service, &job, &f.service.config.projects[0], f.project)
-        .await
-        .unwrap();
+    let created = worker::create_thread(
+        &f.service,
+        &job,
+        &f.service.config().unwrap().projects[0],
+        f.project,
+    )
+    .await
+    .unwrap();
     assert_eq!(f.service.active().unwrap()[&job.id].target, Some(created));
     assert_eq!(
         f.service.rooms.known(created).unwrap(),
@@ -287,5 +294,369 @@ async fn newly_created_thread_is_busy_before_its_first_prompt_can_race() {
             Some(i64::try_from(created).unwrap())
         )
         .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn project_add_creates_folder_room_and_persists_then_serves_prompts() {
+    let mut f = fixture().await;
+    let folder = f.temp.path().join("new work").join("alpha");
+    f.service
+        .handle_message(
+            &message(
+                1,
+                f.thread,
+                &format!("!project add Alpha_Proj {}", folder.display()),
+            ),
+            Some(50),
+        )
+        .await
+        .unwrap();
+    let reply = f.messages.0.lock().unwrap().last().unwrap().1.clone();
+    let id = f.service.rooms.project("alpha-proj").unwrap().unwrap();
+    assert_eq!(
+        reply,
+        format!(
+            "AGY 프로젝트 추가 완료: #agy-alpha-proj (<#{id}>)\n작업 폴더: {}",
+            folder.display()
+        )
+    );
+    assert!(folder.is_dir(), "missing project folder is created");
+    let room = f.remote.channels.lock().unwrap()[&id].clone();
+    assert_eq!(room.parent_id, Some(f.service.rooms.category));
+    assert_eq!(room.kind, twilight_model::channel::ChannelType::GuildText);
+    assert_eq!(room.name, "agy-alpha-proj");
+    assert_eq!(
+        room.topic.as_deref(),
+        Some(format!("AGY CLI project: alpha-proj | cwd={}", folder.display()).as_str())
+    );
+    let live = f.service.config().unwrap();
+    let added = live
+        .projects
+        .iter()
+        .find(|p| p.name == "alpha-proj")
+        .unwrap();
+    assert_eq!(
+        (added.cwd.as_path(), added.channel_id),
+        (folder.as_path(), Some(id))
+    );
+    let saved = config::Settings::read(&f.temp.path().join("codex-agy.json")).unwrap();
+    assert_eq!(saved.revision, 2);
+    assert!(saved.enabled);
+    assert_eq!(saved.config.projects.len(), 2);
+    assert_eq!(saved.config.projects[1].channel_id, Some(id));
+    assert_eq!(
+        f.service.rooms.known(id).unwrap(),
+        Some(Room::Project("alpha-proj".into()))
+    );
+
+    f.service
+        .handle_message(&message(2, id, "first question"), Some(50))
+        .await
+        .unwrap();
+    let job = f.receiver.try_recv().unwrap();
+    assert_eq!(job.room, Room::Project("alpha-proj".into()));
+    drop(job);
+
+    f.service
+        .handle_message(&message(3, f.project, "!project list"), Some(50))
+        .await
+        .unwrap();
+    let list = f.messages.0.lock().unwrap().last().unwrap().1.clone();
+    assert!(
+        list.contains(&format!("- test · <#{}> · ", f.project)),
+        "{list}"
+    );
+    assert!(
+        list.contains(&format!("- alpha-proj · <#{id}> · {}", folder.display())),
+        "{list}"
+    );
+
+    f.service
+        .handle_message(&message(4, f.project, "!project add alpha-proj"), Some(50))
+        .await
+        .unwrap();
+    let duplicate = f.messages.0.lock().unwrap().last().unwrap().1.clone();
+    assert!(
+        duplicate.starts_with("AGY 프로젝트 추가 실패"),
+        "{duplicate}"
+    );
+    f.service
+        .handle_message(
+            &message(5, f.project, "!project add escape ../outside"),
+            Some(50),
+        )
+        .await
+        .unwrap();
+    let unsafe_path = f.messages.0.lock().unwrap().last().unwrap().1.clone();
+    assert!(
+        unsafe_path.starts_with("AGY 프로젝트 추가 실패"),
+        "{unsafe_path}"
+    );
+    assert!(f.service.rooms.project("escape").unwrap().is_none());
+    assert_eq!(f.service.config().unwrap().projects.len(), 2);
+}
+
+#[tokio::test]
+async fn manual_text_channel_under_agy_category_is_adopted_as_a_project() {
+    let mut f = fixture().await;
+    let category = f.service.rooms.category;
+    let folder = f.temp.path().join("manual-dir");
+    let manual = |id: u64, name: &str, kind, topic: Option<String>| MirrorChannel {
+        id,
+        guild_id: Some(1),
+        parent_id: Some(category),
+        kind,
+        name: name.into(),
+        topic,
+        archived: false,
+    };
+    f.remote.channels.lock().unwrap().insert(
+        300,
+        manual(
+            300,
+            "agy-manual",
+            ChannelType::GuildText,
+            Some(format!(
+                "AGY CLI project: manual | cwd={}",
+                folder.display()
+            )),
+        ),
+    );
+    assert!(
+        f.service
+            .handle_message(&message(1, 300, "hello from a hand-made room"), Some(50))
+            .await
+            .unwrap()
+    );
+    let job = f.receiver.try_recv().unwrap();
+    assert_eq!(job.room, Room::Project("manual".into()));
+    assert_eq!(job.prompt, "hello from a hand-made room");
+    drop(job);
+    assert!(folder.is_dir(), "topic folder is created on adoption");
+    assert_eq!(f.service.rooms.project("manual").unwrap(), Some(300));
+    assert_eq!(
+        f.service.rooms.known(300).unwrap(),
+        Some(Room::Project("manual".into()))
+    );
+    let live = f.service.config().unwrap();
+    let adopted = live.projects.iter().find(|p| p.name == "manual").unwrap();
+    assert_eq!(
+        (adopted.cwd.as_path(), adopted.channel_id),
+        (folder.as_path(), Some(300))
+    );
+    assert_eq!(
+        f.remote.creates.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "adoption reuses the hand-made room instead of creating another"
+    );
+    let saved = config::Settings::read(&f.temp.path().join("codex-agy.json")).unwrap();
+    assert!(saved.config.projects.iter().any(|p| p.name == "manual"));
+
+    // Voice/thread-like rooms under the category are never adopted.
+    f.remote
+        .channels
+        .lock()
+        .unwrap()
+        .insert(301, manual(301, "voice", ChannelType::GuildVoice, None));
+    f.service
+        .handle_message(&message(2, 301, "not a project"), Some(50))
+        .await
+        .unwrap();
+    assert!(f.receiver.try_recv().is_err());
+    assert!(f.service.rooms.project("voice").unwrap().is_none());
+
+    // A refused adoption replies in the room and never faults the runtime.
+    let refused = [(302, "agy-escape", "cwd=../escape")]
+        .into_iter()
+        .chain(cfg!(windows).then_some((303, "agy-system", r"cwd=C:\Windows\agy")));
+    for (index, (id, name, topic)) in refused.enumerate() {
+        f.remote.channels.lock().unwrap().insert(
+            id,
+            manual(id, name, ChannelType::GuildText, Some(topic.into())),
+        );
+        let handled = f
+            .service
+            .handle_message(&message(3 + index as u64, id, "hi"), Some(50))
+            .await;
+        assert!(matches!(handled, Ok(true)), "{topic}: {handled:?}");
+        let (channel, reply) = f.messages.0.lock().unwrap().last().unwrap().clone();
+        assert_eq!(channel, id);
+        assert!(reply.starts_with("AGY 프로젝트 연결 실패: "), "{reply}");
+        assert!(f.service.rooms.known(id).unwrap().is_none());
+        assert!(f.receiver.try_recv().is_err());
+    }
+    assert!(f.service.rooms.project("escape").unwrap().is_none());
+    assert!(f.service.rooms.project("system").unwrap().is_none());
+    assert!(!f.temp.path().join("escape").exists());
+}
+
+#[derive(Default)]
+struct RecordedUpdates(Mutex<Vec<String>>);
+impl transport::Interactions for RecordedUpdates {
+    fn acknowledge<'a>(
+        &'a self,
+        _: &'a twilight_model::application::interaction::Interaction,
+        _: &'a twilight_model::http::interaction::InteractionResponse,
+    ) -> transport::SendFuture<'a> {
+        Box::pin(async { Ok(()) })
+    }
+    fn update<'a>(
+        &'a self,
+        _: &'a twilight_model::application::interaction::Interaction,
+        text: &'a str,
+    ) -> transport::SendFuture<'a> {
+        self.0.lock().unwrap().push(text.into());
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn refused_manual_adoption_answers_slash_commands_without_faulting() {
+    let f = fixture().await;
+    let category = f.service.rooms.category;
+    // A bad name and an escaping topic path are both refusals, not faults.
+    for (index, name) in ["일반", "agy-escape"].into_iter().enumerate() {
+        let id = 310 + index as u64;
+        f.remote.channels.lock().unwrap().insert(
+            id,
+            MirrorChannel {
+                id,
+                guild_id: Some(1),
+                parent_id: Some(category),
+                kind: ChannelType::GuildText,
+                name: name.into(),
+                topic: Some("cwd=../escape".into()),
+                archived: false,
+            },
+        );
+        let event: twilight_model::application::interaction::Interaction =
+            serde_json::from_value(serde_json::json!({
+                "id":(400 + index).to_string(),"application_id":"2","type":2,"token":"local-test","version":1,
+                "authorizing_integration_owners":{},"entitlements":[],
+                "channel_id":id.to_string(),"guild_id":"1",
+                "user":{"id":"7","username":"tester","discriminator":"0001","avatar":null},
+                "data":{"id":"5","name":"status","type":1,"options":[]}
+            }))
+            .unwrap();
+        let updates = RecordedUpdates::default();
+        f.service
+            .complete_interaction(&event, ingress::Action::Status, &updates)
+            .await
+            .unwrap();
+        let text = updates.0.lock().unwrap().pop().unwrap();
+        assert!(
+            text.starts_with("AGY 프로젝트 연결 실패: "),
+            "{name}: {text}"
+        );
+        assert!(f.service.rooms.known(id).unwrap().is_none());
+    }
+    assert_eq!(f.service.config().unwrap().projects.len(), 1);
+}
+
+#[tokio::test]
+async fn project_add_is_refused_once_admission_closes() {
+    let f = fixture().await;
+    let creates = f.remote.creates.load(std::sync::atomic::Ordering::SeqCst);
+    f.service.close_admission().await;
+    let folder = f.temp.path().join("late");
+    let error = f
+        .service
+        .add_project("late", Some(&folder.to_string_lossy()), None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, AgyError::Invalid(m) if m.contains("종료 중")),
+        "{error}"
+    );
+    assert!(!folder.exists(), "no folder is made while draining");
+    assert!(f.service.rooms.project("late").unwrap().is_none());
+    assert_eq!(
+        f.remote.creates.load(std::sync::atomic::Ordering::SeqCst),
+        creates
+    );
+    assert_eq!(f.service.config().unwrap().projects.len(), 1);
+}
+
+#[tokio::test]
+async fn project_cap_and_duplicates_are_refused_before_any_folder_or_room() {
+    let f = fixture().await;
+    let creates = f.remote.creates.load(std::sync::atomic::Ordering::SeqCst);
+    {
+        let mut live = f.service.config.write().unwrap();
+        for index in 1..config::MAX_PROJECTS {
+            live.projects.push(config::Project {
+                name: format!("p{index}"),
+                cwd: f.temp.path().into(),
+                channel_id: None,
+            });
+        }
+    }
+    for (name, folder) in [("over", "over"), ("p1", "dup")] {
+        let folder = f.temp.path().join(folder);
+        let error = f
+            .service
+            .add_project(name, Some(&folder.to_string_lossy()), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AgyError::Invalid(_)), "{error}");
+        assert!(!folder.exists(), "{name}: refused before the folder");
+    }
+    assert!(f.service.rooms.project("over").unwrap().is_none());
+    assert_eq!(
+        f.remote.creates.load(std::sync::atomic::Ordering::SeqCst),
+        creates
+    );
+}
+
+#[tokio::test]
+async fn projects_bound_in_sqlite_survive_a_failed_settings_save_on_restart() {
+    let f = fixture().await;
+    let kept = f.temp.path().join("kept");
+    let gone = f.temp.path().join("gone");
+    let (_, kept_id, _) = f
+        .service
+        .add_project("kept", Some(&kept.to_string_lossy()), None)
+        .await
+        .unwrap();
+    f.service
+        .add_project("gone", Some(&gone.to_string_lossy()), None)
+        .await
+        .unwrap();
+    std::fs::remove_dir(&gone).unwrap();
+    // Restart from the stale settings that never received either addition.
+    let mut stale = f.service.config().unwrap();
+    stale.projects.retain(|p| p.name == "test");
+    let creates = f.remote.creates.load(std::sync::atomic::Ordering::SeqCst);
+    let rooms = Rooms::prepare_cancellable(
+        &mut stale,
+        &f.service.store,
+        &f.service.remote,
+        1,
+        &f.service.mirror_db,
+        &f.service.ownership,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rooms.project("kept").unwrap(), Some(kept_id));
+    assert_eq!(
+        rooms.known(kept_id).unwrap(),
+        Some(Room::Project("kept".into()))
+    );
+    let restored = stale.projects.iter().find(|p| p.name == "kept").unwrap();
+    assert_eq!(
+        (restored.cwd.as_path(), restored.channel_id),
+        (kept.as_path(), Some(kept_id))
+    );
+    assert!(
+        rooms.project("gone").unwrap().is_none()
+            && !stale.projects.iter().any(|p| p.name == "gone"),
+        "a bound project whose folder is gone stays retired"
+    );
+    assert_eq!(
+        f.remote.creates.load(std::sync::atomic::Ordering::SeqCst),
+        creates,
+        "recovery reuses the saved room"
     );
 }

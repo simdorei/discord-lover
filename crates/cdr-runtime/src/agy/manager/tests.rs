@@ -501,6 +501,57 @@ async fn graceful_off_reaps_persistent_acp_server_and_reaches_off() {
         .unwrap();
 }
 #[tokio::test]
+async fn live_revision_is_adopted_only_while_ready_and_never_reenables_off() {
+    let temp = tempfile::tempdir().unwrap();
+    let r = resources(temp.path());
+    settings(temp.path(), true).write(&r.settings_path).unwrap();
+    let writer = Configuration::acquire(&r.settings_path).unwrap();
+    let (handle, status, failures) =
+        routing_handle(None, AgyOwnership::for_root(temp.path(), 1), Phase::Ready);
+    let (_, commands) = mpsc::channel(1);
+    let mut manager = Manager {
+        resources: r,
+        handle,
+        status,
+        view: Status::new("fixture".into()),
+        commands,
+        failures,
+        writer: Some(Arc::clone(&writer)),
+        activation: None,
+        worker: None,
+        probe: Arc::new(activation::AcpProbe),
+        login: login::Login::default(),
+        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        provisioning: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        cleaning: None,
+        cleanup_started: None,
+    };
+    manager.cache(writer.snapshot().unwrap().unwrap());
+    manager.view.phase = Phase::Ready;
+    // A live `!project add` saves revision 2 before the next 50ms tick.
+    writer.save(1, None, None).unwrap();
+    manager
+        .apply(Command::Off {
+            expected_revision: 2,
+            immediate: false,
+        })
+        .await
+        .expect("Off must see the live revision without waiting for a tick");
+    assert_eq!(manager.view.phase, Phase::Draining);
+    assert_eq!(manager.view.config_revision, 3);
+    assert!(!manager.view.enabled);
+    // A save landing while draining (or Off) must not resurrect `enabled`.
+    writer.save(3, None, Some(true)).unwrap();
+    manager.advance().await;
+    assert!(!manager.view.enabled);
+    assert_eq!(manager.view.config_revision, 3);
+    assert_eq!(manager.view.phase, Phase::Off);
+    manager.advance().await;
+    assert!(!manager.view.enabled, "Off ignores later saves too");
+    assert_eq!(manager.view.config_revision, 3);
+}
+
+#[tokio::test]
 async fn real_manager_ready_off_recheck_and_corrupt_settings_remain_optional() {
     let temp = tempfile::tempdir().unwrap();
     let r = resources(temp.path());

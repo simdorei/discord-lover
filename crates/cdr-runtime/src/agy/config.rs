@@ -5,6 +5,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Upper bound on configured projects, including live `!project add`s.
+pub const MAX_PROJECTS: usize = 20;
+
 /// Optional local CLI configuration. No bot token or Google credentials live here.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -60,77 +63,13 @@ impl AgyConfig {
         None
     }
 
+    /// Zero-config AGY is a single general chat project; Codex projects are never imported.
     #[must_use]
-    pub fn default_projects(root: &Path, mirror_db: &Path) -> Vec<Project> {
-        let mut projects = Vec::new();
-        let mut names = BTreeSet::new();
-        let mut seen_cwds = BTreeSet::new();
-        let mut push = |raw_name: &str, cwd: PathBuf, projects: &mut Vec<Project>| {
-            if projects.len() >= 20 || !cwd.is_absolute() || !cwd.is_dir() {
-                return;
-            }
-            let key = cwd.to_string_lossy().to_lowercase();
-            if !seen_cwds.insert(key) {
-                return;
-            }
-            let base = sanitize_project_name(raw_name);
-            let mut name = base.clone();
-            let mut index = 2usize;
-            while !names.insert(name.clone()) {
-                let suffix = format!("-{index}");
-                let limit = 60usize.saturating_sub(suffix.len());
-                let stem: String = base.chars().take(limit).collect();
-                name = format!("{stem}{suffix}");
-                index += 1;
-            }
-            projects.push(Project {
-                name,
-                cwd,
-                channel_id: None,
-            });
-        };
-        if mirror_db.is_file()
-            && let Ok(db) = rusqlite::Connection::open_with_flags(
-                mirror_db,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            && let Ok(mut stmt) = db.prepare(
-                "SELECT project_key, COALESCE(project_name, '') FROM mirror_projects ORDER BY rowid ASC",
-            )
-            && let Ok(rows) = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-        {
-            for (cwd_raw, label) in rows.flatten() {
-                let cwd = PathBuf::from(&cwd_raw);
-                let raw_name = if label.trim().is_empty() {
-                    cwd.file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("workspace")
-                        .to_owned()
-                } else {
-                    label.trim().to_owned()
-                };
-                push(&raw_name, cwd, &mut projects);
-            }
-        }
-        if projects.is_empty() {
-            let fallback = root
-                .canonicalize()
-                .or_else(|_| std::path::absolute(root))
-                .unwrap_or_else(|_| root.to_owned());
-            let name = fallback
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("default")
-                .to_owned();
-            push(&name, fallback, &mut projects);
-        }
-        projects
+    pub fn default_projects(root: &Path) -> Vec<Project> {
+        default_projects_in(gemini_home().as_deref(), root)
     }
 
-    pub fn discover_default(root: &Path, mirror_db: &Path) -> Result<Self> {
+    pub fn discover_default(root: &Path) -> Result<Self> {
         let executable = Self::discover_executable().ok_or_else(|| {
             AgyError::Invalid(
                 "AGY 실행 파일(agy.exe)을 PATH 또는 기본 설치 경로에서 찾지 못했습니다. 트레이의 AGY settings... 에서 지정해 주세요."
@@ -139,7 +78,7 @@ impl AgyConfig {
         })?;
         let config = Self {
             executable,
-            projects: Self::default_projects(root, mirror_db),
+            projects: Self::default_projects(root),
             category_id: None,
             model: None,
             auto_approve: true,
@@ -174,7 +113,7 @@ impl AgyConfig {
                 "AGY executable must be an existing absolute path".into(),
             ));
         }
-        if self.projects.is_empty() || self.projects.len() > 20 {
+        if self.projects.is_empty() || self.projects.len() > MAX_PROJECTS {
             return Err(AgyError::Invalid(
                 "AGY requires 1–20 explicitly configured projects".into(),
             ));
@@ -282,7 +221,137 @@ pub(super) fn read_bounded(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn sanitize_project_name(raw: &str) -> String {
+/// `%USERPROFILE%\.gemini` when the profile path is usable.
+fn gemini_home() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join(".gemini"))
+}
+
+fn absolute(root: &Path) -> PathBuf {
+    root.canonicalize()
+        .or_else(|_| std::path::absolute(root))
+        .unwrap_or_else(|_| root.to_owned())
+}
+
+fn default_projects_in(gemini: Option<&Path>, root: &Path) -> Vec<Project> {
+    let cwd = gemini
+        .filter(|dir| std::fs::create_dir_all(dir).is_ok())
+        .map_or_else(|| absolute(root), Path::to_owned);
+    vec![Project {
+        name: "gemini".into(),
+        cwd,
+        channel_id: None,
+    }]
+}
+
+/// Parent of auto-created project folders: `%USERPROFILE%\.gemini\projects`, else `<root>\.agy-projects`.
+#[must_use]
+pub fn projects_base(root: &Path) -> PathBuf {
+    gemini_home().map_or_else(
+        || absolute(root).join(".agy-projects"),
+        |g| g.join("projects"),
+    )
+}
+
+/// Resolves a project folder (omitted → `base/name`, relative → under `base`),
+/// refuses traversal, non-disk prefixes and system locations (also through
+/// 8.3 aliases, symlinks and junctions), then creates it if missing.
+pub fn ensure_project_dir(base: &Path, name: &str, path: Option<&str>) -> Result<PathBuf> {
+    use std::path::Component;
+    let raw = path.map(str::trim).filter(|p| !p.is_empty());
+    let candidate = Path::new(raw.unwrap_or(name));
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err(AgyError::Invalid(
+            "AGY 프로젝트 경로에 상위 폴더(..)나 현재 폴더(.)를 쓸 수 없습니다.".into(),
+        ));
+    }
+    // `\escaped` and `C:escaped` are not absolute, yet joining them leaves `base`.
+    if !candidate.is_absolute()
+        && candidate
+            .components()
+            .any(|c| matches!(c, Component::RootDir | Component::Prefix(_)))
+    {
+        return Err(refused(candidate));
+    }
+    let cwd = if candidate.is_absolute() {
+        candidate.to_owned()
+    } else {
+        base.join(candidate)
+    };
+    if !cwd.is_absolute() || !plain_disk_path(&cwd) || under_system_root(&cwd) {
+        return Err(refused(&cwd));
+    }
+    // 8.3 aliases, symlinks and junctions only reveal their target on disk.
+    if let Some(existing) = cwd.ancestors().find(|a| a.exists())
+        && under_system_root(&existing.canonicalize()?)
+    {
+        return Err(refused(&cwd));
+    }
+    std::fs::create_dir_all(&cwd)?;
+    if under_system_root(&cwd.canonicalize()?) {
+        return Err(refused(&cwd));
+    }
+    Ok(cwd)
+}
+
+/// Windows system roots, and their 8.3 aliases, no project may live under.
+const SYSTEM_ROOTS: &[&str] = &[
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "progra~1",
+    "progra~2",
+    "progra~3",
+    "progra~4",
+    "system volume information",
+    "$recycle.bin",
+    "recovery",
+    "perflogs",
+];
+
+fn refused(path: &Path) -> AgyError {
+    AgyError::Invalid(format!(
+        "AGY 프로젝트 경로로 사용할 수 없는 위치입니다: {}",
+        path.display()
+    ))
+}
+
+/// Only `C:\...`-style paths: no UNC, `\\?\` or `\\.\` prefix, and on Windows
+/// no component Win32 would silently strip a trailing dot or space from.
+fn plain_disk_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    path.components().all(|c| match c {
+        Component::Prefix(prefix) => matches!(prefix.kind(), Prefix::Disk(_)),
+        Component::RootDir => true,
+        Component::Normal(part) => {
+            let part = part.to_string_lossy();
+            !part.is_empty() && !(cfg!(windows) && (part.ends_with('.') || part.ends_with(' ')))
+        }
+        Component::CurDir | Component::ParentDir => false,
+    })
+}
+
+/// A drive/filesystem root itself, or anything under a Windows system root.
+/// Prefixes (including the `\\?\` that `canonicalize` adds) are skipped.
+fn under_system_root(path: &Path) -> bool {
+    let first = path.components().find_map(|c| match c {
+        std::path::Component::Normal(part) => Some(
+            part.to_string_lossy()
+                .trim_end_matches(['.', ' '])
+                .to_lowercase(),
+        ),
+        _ => None,
+    });
+    first.is_none_or(|first| cfg!(windows) && SYSTEM_ROOTS.contains(&first.as_str()))
+}
+
+pub(super) fn sanitize_project_name(raw: &str) -> String {
     let mut out = String::new();
     let mut prev_hyphen = false;
     for ch in raw.chars() {
@@ -313,5 +382,138 @@ fn sanitize_project_name(raw: &str) -> String {
         "workspace".into()
     } else {
         trimmed.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_projects_ignore_codex_mirror_and_default_to_gemini() {
+        let temp = tempfile::tempdir().unwrap();
+        // A populated Codex mirror next to the root must not leak into AGY defaults.
+        let codex = temp.path().join("codex-project");
+        std::fs::create_dir(&codex).unwrap();
+        cdr_store::mapping::upsert_project(
+            &temp.path().join("discord_mirror.sqlite"),
+            &codex.to_string_lossy(),
+            "codex-project",
+            90,
+            1.0,
+            |a, b| a == b,
+        )
+        .unwrap();
+        let gemini = temp.path().join("profile").join(".gemini");
+        let projects = default_projects_in(Some(&gemini), temp.path());
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].name, "gemini");
+        assert_eq!(projects[0].cwd, gemini);
+        assert_eq!(projects[0].channel_id, None);
+        assert!(gemini.is_dir(), "missing ~/.gemini is created");
+        let fallback = default_projects_in(None, temp.path());
+        assert_eq!(fallback[0].name, "gemini");
+        assert_eq!(fallback[0].cwd, absolute(temp.path()));
+        let live = AgyConfig::default_projects(temp.path());
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].name, "gemini");
+        assert!(live[0].cwd.is_absolute() && live[0].cwd.is_dir());
+        assert_ne!(live[0].cwd, codex);
+    }
+
+    #[test]
+    fn ensure_project_dir_creates_missing_folders_and_rejects_unsafe_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("projects");
+        let named = ensure_project_dir(&base, "alpha", None).unwrap();
+        assert_eq!(named, base.join("alpha"));
+        assert!(named.is_dir());
+        let nested = ensure_project_dir(&base, "beta", Some("  team/beta  ")).unwrap();
+        assert_eq!(nested, base.join("team").join("beta"));
+        assert!(nested.is_dir());
+        let explicit = temp.path().join("explicit").join("deep");
+        assert_eq!(
+            ensure_project_dir(&base, "gamma", Some(&explicit.to_string_lossy())).unwrap(),
+            explicit
+        );
+        assert!(explicit.is_dir());
+        assert!(ensure_project_dir(&base, "x", Some("../escape")).is_err());
+        assert!(ensure_project_dir(&base, "x", Some("a/../../escape")).is_err());
+        assert!(!temp.path().join("escape").exists());
+        #[cfg(windows)]
+        for path in [
+            r"C:\",
+            r"C:\Windows",
+            r"c:\windows\System32\agy",
+            r"C:\Program Files",
+            r"C:\Program Files (x86)\agy",
+            r"C:\ProgramData",
+        ] {
+            assert!(
+                ensure_project_dir(&base, "x", Some(path)).is_err(),
+                "{path} must be rejected"
+            );
+        }
+        #[cfg(not(windows))]
+        assert!(ensure_project_dir(&base, "x", Some("/")).is_err());
+    }
+
+    #[test]
+    fn ensure_project_dir_rejects_rooted_prefixed_trailing_and_aliased_system_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("projects");
+        for path in [".", "./x", "a/./../b"] {
+            assert!(
+                ensure_project_dir(&base, "x", Some(path)).is_err(),
+                "{path} must be rejected"
+            );
+        }
+        assert!(!base.exists(), "nothing is created for a refused path");
+        #[cfg(windows)]
+        {
+            for path in [
+                r"\escaped",
+                "/escaped",
+                r"C:escaped",
+                r"C:\Windows.\agy",
+                r"C:\Windows \agy",
+                r"C:\Program Files \agy",
+                r"C:\PROGRA~1\agy",
+                r"C:\progra~2\agy",
+                r"C:\PROGRA~3\agy",
+                r"C:\$Recycle.Bin\agy",
+                r"C:\System Volume Information\agy",
+                r"C:\work.\agy",
+                r"C:\work \agy",
+                r"\\server\share\dir",
+                r"\\?\C:\work\agy",
+                r"\\?\UNC\server\share\dir",
+                r"\\.\pipe\agy",
+            ] {
+                assert!(
+                    ensure_project_dir(&base, "x", Some(path)).is_err(),
+                    "{path} must be rejected"
+                );
+            }
+            assert!(!Path::new(r"C:\escaped").exists());
+            assert!(!Path::new(r"C:\work").exists());
+            // A junction into a system root is caught through its canonical target.
+            let link = temp.path().join("sys-link");
+            let windir = std::env::var_os("SystemRoot").unwrap();
+            let status = std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(&link)
+                .arg(&windir)
+                .output()
+                .unwrap()
+                .status;
+            assert!(status.success());
+            let through = link.join("agy-project-dir-test");
+            assert!(ensure_project_dir(&base, "x", Some(&through.to_string_lossy())).is_err());
+            assert!(!Path::new(&windir).join("agy-project-dir-test").exists());
+            std::fs::remove_dir(&link).unwrap();
+        }
     }
 }

@@ -8,7 +8,7 @@ use twilight_model::{
     http::interaction::InteractionResponse,
 };
 
-const HELP: &str = "AGY 전용 채널입니다. 프로젝트 채널에 질문하면 새 대화가 생기고, 대화 안에서는 이어서 답합니다.\n!new 질문 · !task 질문 · !ask 질문 · !stop · !status\n/new · /ask · /stop · /status 도 사용할 수 있습니다. Codex sync·모델 설정은 Codex 채널에서 실행해 주세요.";
+const HELP: &str = "AGY 전용 채널입니다. 프로젝트 채널에 질문하면 새 대화가 생기고, 대화 안에서는 이어서 답합니다.\n!new 질문 · !task 질문 · !ask 질문 · !stop · !status\n!project add 이름 [경로] · !project list (경로 생략 시 ~/.gemini/projects/이름 을 만듭니다)\n/new · /ask · /stop · /status 도 사용할 수 있습니다. Codex sync·모델 설정은 Codex 채널에서 실행해 주세요.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Action {
@@ -16,7 +16,27 @@ pub(super) enum Action {
     Stop,
     Status,
     Help,
+    ProjectAdd { name: String, path: Option<String> },
+    ProjectList,
     Reject(&'static str),
+}
+
+fn parse_project(body: &str) -> Action {
+    let (sub, rest) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
+    let rest = rest.trim();
+    match sub {
+        "list" if rest.is_empty() => Action::ProjectList,
+        "add" if !rest.is_empty() => {
+            let (name, path) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            // The path is the remainder so folders with spaces need no quoting.
+            let path = path.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+            Action::ProjectAdd {
+                name: name.into(),
+                path: (!path.is_empty()).then(|| path.into()),
+            }
+        }
+        _ => Action::Reject("사용법: !project add 이름 [경로] · !project list"),
+    }
 }
 
 fn parse(text: &str) -> Action {
@@ -43,6 +63,7 @@ fn parse(text: &str) -> Action {
         "!stop" if body.is_empty() => Action::Stop,
         "!status" | "!where" if body.is_empty() => Action::Status,
         "!help" if body.is_empty() => Action::Help,
+        "!project" => parse_project(body),
         _ => Action::Reject("AGY에서 지원하지 않는 명령입니다. !help 로 사용법을 확인해 주세요."),
     }
 }
@@ -69,19 +90,19 @@ impl AgyRuntime {
         {
             return Ok(false);
         }
-        let Some(room) = self
-            .rooms
-            .resolve(
-                message.channel_id.get(),
-                self.guild,
-                &self.remote,
-                &self.mirror_db,
-                &self.ownership,
-                &self.store,
-            )
-            .await?
-        else {
-            return Ok(false);
+        let room = match self.resolve_room(message.channel_id.get()).await? {
+            Ok(Some(room)) => room,
+            Ok(None) => return Ok(false),
+            Err(reason) => {
+                self.messenger
+                    .send(
+                        message.channel_id.get(),
+                        &format!("message:{}:receipt", message.id),
+                        &format!("AGY 프로젝트 연결 실패: {reason}"),
+                    )
+                    .await?;
+                return Ok(true);
+            }
         };
         let text = strip_bot_mention(&message.content, bot);
         let action = if message.attachments.is_empty() {
@@ -118,18 +139,17 @@ impl AgyRuntime {
             .map(|c| c.id)
             .or(event.channel_id)
             .ok_or_else(|| AgyError::Invalid("AGY interaction lacks room".into()))?;
-        let room = self
-            .rooms
-            .resolve(
-                channel.get(),
-                self.guild,
-                &self.remote,
-                &self.mirror_db,
-                &self.ownership,
-                &self.store,
-            )
-            .await?
-            .unwrap_or(Room::Unsupported);
+        let room = match self.resolve_room(channel.get()).await? {
+            Ok(room) => room.unwrap_or(Room::Unsupported),
+            Err(reason) => {
+                let text = format!("AGY 프로젝트 연결 실패: {reason}");
+                let text = cdr_discord::text::fit_single_message(
+                    &text,
+                    cdr_discord::text::DISCORD_MAX_LEN,
+                );
+                return interactions.update(event, &text).await;
+            }
+        };
         let id = format!("interaction:{}", event.id);
         let response = match self.act(&id, channel.get(), room, action).await {
             Ok(text) => text,
@@ -199,11 +219,39 @@ impl AgyRuntime {
             }
             Action::Status => self.status(channel).await?,
             Action::Help => HELP.into(),
+            Action::ProjectAdd { name, path } => {
+                match self.add_project(&name, path.as_deref(), None).await {
+                    Ok((project, id, warning)) => format!(
+                        "AGY 프로젝트 추가 완료: #agy-{} (<#{id}>)\n작업 폴더: {}{warning}",
+                        project.name,
+                        project.cwd.display()
+                    ),
+                    Err(error) => format!("AGY 프로젝트 추가 실패: {error}"),
+                }
+            }
+            Action::ProjectList => self.project_list()?,
             Action::Reject(message) => message.into(),
             Action::Prompt { .. } => unreachable!(),
         };
         self.store.finish(id, "control", &response).await?;
         Ok(response)
+    }
+
+    fn project_list(&self) -> Result<String> {
+        let mut text = String::from("AGY 프로젝트 목록");
+        for project in self.config()?.projects {
+            let room = self
+                .rooms
+                .project(&project.name)?
+                .map_or_else(|| "채널 없음".to_owned(), |id| format!("<#{id}>"));
+            let _ = write!(
+                text,
+                "\n- {} · {room} · {}",
+                project.name,
+                project.cwd.display()
+            );
+        }
+        Ok(text)
     }
 
     async fn status(&self, channel: u64) -> Result<String> {
@@ -358,5 +406,47 @@ mod tests {
         ));
         assert!(matches!(parse("!new"), Action::Reject(_)));
         assert_eq!(strip_bot_mention("<@!42> !ask test", Some(42)), "!ask test");
+    }
+
+    #[test]
+    fn project_commands_parse_name_optional_path_and_list() {
+        assert_eq!(
+            parse("!project add web"),
+            Action::ProjectAdd {
+                name: "web".into(),
+                path: None
+            }
+        );
+        assert_eq!(
+            parse("  !project   add  web   C:\\My Work\\web  "),
+            Action::ProjectAdd {
+                name: "web".into(),
+                path: Some("C:\\My Work\\web".into())
+            }
+        );
+        assert_eq!(
+            parse("!project add api \"D:\\code\\api server\""),
+            Action::ProjectAdd {
+                name: "api".into(),
+                path: Some("D:\\code\\api server".into())
+            }
+        );
+        assert_eq!(
+            parse("!project add docs team/docs"),
+            Action::ProjectAdd {
+                name: "docs".into(),
+                path: Some("team/docs".into())
+            }
+        );
+        assert_eq!(parse("!project list"), Action::ProjectList);
+        for bad in [
+            "!project",
+            "!project add",
+            "!project list extra",
+            "!project remove x",
+        ] {
+            assert!(matches!(parse(bad), Action::Reject(_)), "{bad}");
+        }
+        assert!(HELP.contains("!project add"));
     }
 }

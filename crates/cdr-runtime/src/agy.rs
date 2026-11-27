@@ -73,7 +73,11 @@ pub enum AgyError {
 }
 
 pub struct AgyRuntime {
-    config: AgyConfig,
+    /// Live project list; `!project add` and manual channel adoption extend it.
+    config: std::sync::RwLock<AgyConfig>,
+    /// Persists live project additions so the tray and restarts see them.
+    writer: Option<Arc<configuration::Configuration>>,
+    registration: tokio::sync::Mutex<()>,
     policy: Arc<RuntimeConfig>,
     guild: u64,
     mirror_db: PathBuf,
@@ -82,6 +86,8 @@ pub struct AgyRuntime {
     processes: processes::Processes,
     handlers: std::sync::atomic::AtomicUsize,
     acceptance: tokio::sync::Mutex<Acceptance>,
+    /// Set by `close_admission`; cancels in-flight `!project add` room work.
+    draining: std::sync::atomic::AtomicBool,
     rooms: Rooms,
     remote: Arc<dyn MirrorTransport>,
     messenger: Arc<dyn Messenger>,
@@ -132,8 +138,8 @@ impl AgyRuntime {
         clippy::too_many_arguments,
         reason = "explicit activation dependencies keep transport and cancellation testable"
     )]
-    pub(crate) async fn prepare(
-        config: AgyConfig,
+    pub(in crate::agy) async fn prepare(
+        mut config: AgyConfig,
         policy: Arc<RuntimeConfig>,
         root: &Path,
         mirror_db: PathBuf,
@@ -141,6 +147,7 @@ impl AgyRuntime {
         admission: AdmissionGate,
         cancel: Arc<std::sync::atomic::AtomicBool>,
         remote: Arc<dyn MirrorTransport>,
+        writer: Option<Arc<configuration::Configuration>>,
     ) -> Result<PreparedAgy> {
         let guild = policy
             .guild_id
@@ -155,13 +162,21 @@ impl AgyRuntime {
             .await?;
         let store = Database::open(worker, root.join(".codex_discord_agy.sqlite"), guild).await?;
         let rooms = Rooms::prepare_cancellable(
-            &config, &store, &remote, guild, &mirror_db, &ownership, &cancel,
+            &mut config,
+            &store,
+            &remote,
+            guild,
+            &mirror_db,
+            &ownership,
+            &cancel,
         )
         .await?;
         let messenger = Arc::new(DiscordMessenger(Arc::clone(&http)));
         let (sender, receiver) = mpsc::channel(8);
         let service = Arc::new(Self {
-            config,
+            config: std::sync::RwLock::new(config),
+            writer,
+            registration: tokio::sync::Mutex::new(()),
             policy,
             guild,
             mirror_db,
@@ -174,6 +189,7 @@ impl AgyRuntime {
                 generation: 0,
                 cutoff: u64::MAX,
             }),
+            draining: std::sync::atomic::AtomicBool::new(false),
             rooms,
             remote,
             messenger,
@@ -193,7 +209,161 @@ impl AgyRuntime {
             .map_err(|_| AgyError::Invalid("AGY execution lock poisoned".into()))
     }
 
+    fn config(&self) -> Result<AgyConfig> {
+        self.config
+            .read()
+            .map(|c| c.clone())
+            .map_err(|_| AgyError::Invalid("AGY configuration lock poisoned".into()))
+    }
+
+    /// Classifies a room; an unknown text channel created by hand under the
+    /// AGY category is adopted as a new project on first use. A refused
+    /// adoption (bad name, unsafe path, cap, shutdown) is the inner `Err`
+    /// reason for the user, never a runtime fault.
+    async fn resolve_room(&self, id: u64) -> Result<std::result::Result<Option<Room>, String>> {
+        let room = self
+            .rooms
+            .resolve(
+                id,
+                self.guild,
+                &self.remote,
+                &self.mirror_db,
+                &self.ownership,
+                &self.store,
+            )
+            .await?;
+        if room != Some(Room::Unsupported) || self.rooms.known(id)?.is_some() {
+            return Ok(Ok(room));
+        }
+        let Some(channel) = self.remote.channel(id).await? else {
+            return Ok(Ok(room));
+        };
+        if channel.parent_id != Some(self.rooms.category)
+            || channel.kind != twilight_model::channel::ChannelType::GuildText
+        {
+            return Ok(Ok(room));
+        }
+        let raw = channel.name.strip_prefix("agy-").unwrap_or(&channel.name);
+        let path = channel.topic.as_deref().and_then(rooms::parse_topic_cwd);
+        match self.add_project(raw, path.as_deref(), Some(id)).await {
+            Ok((project, _, _)) => Ok(Ok(Some(Room::Project(project.name)))),
+            Err(AgyError::Invalid(reason)) => Ok(Err(reason)),
+            // A hand-typed folder the OS refuses is the user's to fix too.
+            Err(error @ AgyError::Io(_)) => Ok(Err(error.to_string())),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Validates, creates the folder, binds the room, then updates the live
+    /// index and `codex-agy.json`. Returns the project, its room and a
+    /// persistence warning (empty when saved).
+    async fn add_project(
+        &self,
+        raw: &str,
+        path: Option<&str>,
+        channel: Option<u64>,
+    ) -> Result<(config::Project, u64, String)> {
+        if !raw.chars().any(|c| c.is_ascii_alphanumeric()) {
+            return Err(AgyError::Invalid(
+                "AGY 프로젝트 이름은 영문 소문자·숫자·하이픈(1–60자)으로 지정해 주세요.".into(),
+            ));
+        }
+        let name = config::sanitize_project_name(raw);
+        let _registration = self.registration.lock().await;
+        if self.draining.load(std::sync::atomic::Ordering::Acquire)
+            || !self.acceptance.lock().await.open
+        {
+            return Err(AgyError::Invalid(
+                "AGY가 종료 중이라 프로젝트를 추가할 수 없습니다.".into(),
+            ));
+        }
+        if let Some(id) = channel
+            && let Some(Room::Project(existing)) = self.rooms.known(id)?
+        {
+            // A concurrent message already adopted this channel.
+            let project = self
+                .config()?
+                .projects
+                .into_iter()
+                .find(|p| p.name == existing)
+                .ok_or_else(|| AgyError::Invalid("AGY project is no longer configured".into()))?;
+            return Ok((project, id, String::new()));
+        }
+        let mut next = self.config()?;
+        // Every refusal precedes the folder, binding and room side effects.
+        if next.projects.iter().any(|p| p.name == name) {
+            return Err(AgyError::Invalid(format!(
+                "이미 등록된 AGY 프로젝트입니다: {name}"
+            )));
+        }
+        if next.projects.len() >= config::MAX_PROJECTS {
+            return Err(AgyError::Invalid(format!(
+                "AGY 프로젝트는 최대 {}개까지 등록할 수 있습니다.",
+                config::MAX_PROJECTS
+            )));
+        }
+        let base = config::projects_base(&self.ownership.root);
+        let (folder, path) = (name.clone(), path.map(str::to_owned));
+        let cwd = self
+            .store
+            .worker
+            .call(move || config::ensure_project_dir(&base, &folder, path.as_deref()))
+            .await?;
+        let mut project = config::Project {
+            name,
+            cwd,
+            channel_id: channel,
+        };
+        next.projects.push(project.clone());
+        let candidate = next.clone();
+        self.store.worker.call(move || candidate.validate()).await?;
+        let id = self
+            .rooms
+            .ensure_project(
+                &project,
+                &self.store,
+                &self.remote,
+                self.guild,
+                &self.mirror_db,
+                &self.ownership,
+                &self.draining,
+            )
+            .await?;
+        project.channel_id = Some(id);
+        if let Some(last) = next.projects.last_mut() {
+            last.channel_id = Some(id);
+        }
+        *self
+            .config
+            .write()
+            .map_err(|_| AgyError::Invalid("AGY configuration lock poisoned".into()))? =
+            next.clone();
+        // Published only once the live config holds the project, so no message
+        // can resolve this room to a project `worker::execute` cannot find.
+        self.rooms.publish(&project.name, id)?;
+        let warning = match &self.writer {
+            None => String::new(),
+            Some(writer) => {
+                let writer = Arc::clone(writer);
+                let saved = self
+                    .store
+                    .worker
+                    .call(move || {
+                        let revision = writer.snapshot()?.map_or(0, |s| s.revision);
+                        writer.save(revision, Some(next), None)
+                    })
+                    .await;
+                saved.err().map_or_else(String::new, |e| {
+                    format!("\n설정 파일 저장 실패(재시작 시 채널에서 다시 연결됩니다): {e}")
+                })
+            }
+        };
+        Ok((project, id, warning))
+    }
+
     pub(super) async fn close_admission(&self) {
+        self.draining
+            .store(true, std::sync::atomic::Ordering::Release);
         self.acceptance.lock().await.open = false;
     }
     /// No job work remains; the shared ACP server may still be alive.
@@ -228,6 +398,8 @@ impl AgyRuntime {
             generation,
             cutoff,
         };
+        self.draining
+            .store(false, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 

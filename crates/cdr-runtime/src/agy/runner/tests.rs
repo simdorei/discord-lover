@@ -215,6 +215,95 @@ while ($true) {
     }
 
     #[tokio::test]
+    async fn idle_server_relaunches_with_add_dir_for_a_newly_added_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = config(stub(temp.path(), false), temp.path());
+        let processes = Processes::default();
+        let (_sender, stop) = watch::channel(false);
+        let ok = |_| std::future::ready(Ok(()));
+        let first = execute(
+            &config,
+            "a",
+            None,
+            temp.path(),
+            stop.clone(),
+            &processes,
+            ok,
+        )
+        .await
+        .unwrap();
+        let added = temp.path().join("added");
+        std::fs::create_dir(&added).unwrap();
+        config.projects.push(crate::agy::config::Project {
+            name: "added".into(),
+            cwd: added.clone(),
+            channel_id: None,
+        });
+        let second = execute(&config, "b", None, &added, stop.clone(), &processes, ok)
+            .await
+            .unwrap();
+        assert_ne!(pid(&first), pid(&second), "idle server must relaunch");
+        assert!(!alive(pid(&first)), "the replaced server is reaped");
+        let third = execute(&config, "c", None, temp.path(), stop, &processes, ok)
+            .await
+            .unwrap();
+        assert_eq!(
+            pid(&third),
+            pid(&second),
+            "known workspaces reuse the server"
+        );
+        let log = log(temp.path());
+        assert_eq!(log.matches(r#""method":"initialize""#).count(), 2, "{log}");
+        processes.cleanup_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_turn_still_opening_its_session_keeps_the_server_from_relaunching() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = config(stub(temp.path(), false), temp.path());
+        let processes = Processes::default();
+        let (_sender, mut stop) = watch::channel(false);
+        // Connected but not yet registered in `sessions`: the old `idle()` race.
+        let opening = connect(&config, temp.path(), &processes, &mut stop)
+            .await
+            .unwrap();
+        assert_eq!(opening.active_turns.load(Ordering::Acquire), 1);
+        let added = temp.path().join("added");
+        std::fs::create_dir(&added).unwrap();
+        config.projects.push(crate::agy::config::Project {
+            name: "added".into(),
+            cwd: added.clone(),
+            channel_id: None,
+        });
+        let ok = |_| std::future::ready(Ok(()));
+        let served = execute(&config, "b", None, &added, stop.clone(), &processes, ok)
+            .await
+            .unwrap();
+        assert!(
+            !opening.closed.load(Ordering::Acquire),
+            "the opening turn's server must not be killed: {}",
+            log(temp.path())
+        );
+        assert_eq!(opening.active_turns.load(Ordering::Acquire), 1);
+        let text = log(temp.path());
+        assert_eq!(
+            text.matches(r#""method":"initialize""#).count(),
+            1,
+            "{text}"
+        );
+        drop(opening);
+        let relaunched = execute(&config, "c", None, &added, stop, &processes, ok)
+            .await
+            .unwrap();
+        assert_ne!(
+            pid(&served),
+            pid(&relaunched),
+            "once no turn holds it, the server relaunches with the new --add-dir"
+        );
+        processes.cleanup_all().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn per_job_stop_sends_session_cancel_without_killing_persistent_acp_server() {
         let temp = tempfile::tempdir().unwrap();
         let config = config(stub(temp.path(), false), temp.path());

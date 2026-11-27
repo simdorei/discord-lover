@@ -200,6 +200,7 @@ pub(super) async fn prepare(
     probe: Arc<dyn Probe>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
     provisioning: Arc<std::sync::atomic::AtomicBool>,
+    writer: Option<Arc<crate::agy::configuration::Configuration>>,
 ) -> Result<Activation> {
     let config = settings.config;
     let validated = config.clone();
@@ -233,6 +234,7 @@ pub(super) async fn prepare(
                 resources.admission,
                 cancel,
                 remote,
+                writer,
             )
             .await?;
             Ok(Activation::Prepared(prepared, cutoff))

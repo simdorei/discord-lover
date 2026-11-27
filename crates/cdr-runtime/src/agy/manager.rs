@@ -269,6 +269,26 @@ impl Manager {
             *slot = Some(settings);
         }
     }
+    /// Adopts the revision a live `!project add` saved. Only while Ready, and
+    /// never `enabled`, so Off/drain/fault intent is not overwritten by a save.
+    fn sync_revision(&mut self) -> bool {
+        if self.view.phase != Phase::Ready {
+            return false;
+        }
+        let Some(settings) = self
+            .writer
+            .as_ref()
+            .and_then(|w| w.snapshot().ok().flatten())
+            .filter(|s| s.revision != self.view.config_revision)
+        else {
+            return false;
+        };
+        self.view.config_revision = settings.revision;
+        if let Ok(mut slot) = self.handle.settings.write() {
+            *slot = Some(settings);
+        }
+        true
+    }
     async fn initialize(&mut self) -> Result<()> {
         let path = self.resources.settings_path.clone();
         let writer = self
@@ -388,10 +408,20 @@ impl Manager {
         self.provisioning = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel = Arc::clone(&self.cancel);
         let provisioning = Arc::clone(&self.provisioning);
+        let writer = self.writer.clone();
         self.activation = Some(tokio::spawn(async move {
             (
                 generation,
-                activation::prepare(resources, settings, worker, probe, cancel, provisioning).await,
+                activation::prepare(
+                    resources,
+                    settings,
+                    worker,
+                    probe,
+                    cancel,
+                    provisioning,
+                    writer,
+                )
+                .await,
             )
         }));
         Ok(())
@@ -401,6 +431,8 @@ impl Manager {
         reason = "one cohesive lifecycle or contract scenario preserves ordering visibly"
     )]
     async fn apply(&mut self, command: Command) -> Result<()> {
+        // A `!project add` may have saved since the last 50ms tick.
+        self.sync_revision();
         if let Command::Off {
             expected_revision, ..
         }
@@ -457,12 +489,11 @@ impl Manager {
                 })?;
                 let default_config = if self.handle.settings()?.is_none() {
                     let root = self.resources.root.clone();
-                    let mirror_db = self.resources.mirror_db.clone();
                     Some(
                         self.handle
                             .ownership
                             .worker()?
-                            .call(move || AgyConfig::discover_default(&root, &mirror_db))
+                            .call(move || AgyConfig::discover_default(&root))
                             .await?,
                     )
                 } else {
@@ -568,6 +599,9 @@ impl Manager {
         reason = "one cohesive lifecycle or contract scenario preserves ordering visibly"
     )]
     async fn advance(&mut self) {
+        if self.sync_revision() {
+            self.publish();
+        }
         if self.view.phase == Phase::Checking
             && self.provisioning.load(std::sync::atomic::Ordering::Acquire)
         {
@@ -714,11 +748,10 @@ impl Manager {
             s.config
         } else {
             let root = self.resources.root.clone();
-            let mirror_db = self.resources.mirror_db.clone();
             self.handle
                 .ownership
                 .worker()?
-                .call(move || AgyConfig::discover_default(&root, &mirror_db))
+                .call(move || AgyConfig::discover_default(&root))
                 .await?
         };
         self.cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));

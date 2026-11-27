@@ -203,7 +203,7 @@ async fn custody_positive_ids_conflicts_moves_and_reconnect_loss_are_protected()
     assert!(owner.cleanup(90, &fixture.service.remote).await.is_err());
 }
 #[tokio::test]
-async fn newly_linked_codex_thread_and_default_projects_classify_without_stale_snapshot() {
+async fn newly_linked_codex_thread_classifies_without_stale_snapshot() {
     let fixture = fixture().await;
     let owner = &fixture.service.ownership;
     owner.remember_codex(910).unwrap();
@@ -219,23 +219,6 @@ async fn newly_linked_codex_thread_and_default_projects_classify_without_stale_s
         })
         .unwrap();
     assert_eq!(owner.classify(910), Owner::Codex);
-    let temp = tempfile::tempdir().unwrap();
-    let mirror = temp.path().join("mirror.sqlite");
-    let proj_dir = temp.path().join("My_Project 1");
-    std::fs::create_dir(&proj_dir).unwrap();
-    cdr_store::mapping::upsert_project(
-        &mirror,
-        &proj_dir.to_string_lossy(),
-        "My_Project 1",
-        90,
-        1.0,
-        |a, b| a == b,
-    )
-    .unwrap();
-    let defaults = crate::agy::config::AgyConfig::default_projects(temp.path(), &mirror);
-    assert_eq!(defaults.len(), 1);
-    assert_eq!(defaults[0].name, "my-project-1");
-    assert_eq!(defaults[0].cwd, proj_dir);
 }
 
 #[tokio::test]

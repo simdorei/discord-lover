@@ -10,10 +10,10 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 use std::{sync::Arc, time::Duration};
@@ -50,7 +50,33 @@ pub(super) struct Acp {
     pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
     sessions: Mutex<HashMap<String, mpsc::Sender<Value>>>,
     loaded: Mutex<HashSet<String>>,
+    /// Workspaces granted by `--add-dir` when this server was launched.
+    dirs: HashSet<PathBuf>,
     closed: AtomicBool,
+    /// Turns holding a [`TurnGuard`]: counted from `connect`, so a turn still
+    /// opening its session keeps the server from being relaunched or retired.
+    active_turns: AtomicUsize,
+}
+
+/// One turn's claim on the shared server; taken under the `processes.acp`
+/// lock in `connect` and released on every exit path, including unwinding.
+struct TurnGuard(Arc<Acp>);
+impl TurnGuard {
+    fn claim(acp: &Arc<Acp>) -> Self {
+        acp.active_turns.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(acp))
+    }
+}
+impl std::ops::Deref for TurnGuard {
+    type Target = Acp;
+    fn deref(&self) -> &Acp {
+        &self.0
+    }
+}
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        self.0.active_turns.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
@@ -223,16 +249,22 @@ async fn connect(
     cwd: &Path,
     processes: &Processes,
     stop: &mut watch::Receiver<bool>,
-) -> Result<Arc<Acp>> {
+) -> Result<TurnGuard> {
     let mut slot = processes.acp.lock().await;
     if let Some(acp) = slot.as_ref()
         && !acp.closed.load(Ordering::Acquire)
         && matches!(processes.try_wait(ACP_KEY), Ok(None))
+        && (acp.dirs.contains(cwd) || acp.active_turns.load(Ordering::Acquire) > 0)
     {
-        return Ok(Arc::clone(acp));
+        // ponytail: a busy server keeps serving a newly added workspace without
+        // its --add-dir; it is relaunched with it at the next idle connect.
+        return Ok(TurnGuard::claim(acp));
     }
-    *slot = None;
-    // A crashed or disconnected server is reaped before its replacement starts.
+    if let Some(old) = slot.take() {
+        old.close();
+    }
+    // A crashed, disconnected, or idle server missing a new workspace is reaped
+    // before its replacement starts with the expanded --add-dir list.
     processes.cleanup(ACP_KEY).await?;
     let (stdin, stdout, mut stderr) =
         processes.launch_piped(ACP_KEY, &config.executable, &acp_arguments(config), cwd)?;
@@ -245,7 +277,9 @@ async fn connect(
         pending: Mutex::default(),
         sessions: Mutex::default(),
         loaded: Mutex::default(),
+        dirs: config.projects.iter().map(|p| p.cwd.clone()).collect(),
         closed: AtomicBool::new(false),
+        active_turns: AtomicUsize::new(0),
     });
     // Weak: the task ends once the connection is dropped, never keeping it alive.
     let owner = Arc::downgrade(&acp);
@@ -285,7 +319,7 @@ async fn connect(
         }
     }
     *slot = Some(Arc::clone(&acp));
-    Ok(acp)
+    Ok(TurnGuard::claim(&acp))
 }
 
 async fn open_session(
@@ -395,9 +429,9 @@ async fn prompt_turn(
                 if let Ok(mut loaded) = acp.loaded.lock() {
                     loaded.remove(session);
                 }
-                // Retire a wedged server only when no sibling turn is using it.
-                // ponytail: a sibling still opening its session is not counted yet.
-                if !acp.sessions.lock().is_ok_and(|s| s.len() > 1) {
+                // Retire a wedged server only when no sibling turn holds it,
+                // including one still opening its session.
+                if acp.active_turns.load(Ordering::Acquire) <= 1 {
                     acp.close();
                     let _ = processes.kill(ACP_KEY);
                 }

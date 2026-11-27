@@ -223,13 +223,16 @@ async fn execute(service: &AgyRuntime, job: &Job, target: &mut u64) -> Result<St
         }
         Room::Unsupported => return Err(AgyError::Invalid("unconfigured AGY room".into())),
     };
-    let project = service
-        .config
+    let config = service.config()?;
+    let project = config
         .projects
         .iter()
         .find(|p| p.name == project_name)
         .ok_or_else(|| AgyError::Invalid("AGY project is no longer configured".into()))?;
-    let parent = service.rooms.projects[&project_name];
+    let parent = service
+        .rooms
+        .project(&project_name)?
+        .ok_or_else(|| AgyError::Invalid("AGY project room is not registered".into()))?;
     if job.new || matches!(job.room, Room::Project(_)) {
         *target = create_thread(service, job, project, parent).await?;
     }
@@ -284,7 +287,7 @@ async fn execute(service: &AgyRuntime, job: &Job, target: &mut u64) -> Result<St
     let database = service.store.clone();
     let target = *target;
     runner::execute(
-        &service.config,
+        &config,
         &job.prompt,
         session.conversation.as_deref(),
         &session.cwd,

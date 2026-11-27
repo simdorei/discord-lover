@@ -176,7 +176,7 @@ pub(in crate::agy) async fn fixture() -> Fixture {
     let rooms = Rooms::prepare(&config, &store, &transport, 1, &mirror_db, &ownership)
         .await
         .unwrap();
-    let project = rooms.projects["test"];
+    let project = rooms.project("test").unwrap().unwrap();
     let thread = 200;
     remote.channels.lock().unwrap().insert(
         thread,
@@ -202,8 +202,13 @@ pub(in crate::agy) async fn fixture() -> Fixture {
     rooms.remember_session(thread).unwrap();
     let messages = Arc::new(Messages::default());
     let (sender, receiver) = mpsc::channel(8);
+    let writer =
+        configuration::Configuration::acquire(&temp.path().join("codex-agy.json")).unwrap();
+    writer.save(0, Some(config.clone()), Some(true)).unwrap();
     let service = Arc::new(AgyRuntime {
-        config,
+        config: std::sync::RwLock::new(config),
+        writer: Some(writer),
+        registration: tokio::sync::Mutex::new(()),
         policy,
         guild: 1,
         mirror_db,
@@ -216,6 +221,7 @@ pub(in crate::agy) async fn fixture() -> Fixture {
             generation: 1,
             cutoff: 0,
         }),
+        draining: std::sync::atomic::AtomicBool::new(false),
         rooms,
         remote: transport,
         messenger: messages.clone(),

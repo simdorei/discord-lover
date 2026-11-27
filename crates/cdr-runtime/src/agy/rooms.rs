@@ -1,6 +1,6 @@
 use super::{
     AgyError, Result,
-    config::AgyConfig,
+    config::{AgyConfig, MAX_PROJECTS, Project},
     database::Database,
     ownership::{AgyOwnership, Owner},
 };
@@ -20,8 +20,13 @@ pub(super) enum Room {
 }
 
 pub(super) struct Rooms {
-    pub projects: HashMap<String, u64>,
+    pub category: u64,
+    projects: RwLock<HashMap<String, u64>>,
     known: RwLock<HashMap<u64, Room>>,
+}
+
+fn poisoned() -> AgyError {
+    AgyError::Invalid("AGY room index lock poisoned".into())
 }
 
 impl Rooms {
@@ -35,7 +40,7 @@ impl Rooms {
         ownership: &Arc<AgyOwnership>,
     ) -> Result<Self> {
         Self::prepare_cancellable(
-            config,
+            &mut config.clone(),
             store,
             remote,
             guild,
@@ -45,8 +50,11 @@ impl Rooms {
         )
         .await
     }
+    /// Provisions every configured room, then restores projects that the AGY
+    /// database still binds to a confirmed room (a live `!project add` whose
+    /// `codex-agy.json` save failed) into `config`, up to `MAX_PROJECTS`.
     pub async fn prepare_cancellable(
-        config: &AgyConfig,
+        config: &mut AgyConfig,
         store: &Database,
         remote: &Arc<dyn MirrorTransport>,
         guild: u64,
@@ -69,60 +77,138 @@ impl Rooms {
             cancel,
         )
         .await?;
-        let mut known = HashMap::from([(category, Room::Unsupported)]);
-        let mut projects = HashMap::new();
+        let rooms = Self {
+            category,
+            projects: RwLock::default(),
+            known: RwLock::new(HashMap::from([(category, Room::Unsupported)])),
+        };
         for project in &config.projects {
-            cancelled(cancel)?;
-            store.bind_project(&project.name, &project.cwd).await?;
-            let channel = ensure_container(
-                store,
-                remote,
-                guild,
-                &format!("project:{}", project.name),
-                Some(category),
-                ChannelType::GuildText,
-                &format!("agy-{}", project.name),
-                Some(&format!("AGY CLI project: {}", project.name)),
-                mirror_db,
-                project.channel_id,
-                ownership,
-                cancel,
-            )
+            let id = rooms
+                .ensure_project(project, store, remote, guild, mirror_db, ownership, cancel)
+                .await?;
+            rooms.publish(&project.name, id)?;
+        }
+        let bound = store
+            .call(|s| {
+                Ok(s.projects()?
+                    .into_iter()
+                    .filter(|(_, cwd)| cwd.is_dir())
+                    .collect::<Vec<_>>())
+            })
             .await?;
-            projects.insert(project.name.clone(), channel);
-            known.insert(channel, Room::Project(project.name.clone()));
+        for (name, cwd) in bound {
+            if config.projects.len() >= MAX_PROJECTS {
+                break;
+            }
+            if config.projects.iter().any(|p| p.name == name) {
+                continue;
+            }
+            let Some(Some(id)) = store.container(&format!("project:{name}")).await? else {
+                continue;
+            };
+            let project = Project {
+                name,
+                cwd,
+                channel_id: Some(id),
+            };
+            // A stale leftover must never block activation of the configured rooms.
+            match rooms
+                .ensure_project(&project, store, remote, guild, mirror_db, ownership, cancel)
+                .await
+            {
+                Ok(id) => {
+                    rooms.publish(&project.name, id)?;
+                    config.projects.push(project);
+                }
+                Err(AgyError::Stopped) => return Err(AgyError::Stopped),
+                Err(error) => eprintln!(
+                    "agy_project_recovery_skipped project={} error={error}",
+                    project.name
+                ),
+            }
         }
         for session in store.sessions().await? {
             unowned_async(store, mirror_db, session.channel).await?;
             // Removed configuration retains ownership but is not executable.
-            known.insert(
-                session.channel,
-                if projects.contains_key(&session.project) {
-                    Room::Session(session.channel)
-                } else {
-                    Room::Unsupported
-                },
-            );
+            let room = if rooms.project(&session.project)?.is_some() {
+                Room::Session(session.channel)
+            } else {
+                Room::Unsupported
+            };
+            rooms
+                .known
+                .write()
+                .map_err(|_| poisoned())?
+                .insert(session.channel, room);
         }
-        Ok(Self {
-            projects,
-            known: RwLock::new(known),
-        })
+        Ok(rooms)
+    }
+
+    /// Binds the workspace and creates or adopts `#agy-<name>` under the AGY
+    /// category. The room stays unresolvable until [`Self::publish`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "room identity is checked before persisting a creation receipt"
+    )]
+    pub async fn ensure_project(
+        &self,
+        project: &Project,
+        store: &Database,
+        remote: &Arc<dyn MirrorTransport>,
+        guild: u64,
+        mirror_db: &Path,
+        ownership: &Arc<AgyOwnership>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<u64> {
+        cancelled(cancel)?;
+        store.bind_project(&project.name, &project.cwd).await?;
+        ensure_container(
+            store,
+            remote,
+            guild,
+            &format!("project:{}", project.name),
+            Some(self.category),
+            ChannelType::GuildText,
+            &format!("agy-{}", project.name),
+            Some(&project_topic(project)),
+            mirror_db,
+            project.channel_id,
+            ownership,
+            cancel,
+        )
+        .await
+    }
+
+    /// Makes a project room resolvable by incoming messages.
+    pub fn publish(&self, name: &str, channel: u64) -> Result<()> {
+        self.projects
+            .write()
+            .map_err(|_| poisoned())?
+            .insert(name.to_owned(), channel);
+        self.known
+            .write()
+            .map_err(|_| poisoned())?
+            .insert(channel, Room::Project(name.to_owned()));
+        Ok(())
+    }
+
+    pub fn project(&self, name: &str) -> Result<Option<u64>> {
+        Ok(self
+            .projects
+            .read()
+            .map_err(|_| poisoned())?
+            .get(name)
+            .copied())
     }
 
     pub fn known(&self, id: u64) -> Result<Option<Room>> {
-        Ok(self
-            .known
-            .read()
-            .map_err(|_| AgyError::Invalid("AGY room index lock poisoned".into()))?
-            .get(&id)
-            .cloned())
+        Ok(self.known.read().map_err(|_| poisoned())?.get(&id).cloned())
     }
 
     pub fn remember_session(&self, id: u64) -> Result<()> {
         self.known
             .write()
-            .map_err(|_| AgyError::Invalid("AGY room index lock poisoned".into()))?
+            .map_err(|_| poisoned())?
             .insert(id, Room::Session(id));
         Ok(())
     }
@@ -275,10 +361,89 @@ fn db_id(id: u64) -> Result<i64> {
     i64::try_from(id).map_err(|_| AgyError::Invalid("Discord id exceeds database range".into()))
 }
 
+/// Discord caps topics at 1024 characters; a path that would not fit is
+/// omitted rather than truncated, so a topic never names a wrong folder.
+fn project_topic(project: &Project) -> String {
+    let topic = format!(
+        "AGY CLI project: {} | cwd={}",
+        project.name,
+        project.cwd.display()
+    );
+    if topic.chars().count() <= 1024 {
+        topic
+    } else {
+        format!("AGY CLI project: {}", project.name)
+    }
+}
+
+/// The `cwd=` value of a channel topic: stops at `|` or a line break, trims,
+/// and unwraps matching quotes (`cwd="C:\My Work\app"`).
+pub(super) fn parse_topic_cwd(topic: &str) -> Option<String> {
+    let rest = topic.split_once("cwd=")?.1.trim_start();
+    let quoted = rest
+        .chars()
+        .next()
+        .filter(|c| matches!(c, '"' | '\''))
+        .and_then(|quote| rest[1..].split_once(quote))
+        .map(|(inner, _)| inner);
+    let value = quoted
+        .unwrap_or_else(|| rest.split(['|', '\r', '\n']).next().unwrap_or_default())
+        .trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
 fn cancelled(cancel: &std::sync::atomic::AtomicBool) -> Result<()> {
     if cancel.load(std::sync::atomic::Ordering::Acquire) {
         Err(AgyError::Stopped)
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topic_cwd_stops_at_separators_and_unwraps_quotes() {
+        for (topic, expected) in [
+            (r#"cwd="C:\My Work\app""#, Some(r"C:\My Work\app")),
+            (
+                r"cwd='D:\code\api server' | notes",
+                Some(r"D:\code\api server"),
+            ),
+            (r"cwd=C:\work\app | notes", Some(r"C:\work\app")),
+            (
+                "AGY CLI project: x\r\ncwd=C:\\multi\\line \r\nsecond line",
+                Some(r"C:\multi\line"),
+            ),
+            ("intro\ncwd=  /srv/app\nmore", Some("/srv/app")),
+            (r#"cwd="unclosed | rest"#, Some(r#""unclosed"#)),
+            ("cwd=   | notes", None),
+            ("cwd=\"\"", None),
+            ("no folder here", None),
+        ] {
+            assert_eq!(parse_topic_cwd(topic).as_deref(), expected, "{topic:?}");
+        }
+    }
+
+    #[test]
+    fn project_topic_never_exceeds_discord_limit_and_round_trips() {
+        let short = Project {
+            name: "web".into(),
+            cwd: r"C:\My Work\web".into(),
+            channel_id: None,
+        };
+        let topic = project_topic(&short);
+        assert_eq!(parse_topic_cwd(&topic).as_deref(), Some(r"C:\My Work\web"));
+        let long = Project {
+            name: "deep".into(),
+            cwd: format!(r"C:\{}", "가".repeat(1100)).into(),
+            channel_id: None,
+        };
+        let topic = project_topic(&long);
+        assert!(topic.chars().count() <= 1024, "{}", topic.len());
+        assert_eq!(topic, "AGY CLI project: deep");
+        assert_eq!(parse_topic_cwd(&topic), None, "never a truncated folder");
     }
 }
