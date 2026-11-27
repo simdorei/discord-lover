@@ -146,13 +146,17 @@ impl Source {
                 "{first_reply_ready} AND NOT EXISTS(SELECT 1 FROM unavailable r WHERE {})",
                 self.held_receipt_match()
             ),
+            // A held ingress-hold notice is an out-of-band recovery warning, not a
+            // turn reply; retain it without blocking later real Final replies.
             Self::Final => format!(
                 "({first_reply_ready} OR EXISTS(SELECT 1 FROM cdr_final_recovery WHERE delivery_id=h.id))
                 AND NOT EXISTS(SELECT 1 FROM codex_commentary_outbox p JOIN unavailable r
                     ON r.channel=p.channel_id AND r.domain='completion/commentary/v1'
                     AND instr(r.logical,length(CAST(p.target_thread_id AS BLOB))||':'||p.target_thread_id||';'||
                         length(CAST(p.turn_id AS BLOB))||':'||p.turn_id||';')=1
-                    WHERE p.job_id=h.job)"
+                    WHERE p.job_id=h.job)
+                AND NOT (substr(h.id,1,13)='ingress-hold:' AND EXISTS(SELECT 1 FROM unavailable r WHERE {}))",
+                self.held_receipt_match()
             ),
             _ => "1".to_owned(),
         };

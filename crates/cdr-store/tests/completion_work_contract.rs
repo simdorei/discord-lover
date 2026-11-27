@@ -247,3 +247,61 @@ fn duplicate_unconfirmed_ingress_does_not_hide_an_acknowledged_original() {
     assert_eq!(page.entries.len(), 1);
     assert_eq!(page.entries[0].id, "original");
 }
+
+#[test]
+fn held_ingress_hold_notice_does_not_block_later_same_channel_final_replies() {
+    use sha2::Digest as _;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store.sqlite");
+    let notice_id = "ingress-hold:interaction:1574988269765271723";
+    cdr_store::schema::open_initialized(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO codex_delivery_outbox
+             (delivery_id,job_id,target_thread_id,turn_id,channel_id,content,created_at,updated_at)
+             VALUES (?1,?1,'thread-a',?1,42,'Saved Discord request requires review',1.0,1.0)",
+            [notice_id],
+        )
+        .unwrap();
+    seed(&path, "later-final", 42, "Final\nreal answer", 2.0);
+    let key = serde_json::to_string(&(42, "completion/v1", notice_id, 0)).unwrap();
+    let hash = hex::encode(sha2::Sha256::digest(
+        b"Saved Discord request requires review",
+    ));
+    cdr_store::delivery_receipt::begin(&path, &key, &hash).unwrap();
+    // Both unknown and definitely blocked ingress-hold notices must not stall later Final replies.
+    let unknown_page =
+        completion_work::page(&path, Source::Final, &mut Cursor::default(), "runtime", 1).unwrap();
+    assert_eq!(unknown_page.entries.len(), 1);
+    assert_eq!(unknown_page.entries[0].id, "later-final");
+
+    cdr_store::delivery_receipt::block_rejected(&path, &key, "403 Missing Access").unwrap();
+
+    // Blocked ingress-hold notice must stay durable without stalling later real Final answers.
+    let page =
+        completion_work::page(&path, Source::Final, &mut Cursor::default(), "runtime", 1).unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].id, "later-final");
+    assert!(
+        completion_work::load(&path, &page.entries[0], "runtime", 1)
+            .unwrap()
+            .is_some()
+    );
+    let target_heads =
+        completion_work::heads_for_target(&path, "later-final", "runtime", 1).unwrap();
+    assert_eq!(target_heads.len(), 1);
+    assert_eq!(target_heads[0].id, "later-final");
+    assert_eq!(delivery::list_pending(&path).unwrap().len(), 2);
+
+    // Late authoritative confirmation restores the notice head and invalidates stale later work.
+    cdr_store::delivery_receipt::confirm(&path, &key, "999").unwrap();
+    assert!(
+        completion_work::load(&path, &page.entries[0], "runtime", 1)
+            .unwrap()
+            .is_none()
+    );
+    let restored =
+        completion_work::page(&path, Source::Final, &mut Cursor::default(), "runtime", 1).unwrap();
+    assert_eq!(restored.entries.len(), 1);
+    assert_eq!(restored.entries[0].id, notice_id);
+}
