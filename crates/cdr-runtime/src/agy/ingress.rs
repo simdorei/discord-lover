@@ -11,7 +11,7 @@ use twilight_model::{
     http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
 };
 
-const HELP: &str = "AGY 전용 채널입니다. 프로젝트 채널에 질문하면 새 대화가 생기고, 대화 안에서는 이어서 답합니다.\n!new 질문 · !task 질문 · !ask 질문 · !interview 질문 · !stop · !status · !list [개수]\n실행 중인 대화에 메시지(또는 !steer 지시)를 보내면 현재 단계를 중단하고 새 지시로 이어서 실행합니다.\n/model [model] [effort] · !model [모델ID|default] [low|medium|high|xhigh|default] · !thinking [low|medium|high|xhigh|default] (별칭 !effort · !thought)\n/usage [days] (!usage [일수]) · /context [all_threads] [limit] (!context [개수]) · /runners (!runners) · /doctor (!doctor)\n!project add 이름 [경로] · !project list (경로 생략 시 ~/.gemini/projects/이름 을 만듭니다)\n/new · /ask · /interview · /stop · /status · /where · /model · /usage · /context · /list · /runners · /doctor 도 사용할 수 있습니다.";
+const HELP: &str = "AGY 전용 채널입니다. 프로젝트 채널에 질문하면 새 대화가 생기고, 대화 안에서는 이어서 답합니다.\n!new 질문 · !task 질문 · !ask 질문 · !interview 질문 · !stop · !status · !list [개수] · !archived_list [개수] · !archive · !resume\n실행 중인 대화에 메시지(또는 !steer 지시)를 보내면 현재 단계를 중단하고 새 지시로 이어서 실행합니다.\n/model [model] [effort] · !model [모델ID|default] [low|medium|high|xhigh|default] · !thinking [low|medium|high|xhigh|default] (별칭 !effort · !thought)\n/usage [days] (!usage [일수]) · /context [all_threads] [limit] (!context [개수]) · /runners (!runners) · /doctor (!doctor)\n!project add 이름 [경로] · !project list (경로 생략 시 ~/.gemini/projects/이름 을 만듭니다)\n/new · /ask · /interview · /stop · /status · /where · /model · /usage · /context · /list · /archived_list · /runners · /doctor 도 사용할 수 있습니다.";
 const MODEL_USAGE: &str =
     "사용법: /model · !model · !model 모델ID [low|medium|high|xhigh|default] · !model default";
 const THINKING_USAGE: &str = "사용법: !thinking low|medium|high|xhigh|default";
@@ -32,7 +32,10 @@ pub(super) enum Action {
     Help,
     List {
         limit: u32,
+        archived: bool,
     },
+    Archive,
+    Unarchive,
     Usage {
         days: u32,
     },
@@ -67,6 +70,8 @@ impl Action {
                 | Self::Status
                 | Self::Help
                 | Self::List { .. }
+                | Self::Archive
+                | Self::Unarchive
                 | Self::Usage { .. }
                 | Self::Context { .. }
                 | Self::Runners
@@ -235,9 +240,29 @@ fn parse(text: &str) -> Action {
         "!model" => parse_model(body),
         "!thinking" | "!effort" | "!thought" => parse_thinking(body),
         "!list" => match parse_bounded_u32(body, 10, 1, 30, "사용법: !list [1-30]") {
-            Ok(limit) => Action::List { limit },
+            Ok(limit) => Action::List {
+                limit,
+                archived: false,
+            },
             Err(usage) => Action::Reject(usage),
         },
+        "!archived_list" | "!archive_list" => {
+            match parse_bounded_u32(body, 10, 1, 50, "사용법: !archived_list [1-50]") {
+                Ok(limit) => Action::List {
+                    limit,
+                    archived: true,
+                },
+                Err(usage) => Action::Reject(usage),
+            }
+        }
+        "!archive" if body.is_empty() => Action::Archive,
+        "!archive" => {
+            Action::Reject("사용법: 보관할 AGY 대화 스레드 안에서 !archive 를 입력해 주세요.")
+        }
+        "!resume" | "!unarchive" if body.is_empty() => Action::Unarchive,
+        "!resume" | "!unarchive" => {
+            Action::Reject("사용법: 복구할 AGY 대화 스레드 안에서 !resume 을 입력해 주세요.")
+        }
         "!usage" => match parse_bounded_u32(body, 7, 1, 30, "사용법: !usage [1-30]") {
             Ok(days) => Action::Usage { days },
             Err(usage) => Action::Reject(usage),
@@ -374,6 +399,9 @@ impl AgyRuntime {
             );
         }
         if let Action::Prompt { prompt, new } = action {
+            if matches!(room, Room::Session(_)) {
+                let _ = self.store.set_session_archived(channel, false).await;
+            }
             return self
                 .submit(id, channel, room, prompt, new)
                 .await
@@ -407,7 +435,9 @@ impl AgyRuntime {
             }
             Action::Status => self.status(channel).await?,
             Action::Help => HELP.into(),
-            Action::List { limit } => self.list_sessions(limit).await?,
+            Action::List { limit, archived } => self.list_sessions(limit, archived).await?,
+            Action::Archive => self.set_archived(channel, &room, true).await?,
+            Action::Unarchive => self.set_archived(channel, &room, false).await?,
             Action::Usage { days } => self.usage(days).await?,
             Action::Context { all_threads, limit } => {
                 self.context(channel, &room, all_threads, limit).await?
@@ -638,8 +668,14 @@ impl AgyRuntime {
         Ok(text)
     }
 
-    async fn list_sessions(&self, limit: u32) -> Result<String> {
-        let mut sessions = self.store.sessions().await?;
+    async fn list_sessions(&self, limit: u32, archived: bool) -> Result<String> {
+        let mut sessions: Vec<_> = self
+            .store
+            .sessions()
+            .await?
+            .into_iter()
+            .filter(|s| s.archived == archived)
+            .collect();
         sessions.reverse();
         let active_channels: Vec<(u64, Option<u64>)> = self
             .active()?
@@ -647,13 +683,24 @@ impl AgyRuntime {
             .map(|a| (a.origin, a.target))
             .collect();
         let global_model = self.config()?.model;
+        let label = if archived {
+            "AGY 보관된 대화 목록"
+        } else {
+            "AGY 대화 목록"
+        };
         let mut text = format!(
-            "AGY 대화 목록 (최근 {}개 / 전체 {}개)",
+            "{label} (최근 {}개 / 전체 {}개)",
             sessions.len().min(limit as usize),
             sessions.len()
         );
         if sessions.is_empty() {
-            text.push_str("\n아직 생성된 AGY 대화가 없습니다. 프로젝트 채널에 질문을 보내면 새 대화가 만들어집니다.");
+            if archived {
+                text.push_str(
+                    "\n보관된 AGY 대화가 없습니다. 대화 스레드에서 !archive 로 보관할 수 있습니다.",
+                );
+            } else {
+                text.push_str("\n아직 생성된 AGY 대화가 없습니다. 프로젝트 채널에 질문을 보내면 새 대화가 만들어집니다.");
+            }
             return Ok(text);
         }
         for session in sessions.into_iter().take(limit as usize) {
@@ -664,6 +711,8 @@ impl AgyRuntime {
                 "실행 중"
             } else if session.blocked {
                 "보류됨"
+            } else if session.archived {
+                "보관됨"
             } else {
                 "대기 중"
             };
@@ -682,6 +731,47 @@ impl AgyRuntime {
         Ok(text)
     }
 
+    async fn set_archived(&self, channel: u64, room: &Room, archived: bool) -> Result<String> {
+        if !matches!(room, Room::Session(_)) {
+            return Ok("AGY 대화 스레드 안에서만 !archive / !resume 을 실행할 수 있습니다.".into());
+        }
+        if archived
+            && self
+                .active()?
+                .values()
+                .any(|a| a.origin == channel || a.target == Some(channel))
+        {
+            return Ok(
+                "현재 실행 중인 AGY 작업이 있습니다. 완료 후 또는 !stop 으로 중단한 뒤 !archive 를 실행해 주세요."
+                    .into(),
+            );
+        }
+        self.store.set_session_archived(channel, archived).await?;
+        let mut discord_note = String::new();
+        if let Ok(Some(remote_channel)) = self.remote.channel(channel).await
+            && remote_channel.kind.is_thread()
+            && remote_channel.archived != archived
+            && let Err(error) = self
+                .remote
+                .update(
+                    &remote_channel,
+                    &remote_channel.name,
+                    remote_channel.topic.as_deref(),
+                    archived,
+                )
+                .await
+        {
+            let _ = write!(discord_note, " (Discord 스레드 상태 반영 실패: {error})");
+        }
+        Ok(if archived {
+            format!(
+                "AGY 대화를 보관(archive) 처리했습니다. /archived_list 로 조회하거나 메시지를 보내 다시 이어갈 수 있습니다.{discord_note}"
+            )
+        } else {
+            format!("AGY 대화 보관을 해제했습니다.{discord_note}")
+        })
+    }
+
     async fn usage(&self, days: u32) -> Result<String> {
         let config = self.config()?;
         let session_count = self.store.sessions().await?.len();
@@ -689,6 +779,7 @@ impl AgyRuntime {
         super::telemetry::run_bounded(move || {
             super::telemetry::format_usage(
                 super::telemetry::brain_root().as_deref(),
+                Some(config.executable.as_path()),
                 days,
                 session_count,
                 config.model.as_deref(),
@@ -965,6 +1056,11 @@ pub(super) fn slash_action(event: &Interaction) -> Action {
         }
         "list" if check_opts(&["limit"]) => Action::List {
             limit: opt_int(&data.options, "limit", 10, 1, 30),
+            archived: false,
+        },
+        "archived_list" if check_opts(&["limit"]) => Action::List {
+            limit: opt_int(&data.options, "limit", 10, 1, 50),
+            archived: true,
         },
         "usage" if check_opts(&["days"]) => Action::Usage {
             days: opt_int(&data.options, "days", 7, 1, 30),
@@ -978,8 +1074,8 @@ pub(super) fn slash_action(event: &Interaction) -> Action {
         "stop" if data.options.is_empty() => Action::Stop,
         "status" | "where" if data.options.is_empty() => Action::Status,
         "help" if data.options.is_empty() => Action::Help,
-        "list" | "usage" | "context" | "status" | "where" | "stop" | "help" | "runners"
-        | "doctor" => {
+        "list" | "archived_list" | "usage" | "context" | "status" | "where" | "stop" | "help"
+        | "runners" | "doctor" => {
             Action::Reject("AGY 명령은 다른 대화 지정이나 Codex 설정 옵션을 지원하지 않습니다.")
         }
         _ => Action::Reject("이 명령은 AGY에서 지원하지 않습니다. Codex 채널에서 실행해 주세요."),
@@ -1077,6 +1173,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn slash_commands_preserve_prompt_and_reject_codex_options() {
         assert_eq!(
             slash_action(&command(
@@ -1117,7 +1214,20 @@ mod tests {
                 "list",
                 &serde_json::json!([{"name":"limit","type":4,"value":12}])
             )),
-            Action::List { limit: 12 }
+            Action::List {
+                limit: 12,
+                archived: false
+            }
+        );
+        assert_eq!(
+            slash_action(&command(
+                "archived_list",
+                &serde_json::json!([{"name":"limit","type":4,"value":8}])
+            )),
+            Action::List {
+                limit: 8,
+                archived: true
+            }
         );
         assert_eq!(
             slash_action(&command("runners", &serde_json::json!([]))),
@@ -1142,7 +1252,23 @@ mod tests {
                 limit: 5
             }
         );
-        assert_eq!(parse("!list 3"), Action::List { limit: 3 });
+        assert_eq!(
+            parse("!list 3"),
+            Action::List {
+                limit: 3,
+                archived: false
+            }
+        );
+        assert_eq!(
+            parse("!archived_list 5"),
+            Action::List {
+                limit: 5,
+                archived: true
+            }
+        );
+        assert_eq!(parse("!archive"), Action::Archive);
+        assert_eq!(parse("!resume"), Action::Unarchive);
+        assert_eq!(parse("!unarchive"), Action::Unarchive);
         assert_eq!(parse("!runners"), Action::Runners);
         assert_eq!(parse("!doctor"), Action::Doctor);
         assert!(matches!(

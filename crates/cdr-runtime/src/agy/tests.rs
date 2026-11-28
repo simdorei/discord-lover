@@ -288,6 +288,9 @@ async fn agy_list_runners_doctor_context_and_usage_commands_work_in_agy_rooms() 
         (3, "!doctor", "AGY doctor"),
         (4, "!context", "AGY context"),
         (5, "!usage 7", "AGY usage (7d local transcript)"),
+        (6, "!archive", "AGY 대화를 보관(archive)"),
+        (7, "!archived_list", "AGY 보관된 대화 목록"),
+        (8, "!resume", "AGY 대화 보관을 해제"),
     ] {
         f.service
             .handle_message(&message(id, f.thread, cmd), Some(50))

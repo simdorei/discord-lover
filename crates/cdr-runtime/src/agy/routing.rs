@@ -196,6 +196,11 @@ impl AgyRouting {
             "!usage",
             "!context",
             "!list",
+            "!archived_list",
+            "!archive_list",
+            "!archive",
+            "!resume",
+            "!unarchive",
             "!runners",
             "!doctor",
         ]

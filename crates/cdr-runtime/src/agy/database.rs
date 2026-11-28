@@ -63,6 +63,10 @@ impl Database {
         self.call(move |s| s.set_session_model(id, model.as_deref()))
             .await
     }
+    pub async fn set_session_archived(&self, id: u64, archived: bool) -> Result<()> {
+        self.call(move |s| s.set_session_archived(id, archived))
+            .await
+    }
     pub async fn claim(&self, id: &str, origin: u64) -> Result<bool> {
         let id = id.to_owned();
         self.call(move |s| s.claim(&id, origin)).await

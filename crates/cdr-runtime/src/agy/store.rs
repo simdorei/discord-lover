@@ -18,6 +18,7 @@ pub struct Session {
     pub blocked: bool,
     /// `!model` override for this conversation; `None` follows the global model.
     pub model: Option<String>,
+    pub archived: bool,
 }
 
 impl Store {
@@ -42,6 +43,11 @@ impl Store {
                 "sessions",
                 "model",
                 "ALTER TABLE sessions ADD COLUMN model TEXT",
+            ),
+            (
+                "sessions",
+                "archived",
+                "ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
             ),
         ] {
             let present: bool = connection.query_row(
@@ -156,7 +162,7 @@ impl Store {
         Ok(self
             .db()?
             .query_row(
-                "SELECT project,cwd,conversation,blocked,model FROM sessions WHERE channel=?",
+                "SELECT project,cwd,conversation,blocked,model,archived FROM sessions WHERE channel=?",
                 [channel.to_string()],
                 |row| {
                     Ok(Session {
@@ -166,6 +172,7 @@ impl Store {
                         conversation: row.get(2)?,
                         blocked: row.get(3)?,
                         model: row.get(4)?,
+                        archived: row.get(5)?,
                     })
                 },
             )
@@ -174,8 +181,9 @@ impl Store {
 
     pub fn sessions(&self) -> Result<Vec<Session>> {
         let db = self.db()?;
-        let mut statement =
-            db.prepare("SELECT channel,project,cwd,conversation,blocked,model FROM sessions")?;
+        let mut statement = db.prepare(
+            "SELECT channel,project,cwd,conversation,blocked,model,archived FROM sessions",
+        )?;
         let rows = statement.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -184,10 +192,11 @@ impl Store {
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, bool>(4)?,
                 row.get::<_, Option<String>>(5)?,
+                row.get::<_, bool>(6)?,
             ))
         })?;
         rows.map(|row| {
-            let (id, project, cwd, conversation, blocked, model) = row?;
+            let (id, project, cwd, conversation, blocked, model, archived) = row?;
             Ok(Session {
                 channel: parse_id(&id)?,
                 project,
@@ -195,6 +204,7 @@ impl Store {
                 conversation,
                 blocked,
                 model,
+                archived,
             })
         })
         .collect()
@@ -204,6 +214,14 @@ impl Store {
         self.db()?.execute(
             "UPDATE sessions SET model=? WHERE channel=?",
             params![model, channel.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_session_archived(&self, channel: u64, archived: bool) -> Result<()> {
+        self.db()?.execute(
+            "UPDATE sessions SET archived=? WHERE channel=?",
+            params![archived, channel.to_string()],
         )?;
         Ok(())
     }

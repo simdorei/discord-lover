@@ -75,7 +75,7 @@ pub(super) async fn run_bounded(read: impl FnOnce() -> String + Send + 'static) 
         let _permit = permit;
         read()
     });
-    tokio::time::timeout(Duration::from_secs(3), worker)
+    tokio::time::timeout(Duration::from_secs(6), worker)
         .await
         .map_err(|_| AgyError::Invalid("AGY 사용량/컨텍스트 조회 시간이 초과되었습니다.".into()))?
         .map_err(|e| AgyError::Invalid(format!("AGY telemetry reader failed: {e}")))
@@ -195,9 +195,84 @@ pub(super) fn format_context(
     lines.join("\n")
 }
 
+pub(super) fn fetch_cli_quota(executable: &Path) -> Option<String> {
+    if !executable.is_absolute() || !executable.is_file() {
+        return None;
+    }
+    if cfg!(test)
+        && executable
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("ps1"))
+    {
+        return None;
+    }
+    let output = std::process::Command::new(executable)
+        .args(["-p", "/usage", "--output-format", "json"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let raw = String::from_utf8_lossy(&output.stdout);
+    format_quota_json(&raw)
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "percentage clamped to 0.0..=100.0"
+)]
+pub(super) fn format_quota_json(raw: &str) -> Option<String> {
+    let json_start = raw.find('{')?;
+    let val: Value = serde_json::from_str(&raw[json_start..]).ok()?;
+    if let Some(groups) = val
+        .pointer("/command/data/groups")
+        .and_then(Value::as_array)
+        .filter(|g| !g.is_empty())
+    {
+        let mut out = String::from("Live CLI quota (/usage)");
+        for group in groups {
+            let group_name = group["name"].as_str().unwrap_or("Models");
+            let _ = write!(out, "\n[{group_name}]");
+            if let Some(buckets) = group["buckets"].as_array() {
+                for bucket in buckets {
+                    let name = bucket["name"].as_str().unwrap_or("Limit");
+                    if bucket["disabled"].as_bool() == Some(true) {
+                        let desc = bucket["description"].as_str().unwrap_or("disabled");
+                        let _ = write!(out, "\n- {name}: disabled ({desc})");
+                        continue;
+                    }
+                    let frac = bucket["remaining_fraction"]
+                        .as_f64()
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1.0);
+                    let tenths = (frac * 1000.0).round() as u32;
+                    let reset = bucket["reset_time"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("미확인");
+                    let _ = write!(
+                        out,
+                        "\n- {name}: {}.{}% remaining (reset: {reset})",
+                        tenths / 10,
+                        tenths % 10
+                    );
+                    if let Some(desc) = bucket["description"].as_str().filter(|s| !s.is_empty()) {
+                        let _ = write!(out, "\n  ({desc})");
+                    }
+                }
+            }
+        }
+        return Some(out);
+    }
+    let response = val["response"].as_str()?.trim();
+    (!response.is_empty()).then(|| format!("Live CLI quota (/usage)\n{response}"))
+}
+
 #[allow(clippy::too_many_lines)]
 pub(super) fn format_usage(
     root: Option<&Path>,
+    executable: Option<&Path>,
     days: u32,
     session_count: usize,
     global_model: Option<&str>,
@@ -279,10 +354,14 @@ pub(super) fn format_usage(
     }
 
     let mut out = format!(
-        "AGY usage ({days}d local transcript)\nperiod: {first} to {today} UTC\ndefault_model: {} · thought_level: {}\ndiscord_sessions: {session_count} · local_brain_conversations: {brain_conversations}\n\nDaily token usage",
+        "AGY usage ({days}d local transcript)\nperiod: {first} to {today} UTC\ndefault_model: {} · thought_level: {}\ndiscord_sessions: {session_count} · local_brain_conversations: {brain_conversations}",
         global_model.unwrap_or("AGY CLI 기본"),
         thought_level.unwrap_or("기본")
     );
+    if let Some(quota) = executable.and_then(fetch_cli_quota) {
+        let _ = write!(out, "\n\n{quota}");
+    }
+    out.push_str("\n\nDaily token usage");
     if daily.is_empty() {
         out.push_str("\n해당 기간에 기록된 AGY 토큰 사용량이 없습니다.");
     } else {
@@ -340,6 +419,7 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 11, 28).unwrap();
         let usage = format_usage(
             Some(temp.path()),
+            None,
             7,
             1,
             Some("gemini-4-neon-xhigh"),
@@ -359,6 +439,16 @@ mod tests {
             usage.contains("- gemini-4-neon-xhigh: 3300 tokens (1 turns)"),
             "{usage}"
         );
+        let sample_quota = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","description":"Refreshes in 5d","remaining_fraction":0.56,"reset_time":"2026-12-03T08:54:45Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-5h","name":"Five Hour Limit Remaining","disabled":true,"description":"Weekly limit reached"}]}]}}}"#;
+        let formatted_quota = format_quota_json(sample_quota).unwrap();
+        assert!(
+            formatted_quota.contains("Weekly Limit Remaining: 56.0% remaining"),
+            "{formatted_quota}"
+        );
+        assert!(
+            formatted_quota.contains("Five Hour Limit Remaining: disabled"),
+            "{formatted_quota}"
+        );
 
         let sessions = vec![Session {
             channel: 42,
@@ -367,6 +457,7 @@ mod tests {
             conversation: Some(conv.into()),
             blocked: false,
             model: Some("gemini-4-neon-xhigh".into()),
+            archived: false,
         }];
         let now = "2026-11-28T04:06:00Z".parse::<DateTime<Utc>>().unwrap();
         let ctx = format_context(
