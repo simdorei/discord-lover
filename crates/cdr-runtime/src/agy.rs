@@ -31,6 +31,7 @@ mod rooms;
 pub(crate) mod routing;
 mod runner;
 pub mod store;
+mod telemetry;
 mod transport;
 mod worker;
 

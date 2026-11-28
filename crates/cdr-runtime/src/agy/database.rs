@@ -81,4 +81,7 @@ impl Database {
     pub async fn last_result(&self, id: u64) -> Result<Option<(String, String)>> {
         self.call(move |s| s.last_result(id)).await
     }
+    pub async fn request_counts(&self) -> Result<Vec<(String, i64)>> {
+        self.call(Store::request_counts).await
+    }
 }

@@ -300,6 +300,15 @@ impl Store {
     pub fn last_result(&self, channel: u64) -> Result<Option<(String, String)>> {
         Ok(self.db()?.query_row("SELECT state,COALESCE(result,'') FROM requests WHERE target=?1 OR (target IS NULL AND origin=?1 AND state!='control') ORDER BY rowid DESC LIMIT 1",[channel.to_string()],|row| Ok((row.get(0)?,row.get(1)?))).optional()?)
     }
+
+    pub fn request_counts(&self) -> Result<Vec<(String, i64)>> {
+        let db = self.db()?;
+        let mut statement = db.prepare(
+            "SELECT state, COUNT(*) FROM requests WHERE state != 'control' GROUP BY state ORDER BY state",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
 }
 
 fn parse_id(value: &str) -> Result<u64> {

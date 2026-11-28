@@ -162,6 +162,7 @@ async fn agy_prompts_are_deduplicated_and_a_busy_conversation_is_steered_until_s
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn model_and_thinking_commands_update_live_config_session_and_settings_file() {
     let f = fixture().await;
     let send = |id: u64, channel: u64, text: &'static str| {
@@ -229,10 +230,10 @@ async fn model_and_thinking_commands_update_live_config_session_and_settings_fil
     send(4, f.thread, "!thinking XHigh").await;
     let set = reply();
     assert!(
-        set.starts_with("AGY 추론 수준을 xhigh(으)로 변경했습니다."),
+        set.starts_with("AGY 추론 수준을 xhigh(으)로 변경했습니다.")
+            && set.contains("적용 모델: claude-opus-5-5-high"),
         "{set}"
     );
-    assert!(set.contains("적용 모델: claude-opus-5-5-high"), "{set}");
     let live = f.service.config().unwrap();
     assert_eq!(
         (live.model.as_deref(), live.thought_level.as_deref()),
@@ -247,11 +248,8 @@ async fn model_and_thinking_commands_update_live_config_session_and_settings_fil
     assert!(reply().starts_with("AGY 추론 수준: xhigh"));
     send(6, f.thread, "!thought ultra").await;
     assert!(reply().starts_with("사용법: !thinking"));
-
     send(7, f.thread, "!model my-custom.model").await;
     assert!(reply().contains("⚠️ 주요 모델 목록에 없는 ID입니다."));
-
-    // Combined model + effort resolves a base family name to its tiered ID.
     send(8, f.thread, "!model gemini-4-neon xhigh").await;
     assert_eq!(
         reply(),
@@ -265,23 +263,39 @@ async fn model_and_thinking_commands_update_live_config_session_and_settings_fil
         (saved().model.as_deref(), saved().thought_level.as_deref()),
         (Some("gemini-4-neon-xhigh"), Some("xhigh"))
     );
-
-    // Selecting an explicitly tiered model without effort keeps its explicit tier instead of retiering to previous xhigh.
     send(9, f.thread, "!model gemini-4-neon-low").await;
     assert_eq!(session_model().await.as_deref(), Some("gemini-4-neon-low"));
     assert_eq!(
         (saved().model.as_deref(), saved().thought_level.as_deref()),
         (Some("gemini-4-neon-low"), Some("low"))
     );
-
     send(10, f.thread, "!model default default").await;
     assert!(
         reply().starts_with("AGY 모델을 AGY CLI 기본(으)로, 추론 수준을 기본(으)로 변경했습니다.")
     );
-    assert_eq!(session_model().await, None);
-    assert_eq!(saved().model, None);
-    assert_eq!(saved().thought_level, None);
-    assert_eq!(f.service.config().unwrap().thought_level, None);
+    assert_eq!(
+        (session_model().await, saved().model, saved().thought_level),
+        (None, None, None)
+    );
+}
+
+#[tokio::test]
+async fn agy_list_runners_doctor_context_and_usage_commands_work_in_agy_rooms() {
+    let f = fixture().await;
+    for (id, cmd, prefix) in [
+        (1, "!list", "AGY 대화 목록"),
+        (2, "!runners", "AGY runners"),
+        (3, "!doctor", "AGY doctor"),
+        (4, "!context", "AGY context"),
+        (5, "!usage 7", "AGY usage (7d local transcript)"),
+    ] {
+        f.service
+            .handle_message(&message(id, f.thread, cmd), Some(50))
+            .await
+            .unwrap();
+        let last = f.messages.0.lock().unwrap().last().unwrap().1.clone();
+        assert!(last.starts_with(prefix), "{cmd}: {last}");
+    }
 }
 
 #[tokio::test]

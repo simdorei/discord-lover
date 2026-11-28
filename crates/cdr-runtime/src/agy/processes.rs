@@ -52,6 +52,9 @@ impl Processes {
             .lock()
             .map_or(usize::MAX, |p| p.keys().filter(|k| *k != ACP_KEY).count())
     }
+    pub fn acp_running(&self) -> bool {
+        matches!(self.try_wait(ACP_KEY), Ok(None))
+    }
     pub fn try_wait(&self, id: &str) -> Result<Option<i32>> {
         self.children()?
             .get_mut(id)

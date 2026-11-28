@@ -183,9 +183,24 @@ impl AgyRouting {
         {
             return None;
         }
-        let control = message.content.trim_start().starts_with("!stop")
-            || message.content.trim_start().starts_with("!status")
-            || message.content.trim_start().starts_with("!help");
+        let trimmed = message.content.trim_start();
+        let control = [
+            "!stop",
+            "!status",
+            "!where",
+            "!help",
+            "!model",
+            "!thinking",
+            "!effort",
+            "!thought",
+            "!usage",
+            "!context",
+            "!list",
+            "!runners",
+            "!doctor",
+        ]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix));
         let work = Work::Message(MessageWork {
             envelope,
             bot,

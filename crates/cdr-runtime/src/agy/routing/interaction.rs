@@ -82,16 +82,7 @@ impl AgyRouting {
             event.author_id().map(twilight_model::id::Id::get),
         );
         let action = slash_action(event);
-        let control = matches!(
-            action,
-            Action::Stop
-                | Action::Status
-                | Action::Help
-                | Action::ModelView
-                | Action::SetModel { .. }
-                | Action::ThinkingView
-                | Action::SetThinking(_)
-        );
+        let control = action.is_control();
         let mut text = if allowed {
             "AGY 요청을 접수할 수 없습니다. 상태를 확인해 주세요."
         } else {
