@@ -42,6 +42,10 @@ const SETTINGS: &[OptionSpec] = &[
     option("effort", CommandOptionType::String, false, true),
     option("speed", CommandOptionType::String, false, false),
 ];
+const MODEL: &[OptionSpec] = &[
+    option("model", CommandOptionType::String, false, true),
+    option("effort", CommandOptionType::String, false, true),
+];
 const CONTEXT: &[OptionSpec] = &[
     option("all_threads", CommandOptionType::Boolean, false, false),
     option("refresh", CommandOptionType::Boolean, false, false),
@@ -76,6 +80,12 @@ const SLASH_COMMANDS: &[CommandSpec] = &[
         "settings",
         "Update Codex thread model, effort, or speed.",
         SETTINGS,
+        false,
+    ),
+    command(
+        "model",
+        "Update AGY model and thinking effort.",
+        MODEL,
         false,
     ),
     command(

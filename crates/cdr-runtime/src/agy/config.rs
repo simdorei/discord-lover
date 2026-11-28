@@ -11,6 +11,17 @@ pub const MAX_PROJECTS: usize = 20;
 /// Values accepted by `session/set_config_option` `thought_level`.
 pub const THOUGHT_LEVELS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
+/// Base AGY model families offered in `/model` autocomplete alongside tiered IDs.
+pub const BASE_MODELS: &[&str] = &[
+    "gemini-4-neon",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "gemini-4-hydrogen",
+    "gemini-4-carbon",
+    "gemini-4-argon",
+    "gemini-3.8-flash",
+];
+
 /// Major AGY model IDs shown by `!model`; other IDs are accepted with a warning.
 pub const KNOWN_MODELS: &[&str] = &[
     "gemini-4-neon-xhigh",
@@ -32,15 +43,48 @@ pub const KNOWN_MODELS: &[&str] = &[
     "gpt-oss-120b-medium",
 ];
 
-/// The known sibling of a tiered model ID (`…-high` → `…-xhigh`), if any.
+/// The known sibling of a base or tiered model ID (`…-high` or base → `…-xhigh`), if any.
 #[must_use]
 pub fn retier(model: &str, level: &str) -> Option<String> {
-    let (base, tier) = model.rsplit_once('-')?;
-    if !THOUGHT_LEVELS.contains(&tier) {
+    if !THOUGHT_LEVELS.contains(&level) {
         return None;
     }
+    let base = if BASE_MODELS.contains(&model) {
+        model
+    } else {
+        let (base, tier) = model.rsplit_once('-')?;
+        if !THOUGHT_LEVELS.contains(&tier) {
+            return None;
+        }
+        base
+    };
     let next = format!("{base}-{level}");
     (next != model && KNOWN_MODELS.contains(&next.as_str())).then_some(next)
+}
+
+/// The thinking tier suffix (`"low" | "medium" | "high" | "xhigh"`) of a tiered model ID, if any.
+#[must_use]
+pub fn model_tier(model: &str) -> Option<&str> {
+    let (_, tier) = model.rsplit_once('-')?;
+    THOUGHT_LEVELS.contains(&tier).then_some(tier)
+}
+
+/// Resolves a base or tiered model name with an optional thinking level.
+#[must_use]
+pub fn resolve_model(model: &str, level: Option<&str>) -> String {
+    if let Some(level) = level
+        && let Some(tiered) = retier(model, level)
+    {
+        return tiered;
+    }
+    if BASE_MODELS.contains(&model) {
+        for fallback in ["high", "medium", "low"] {
+            if let Some(tiered) = retier(model, fallback) {
+                return tiered;
+            }
+        }
+    }
+    model.to_owned()
 }
 
 /// Optional local CLI configuration. No bot token or Google credentials live here.

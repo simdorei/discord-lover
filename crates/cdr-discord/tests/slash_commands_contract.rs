@@ -13,6 +13,10 @@ const SETTINGS: &[ExpectedOption] = &[
     ("effort", CommandOptionType::String, false, true),
     ("speed", CommandOptionType::String, false, false),
 ];
+const MODEL: &[ExpectedOption] = &[
+    ("model", CommandOptionType::String, false, true),
+    ("effort", CommandOptionType::String, false, true),
+];
 const CONTEXT: &[ExpectedOption] = &[
     ("all_threads", CommandOptionType::Boolean, false, false),
     ("refresh", CommandOptionType::Boolean, false, false),
@@ -33,6 +37,7 @@ const EXPECTED: &[(&str, &str, &[ExpectedOption])] = &[
         "Update Codex thread model, effort, or speed.",
         SETTINGS,
     ),
+    ("model", "Update AGY model and thinking effort.", MODEL),
     (
         "where",
         "Show the Codex thread mapped to this Discord channel.",

@@ -1,15 +1,19 @@
 use super::{AgyError, AgyRuntime, Result, Room, config};
 use std::{fmt::Write, sync::Arc};
 use twilight_model::{
-    application::interaction::{
-        Interaction, InteractionData, InteractionType, application_command::CommandOptionValue,
+    application::{
+        command::{CommandOptionChoice, CommandOptionChoiceValue},
+        interaction::{
+            Interaction, InteractionData, InteractionType, application_command::CommandOptionValue,
+        },
     },
     channel::Message,
-    http::interaction::InteractionResponse,
+    http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
 };
 
-const HELP: &str = "AGY 전용 채널입니다. 프로젝트 채널에 질문하면 새 대화가 생기고, 대화 안에서는 이어서 답합니다.\n!new 질문 · !task 질문 · !ask 질문 · !stop · !status\n실행 중인 대화에 메시지(또는 !steer 지시)를 보내면 현재 단계를 중단하고 새 지시로 이어서 실행합니다.\n!model [모델ID|default] · !thinking [low|medium|high|xhigh|default] (별칭 !effort · !thought)\n!project add 이름 [경로] · !project list (경로 생략 시 ~/.gemini/projects/이름 을 만듭니다)\n/new · /ask · /stop · /status 도 사용할 수 있습니다. Codex sync는 Codex 채널에서 실행해 주세요.";
-const MODEL_USAGE: &str = "사용법: !model · !model 모델ID · !model default";
+const HELP: &str = "AGY 전용 채널입니다. 프로젝트 채널에 질문하면 새 대화가 생기고, 대화 안에서는 이어서 답합니다.\n!new 질문 · !task 질문 · !ask 질문 · !stop · !status\n실행 중인 대화에 메시지(또는 !steer 지시)를 보내면 현재 단계를 중단하고 새 지시로 이어서 실행합니다.\n/model [model] [effort] · !model [모델ID|default] [low|medium|high|xhigh|default] · !thinking [low|medium|high|xhigh|default] (별칭 !effort · !thought)\n!project add 이름 [경로] · !project list (경로 생략 시 ~/.gemini/projects/이름 을 만듭니다)\n/new · /ask · /stop · /status · /model 도 사용할 수 있습니다. Codex sync는 Codex 채널에서 실행해 주세요.";
+const MODEL_USAGE: &str =
+    "사용법: /model · !model · !model 모델ID [low|medium|high|xhigh|default] · !model default";
 const THINKING_USAGE: &str = "사용법: !thinking low|medium|high|xhigh|default";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -27,35 +31,75 @@ pub(super) enum Action {
     },
     ProjectList,
     ModelView,
-    /// `None` returns to the AGY CLI default model.
-    SetModel(Option<String>),
+    /// `None` returns to the AGY CLI default model; `effort` optionally updates `thought_level` in the same call.
+    SetModel {
+        model: Option<String>,
+        effort: Option<Option<String>>,
+    },
     ThinkingView,
     /// `None` returns to the model's default thought level.
     SetThinking(Option<String>),
     Reject(&'static str),
 }
 
-fn parse_model(body: &str) -> Action {
-    match body {
-        "" | "list" => Action::ModelView,
-        "default" | "reset" => Action::SetModel(None),
-        id if id.len() <= 100
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')) =>
-        {
-            Action::SetModel(Some(id.into()))
-        }
-        _ => Action::Reject(MODEL_USAGE),
+fn valid_model_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 100
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+}
+
+fn parse_effort_token(raw: &str) -> std::result::Result<Option<String>, &'static str> {
+    match raw.to_ascii_lowercase().as_str() {
+        "default" | "reset" => Ok(None),
+        level if config::THOUGHT_LEVELS.contains(&level) => Ok(Some(level.into())),
+        _ => Err(THINKING_USAGE),
     }
 }
 
+fn parse_model_token(raw: &str) -> std::result::Result<Option<String>, &'static str> {
+    match raw {
+        "default" | "reset" => Ok(None),
+        id if valid_model_id(id) => Ok(Some(id.into())),
+        _ => Err(MODEL_USAGE),
+    }
+}
+
+fn parse_model(body: &str) -> Action {
+    if matches!(body, "" | "list") {
+        return Action::ModelView;
+    }
+    let mut parts = body.split_whitespace();
+    let Some(first) = parts.next() else {
+        return Action::ModelView;
+    };
+    let second = parts.next();
+    if parts.next().is_some() {
+        return Action::Reject(MODEL_USAGE);
+    }
+    let Ok(model) = parse_model_token(first) else {
+        return Action::Reject(MODEL_USAGE);
+    };
+    let effort = match second {
+        Some(raw) => {
+            let Ok(level) = parse_effort_token(raw) else {
+                return Action::Reject(MODEL_USAGE);
+            };
+            Some(level)
+        }
+        None => None,
+    };
+    Action::SetModel { model, effort }
+}
+
 fn parse_thinking(body: &str) -> Action {
-    match body.to_ascii_lowercase().as_str() {
-        "" => Action::ThinkingView,
-        "default" | "reset" => Action::SetThinking(None),
-        level if config::THOUGHT_LEVELS.contains(&level) => Action::SetThinking(Some(level.into())),
-        _ => Action::Reject(THINKING_USAGE),
+    if body.is_empty() {
+        return Action::ThinkingView;
+    }
+    match parse_effort_token(body) {
+        Ok(level) => Action::SetThinking(level),
+        Err(usage) => Action::Reject(usage),
     }
 }
 
@@ -269,7 +313,9 @@ impl AgyRuntime {
             Action::Status => self.status(channel).await?,
             Action::Help => HELP.into(),
             Action::ModelView => self.model_view(channel, &room).await?,
-            Action::SetModel(model) => self.set_model(channel, &room, model).await?,
+            Action::SetModel { model, effort } => {
+                self.set_model(channel, &room, model, effort).await?
+            }
             Action::ThinkingView => format!(
                 "AGY 추론 수준: {}\n{THINKING_USAGE}",
                 self.config()?.thought_level.as_deref().unwrap_or("기본")
@@ -320,18 +366,60 @@ impl AgyRuntime {
         Ok(text)
     }
 
-    /// Sets the global model and, inside a conversation, its override too, so
-    /// the change reaches this thread's next turn and every new thread.
-    async fn set_model(&self, channel: u64, room: &Room, model: Option<String>) -> Result<String> {
-        let (_, warning) = self.update_config(|c| c.model.clone_from(&model)).await?;
+    /// Sets the global model (and optional thinking effort) and, inside a conversation,
+    /// its session override too, so the change reaches this thread's next turn and every new thread.
+    async fn set_model(
+        &self,
+        channel: u64,
+        room: &Room,
+        model: Option<String>,
+        effort: Option<Option<String>>,
+    ) -> Result<String> {
+        let resolved = match (&model, &effort) {
+            (Some(raw), Some(level)) => Some(config::resolve_model(raw, level.as_deref())),
+            (Some(raw), None) => {
+                // Only combine with the current thought_level when the user typed a base family name.
+                let fallback_level = config::BASE_MODELS
+                    .contains(&raw.as_str())
+                    .then(|| self.config().ok().and_then(|c| c.thought_level))
+                    .flatten();
+                Some(config::resolve_model(raw, fallback_level.as_deref()))
+            }
+            (None, _) => None,
+        };
+        let inferred_effort = match &effort {
+            Some(level) => Some(level.clone()),
+            None => resolved
+                .as_deref()
+                .and_then(config::model_tier)
+                .map(|tier| Some(tier.to_owned())),
+        };
+        let (_, warning) = self
+            .update_config(|c| {
+                c.model.clone_from(&resolved);
+                if let Some(level) = &inferred_effort {
+                    c.thought_level.clone_from(level);
+                }
+            })
+            .await?;
         if matches!(room, Room::Session(_)) {
-            self.store.set_session_model(channel, model.clone()).await?;
+            self.store
+                .set_session_model(channel, resolved.clone())
+                .await?;
         }
-        let mut text = format!(
-            "AGY 모델을 {}(으)로 변경했습니다. 다음 실행부터 적용됩니다.",
-            model.as_deref().unwrap_or("AGY CLI 기본")
-        );
-        if model
+        let mut text = if let Some(level) = &effort {
+            format!(
+                "AGY 모델을 {}(으)로, 추론 수준을 {}(으)로 변경했습니다. 다음 실행부터 적용됩니다.",
+                resolved.as_deref().unwrap_or("AGY CLI 기본"),
+                level.as_deref().unwrap_or("기본")
+            )
+        } else {
+            format!(
+                "AGY 모델을 {}(으)로 변경했습니다. 다음 실행부터 적용됩니다.",
+                resolved.as_deref().unwrap_or("AGY CLI 기본")
+            )
+        };
+        if resolved
             .as_deref()
             .is_some_and(|m| !config::KNOWN_MODELS.contains(&m))
         {
@@ -484,6 +572,51 @@ pub(super) fn slash_action(event: &Interaction) -> Action {
     if event.kind != InteractionType::ApplicationCommand {
         return Action::Reject("AGY 명령 형식이 올바르지 않습니다.");
     }
+    if data.name == "model" {
+        if data
+            .options
+            .iter()
+            .any(|option| !matches!(option.name.as_str(), "model" | "effort"))
+        {
+            return Action::Reject(MODEL_USAGE);
+        }
+        let find_str = |name: &str| {
+            data.options.iter().find_map(|o| {
+                if o.name == name
+                    && let CommandOptionValue::String(value) = &o.value
+                {
+                    let trimmed = value.trim();
+                    (!trimmed.is_empty()).then_some(trimmed)
+                } else {
+                    None
+                }
+            })
+        };
+        let raw_model = find_str("model");
+        let raw_effort = find_str("effort");
+        return match (raw_model, raw_effort) {
+            (None, None) => Action::ModelView,
+            (None, Some(raw_effort)) => match parse_effort_token(raw_effort) {
+                Ok(level) => Action::SetThinking(level),
+                Err(usage) => Action::Reject(usage),
+            },
+            (Some(raw_model), raw_effort) => {
+                let Ok(model) = parse_model_token(raw_model) else {
+                    return Action::Reject(MODEL_USAGE);
+                };
+                let effort = match raw_effort {
+                    Some(raw) => {
+                        let Ok(level) = parse_effort_token(raw) else {
+                            return Action::Reject(THINKING_USAGE);
+                        };
+                        Some(level)
+                    }
+                    None => None,
+                };
+                Action::SetModel { model, effort }
+            }
+        };
+    }
     if data.options.iter().any(|option| option.name != "prompt") {
         return Action::Reject(
             "AGY 명령은 다른 대화 지정이나 Codex 설정 옵션을 지원하지 않습니다.",
@@ -510,6 +643,83 @@ pub(super) fn slash_action(event: &Interaction) -> Action {
         "status" | "where" => Action::Status,
         "help" => Action::Help,
         _ => Action::Reject("이 명령은 AGY에서 지원하지 않습니다. Codex 채널에서 실행해 주세요."),
+    }
+}
+
+pub(super) fn autocomplete(event: &Interaction) -> InteractionResponse {
+    let choices = if event.kind == InteractionType::ApplicationCommandAutocomplete
+        && let Some(InteractionData::ApplicationCommand(data)) = &event.data
+        && data.name == "model"
+    {
+        let focused = data.options.iter().find_map(|option| {
+            if let CommandOptionValue::Focused(current, _) = &option.value {
+                Some((option.name.as_str(), current.trim().to_ascii_lowercase()))
+            } else {
+                None
+            }
+        });
+        let selected_model = data.options.iter().find_map(|option| {
+            if option.name == "model"
+                && let CommandOptionValue::String(value) = &option.value
+            {
+                let trimmed = value.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            } else {
+                None
+            }
+        });
+        match focused {
+            Some(("model", query)) => config::BASE_MODELS
+                .iter()
+                .copied()
+                .chain(config::KNOWN_MODELS.iter().copied())
+                .chain(std::iter::once("default"))
+                .filter(|candidate| {
+                    query.is_empty() || candidate.to_ascii_lowercase().contains(&query)
+                })
+                .take(25)
+                .map(|candidate| CommandOptionChoice {
+                    name: candidate.to_owned(),
+                    name_localizations: None,
+                    value: CommandOptionChoiceValue::String(candidate.to_owned()),
+                })
+                .collect(),
+            Some(("effort", query)) => ["xhigh", "high", "medium", "low", "default"]
+                .into_iter()
+                .filter(|candidate| {
+                    if *candidate == "default" {
+                        return true;
+                    }
+                    let Some(model) = selected_model else {
+                        return true;
+                    };
+                    if config::BASE_MODELS.contains(&model) || config::model_tier(model).is_some() {
+                        config::resolve_model(model, Some(candidate))
+                            .ends_with(&format!("-{candidate}"))
+                    } else {
+                        true
+                    }
+                })
+                .filter(|candidate| {
+                    query.is_empty() || candidate.to_ascii_lowercase().contains(&query)
+                })
+                .map(|candidate| CommandOptionChoice {
+                    name: candidate.to_owned(),
+                    name_localizations: None,
+                    value: CommandOptionChoiceValue::String(candidate.to_owned()),
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    InteractionResponse {
+        kind: InteractionResponseType::ApplicationCommandAutocompleteResult,
+        data: Some(InteractionResponseData {
+            choices: Some(choices),
+            ..Default::default()
+        }),
     }
 }
 
@@ -576,18 +786,108 @@ mod tests {
         ] {
             assert_eq!(
                 parse(&format!("!model {id}")),
-                Action::SetModel(Some(id.into()))
+                Action::SetModel {
+                    model: Some(id.into()),
+                    effort: None
+                }
             );
         }
-        assert_eq!(parse("!model default"), Action::SetModel(None));
-        assert_eq!(parse("!model reset"), Action::SetModel(None));
+        assert_eq!(
+            parse("!model gemini-4-neon XHIGH"),
+            Action::SetModel {
+                model: Some("gemini-4-neon".into()),
+                effort: Some(Some("xhigh".into()))
+            }
+        );
+        assert_eq!(
+            parse("!model claude-opus-5-5 default"),
+            Action::SetModel {
+                model: Some("claude-opus-5-5".into()),
+                effort: Some(None)
+            }
+        );
+        assert_eq!(
+            parse("!model default"),
+            Action::SetModel {
+                model: None,
+                effort: None
+            }
+        );
+        assert_eq!(
+            parse("!model reset"),
+            Action::SetModel {
+                model: None,
+                effort: None
+            }
+        );
+        assert_eq!(
+            parse("!model default default"),
+            Action::SetModel {
+                model: None,
+                effort: Some(None)
+            }
+        );
         for bad in [
             "!model a b",
+            "!model gemini-4-neon high extra",
             "!model x;y",
             &format!("!model {}", "a".repeat(101)),
         ] {
             assert_eq!(parse(bad), Action::Reject(MODEL_USAGE), "{bad}");
         }
+        assert_eq!(
+            slash_action(&command("model", &serde_json::json!([]))),
+            Action::ModelView
+        );
+        assert_eq!(
+            slash_action(&command(
+                "model",
+                &serde_json::json!([
+                    {"name":"model","type":3,"value":"gemini-4-neon"},
+                    {"name":"effort","type":3,"value":"xhigh"}
+                ])
+            )),
+            Action::SetModel {
+                model: Some("gemini-4-neon".into()),
+                effort: Some(Some("xhigh".into()))
+            }
+        );
+        assert_eq!(
+            slash_action(&command(
+                "model",
+                &serde_json::json!([{"name":"effort","type":3,"value":"high"}])
+            )),
+            Action::SetThinking(Some("high".into()))
+        );
+        let auto_event: Interaction = serde_json::from_value(serde_json::json!({
+            "id":"1","application_id":"2","type":4,"token":"local-test","version":1,
+            "authorizing_integration_owners":{},"entitlements":[],
+            "channel_id":"3","guild_id":"4","user":{"id":"7","username":"tester","discriminator":"0001","avatar":null},
+            "data":{"id":"5","name":"model","type":1,"options":[{"name":"model","type":3,"value":"neon","focused":true}]}
+        }))
+        .unwrap();
+        let choices = autocomplete(&auto_event)
+            .data
+            .and_then(|d| d.choices)
+            .unwrap();
+        assert!(choices.iter().any(|c| c.name == "gemini-4-neon"));
+        assert!(choices.iter().any(|c| c.name == "gemini-4-neon-xhigh"));
+        let opus_effort_event: Interaction = serde_json::from_value(serde_json::json!({
+            "id":"1","application_id":"2","type":4,"token":"local-test","version":1,
+            "authorizing_integration_owners":{},"entitlements":[],
+            "channel_id":"3","guild_id":"4","user":{"id":"7","username":"tester","discriminator":"0001","avatar":null},
+            "data":{"id":"5","name":"model","type":1,"options":[
+                {"name":"model","type":3,"value":"claude-opus-5-5"},
+                {"name":"effort","type":3,"value":"","focused":true}
+            ]}
+        }))
+        .unwrap();
+        let effort_choices = autocomplete(&opus_effort_event)
+            .data
+            .and_then(|d| d.choices)
+            .unwrap();
+        assert!(!effort_choices.iter().any(|c| c.name == "xhigh"));
+        assert!(effort_choices.iter().any(|c| c.name == "high"));
         assert_eq!(parse("!thinking"), Action::ThinkingView);
         for command in ["!thinking", "!effort", "!thought"] {
             assert_eq!(

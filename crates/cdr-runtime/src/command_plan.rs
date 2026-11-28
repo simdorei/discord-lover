@@ -177,6 +177,11 @@ pub fn plan_slash(invocation: &SlashInvocation) -> Result<CommandAction, Command
             limit: invocation.integer("limit"),
         },
         "qa_buttons" => CommandAction::QaButtons,
+        "model" => {
+            return Err(CommandPlanError::Unsupported(
+                "AGY 전용 명령입니다. Codex 채널에서는 /settings 를 사용해 주세요.".into(),
+            ));
+        }
         unknown => return Err(CommandPlanError::Unsupported(unknown.into())),
     };
     Ok(action)

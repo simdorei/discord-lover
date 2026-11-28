@@ -251,11 +251,35 @@ async fn model_and_thinking_commands_update_live_config_session_and_settings_fil
     send(7, f.thread, "!model my-custom.model").await;
     assert!(reply().contains("⚠️ 주요 모델 목록에 없는 ID입니다."));
 
-    send(8, f.thread, "!model default").await;
-    assert!(reply().starts_with("AGY 모델을 AGY CLI 기본(으)로 변경했습니다."));
+    // Combined model + effort resolves a base family name to its tiered ID.
+    send(8, f.thread, "!model gemini-4-neon xhigh").await;
+    assert_eq!(
+        reply(),
+        "AGY 모델을 gemini-4-neon-xhigh(으)로, 추론 수준을 xhigh(으)로 변경했습니다. 다음 실행부터 적용됩니다."
+    );
+    assert_eq!(
+        session_model().await.as_deref(),
+        Some("gemini-4-neon-xhigh")
+    );
+    assert_eq!(
+        (saved().model.as_deref(), saved().thought_level.as_deref()),
+        (Some("gemini-4-neon-xhigh"), Some("xhigh"))
+    );
+
+    // Selecting an explicitly tiered model without effort keeps its explicit tier instead of retiering to previous xhigh.
+    send(9, f.thread, "!model gemini-4-neon-low").await;
+    assert_eq!(session_model().await.as_deref(), Some("gemini-4-neon-low"));
+    assert_eq!(
+        (saved().model.as_deref(), saved().thought_level.as_deref()),
+        (Some("gemini-4-neon-low"), Some("low"))
+    );
+
+    send(10, f.thread, "!model default default").await;
+    assert!(
+        reply().starts_with("AGY 모델을 AGY CLI 기본(으)로, 추론 수준을 기본(으)로 변경했습니다.")
+    );
     assert_eq!(session_model().await, None);
     assert_eq!(saved().model, None);
-    send(9, f.thread, "!thinking default").await;
     assert_eq!(saved().thought_level, None);
     assert_eq!(f.service.config().unwrap().thought_level, None);
 }

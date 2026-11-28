@@ -2,11 +2,8 @@ use super::{
     Action, AgyError, AgyRouting, Duration, InteractionIngress, InteractionWork, Owner, Result,
     Work,
 };
-use crate::agy::ingress::{acknowledge, slash_action};
-use cdr_discord::{
-    gateway::ingress::InteractionIngressTag,
-    responses::{autocomplete_response, interaction_message},
-};
+use crate::agy::ingress::{acknowledge, autocomplete, slash_action};
+use cdr_discord::{gateway::ingress::InteractionIngressTag, responses::interaction_message};
 use futures_util::FutureExt;
 use twilight_model::{
     application::interaction::InteractionType,
@@ -75,7 +72,7 @@ impl AgyRouting {
             return acknowledge(
                 self.interactions.as_ref(),
                 event,
-                &autocomplete_response(),
+                &autocomplete(event),
                 deadline,
             )
             .await;
@@ -85,7 +82,16 @@ impl AgyRouting {
             event.author_id().map(twilight_model::id::Id::get),
         );
         let action = slash_action(event);
-        let control = matches!(action, Action::Stop | Action::Status | Action::Help);
+        let control = matches!(
+            action,
+            Action::Stop
+                | Action::Status
+                | Action::Help
+                | Action::ModelView
+                | Action::SetModel { .. }
+                | Action::ThinkingView
+                | Action::SetThinking(_)
+        );
         let mut text = if allowed {
             "AGY 요청을 접수할 수 없습니다. 상태를 확인해 주세요."
         } else {
