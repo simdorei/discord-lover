@@ -46,6 +46,40 @@ Pro 보조 도구도 Rust 실행 파일을 사용합니다. PowerShell·셸은 �
 Python 설치 파일·소스·전용 복구 경로는 제거했습니다. 오류가 나면 실제 실패를
 표시하며, 다른 언어의 실행본으로 자동 전환하지 않습니다.
 
+## macOS 실행
+
+macOS에서도 `cdr-runtime`으로 Discord와 내장 원격 MCP를 함께 실행할 수 있습니다.
+Rust 도구 모음과 Xcode Command Line Tools, 로그인된 Codex가 필요합니다.
+`CODEX_EXE`가 비어 있으면 `/Applications`와 사용자 `Applications`에 설치된
+Codex 및 ChatGPT 앱의 CLI도 검색합니다.
+
+```sh
+cargo build --release --locked -p cdr-runtime
+./target/release/cdr-runtime --env .env --check-config
+./target/release/cdr-runtime --env .env
+```
+
+Discord 명령과 동기화 방식은 Rust 원본과 같습니다. `/bridge_sync`는 프로젝트별
+텍스트 채널과 대화 스레드를 사용하므로 봇에 채널 관리·스레드 생성 권한이 필요합니다.
+기존 봇의 토큰과 서버를 재사용할 수 있지만, 다른 봇의 포럼 매핑을 Rust의 프로젝트
+채널 매핑으로 간주해서는 안 됩니다.
+
+기존 MCP 기기를 이어 쓰려면 기기 ID·토큰·브리지 주소를 유지하세요.
+`CODEX_REMOTE_MCP_PROJECT_SCOPE`, `CODEX_REMOTE_MCP_PROJECT_NAME`,
+`CODEX_REMOTE_MCP_WORKSPACE`를 지정하면 해당 프로젝트 등록을 주기적으로 갱신합니다.
+기존 `!resources` 명령은 Mac의 CPU, 메모리, 디스크와 Rust·Codex 프로세스 RSS를
+표시합니다.
+
+Windows 전용 트레이·서비스 설치, 네이티브 화면 제어, 암호화된 재시작 인계는
+macOS에 제공되지 않습니다. macOS 자동 실행은 사용자 LaunchAgent로 등록하고,
+일반 종료·재시작 후 MCP가 기존 기기 인증으로 다시 연결되도록 운영하세요.
+
+AGY는 선택 기능이며 기본값은 꺼짐입니다. 이 절차는 Codex와 원격 MCP를 시작합니다.
+AGY의 트레이 로그인은 Windows 대화형 세션을 사용합니다. Mac에서 인증된 AGY와 실제 Discord 대화를 주고받는 과정은 별도 검증이 필요합니다.
+
+기존 Rust 봇에서 전환할 때는 작업을 마치고 봇을 종료한 뒤, 같은 실행 루트의 SQLite와 설정을 함께 백업하세요.
+두 프로그램이 같은 봇 토큰과 데이터베이스를 동시에 사용하면 안 됩니다.
+
 ## Windows 설치
 
 일반적인 Intel·AMD Windows 10/11 64비트 PC에서는 **다운로드판을 사용하세요.**

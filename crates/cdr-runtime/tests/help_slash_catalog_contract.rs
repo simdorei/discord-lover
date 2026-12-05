@@ -18,7 +18,7 @@ use twilight_model::{
 const HELP: &str = include_str!("../src/action_executor/help.txt");
 
 #[test]
-fn documented_slash_names_and_each_registered_option_reach_their_actual_actions() {
+fn documented_slash_names_match_registered_commands() {
     let line = HELP
         .lines()
         .find(|line| line.starts_with("등록된 항목: "))
@@ -37,7 +37,11 @@ fn documented_slash_names_and_each_registered_option_reach_their_actual_actions(
             .map(|command| command.name.as_str())
             .collect()
     );
-    for command in registered {
+}
+
+#[test]
+fn registered_slash_options_reach_their_actual_actions() {
+    for command in slash_commands(false) {
         let options = command
             .options
             .iter()
@@ -76,6 +80,16 @@ fn documented_slash_names_and_each_registered_option_reach_their_actual_actions(
         let Some(RoutedWork::Slash(invocation)) = route.work else {
             panic!("not slash")
         };
+        if command.name == "model" {
+            // AGY rooms handle this command through their own ingress before Codex planning.
+            assert_eq!(invocation.string("model"), Some("fixture-model"));
+            assert_eq!(invocation.string("effort"), Some("high"));
+            assert!(matches!(
+                plan_slash(&invocation),
+                Err(CommandPlanError::Unsupported(message)) if message.contains("AGY") && message.contains("/settings")
+            ));
+            continue;
+        }
         let action = plan_slash(&invocation).unwrap();
         let reference = Some("thread-b".into());
         let expected = match command.name.as_str() {

@@ -49,6 +49,7 @@ impl SecretToken {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RemoteMcpConfig {
+    pub persistent_project: Option<PersistentProject>,
     pub ownership: RemoteMcpOwnership,
     pub bridge_url: Url,
     pub device_id: String,
@@ -59,6 +60,15 @@ pub struct RemoteMcpConfig {
     pub data_dir_override: Option<PathBuf>,
     pub status_file_override: Option<PathBuf>,
     pub stop_file_override: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PersistentProject {
+    pub scope: String,
+    pub name: String,
+    pub root: PathBuf,
+    pub binding_id: String,
+    pub ttl_seconds: u64,
 }
 
 impl RemoteMcpConfig {
@@ -115,6 +125,8 @@ impl RemoteMcpConfig {
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum ConfigError {
+    #[error("configured remote MCP project requires an existing absolute workspace")]
+    InvalidProjectWorkspace,
     #[error("{name} is required when remote MCP is enabled.")]
     Missing { name: &'static str },
     #[error("CODEX_REMOTE_MCP_BRIDGE_URL must use wss:// (ws:// is allowed only for localhost).")]
@@ -146,18 +158,20 @@ pub fn load_remote_mcp_config<M: EnvLookup>(
     if !secure_bridge_url(&bridge_url) {
         return Err(ConfigError::InvalidBridgeUrl);
     }
+    let binding_ttl_seconds = bounded_integer(
+        values,
+        "CODEX_REMOTE_MCP_BINDING_TTL_SECONDS",
+        1_800,
+        60,
+        86_400,
+    )?;
     Ok(Some(RemoteMcpConfig {
+        persistent_project: persistent_project(values, binding_ttl_seconds)?,
         ownership,
         bridge_url,
         device_id: required(values, "CODEX_REMOTE_MCP_DEVICE_ID")?.to_owned(),
         device_token: SecretToken(required(values, "CODEX_REMOTE_MCP_DEVICE_TOKEN")?.to_owned()),
-        binding_ttl_seconds: bounded_integer(
-            values,
-            "CODEX_REMOTE_MCP_BINDING_TTL_SECONDS",
-            1_800,
-            60,
-            86_400,
-        )?,
+        binding_ttl_seconds,
         binding_ack_timeout_seconds: 10,
         reconnect_delay_seconds: bounded_integer(
             values,
@@ -169,6 +183,36 @@ pub fn load_remote_mcp_config<M: EnvLookup>(
         data_dir_override: optional_path(values, &["CODEX_MCP_DATA_DIR", "CODEX_BOT_DATA_DIR"]),
         status_file_override: optional_path(values, &["CODEX_REMOTE_MCP_STATUS_FILE"]),
         stop_file_override: optional_path(values, &["CODEX_REMOTE_MCP_STOP_FILE"]),
+    }))
+}
+
+fn persistent_project<M: EnvLookup>(
+    values: &M,
+    ttl_seconds: u64,
+) -> Result<Option<PersistentProject>, ConfigError> {
+    let Some(scope) = values
+        .get_env("CODEX_REMOTE_MCP_PROJECT_SCOPE")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let root = PathBuf::from(required(values, "CODEX_REMOTE_MCP_WORKSPACE")?);
+    if !root.is_absolute() || !root.is_dir() {
+        return Err(ConfigError::InvalidProjectWorkspace);
+    }
+    let digest = Sha256::digest(format!("{scope}\0{}", root.display()).as_bytes());
+    Ok(Some(PersistentProject {
+        scope: scope.into(),
+        name: values
+            .get_env("CODEX_REMOTE_MCP_PROJECT_NAME")
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(scope)
+            .into(),
+        root,
+        binding_id: hex::encode(&digest[..16]),
+        ttl_seconds,
     }))
 }
 

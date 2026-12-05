@@ -86,6 +86,16 @@ fn restart_handoff_path(repo_root: &Path) -> Result<PathBuf, RestartHandoffError
                 .map(PathBuf::from)
                 .map(|path| path.join(".local/state"))
         })
+        .or_else(|| {
+            #[cfg(target_os = "macos")]
+            {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .map(|home| home.join("Library/Application Support"))
+            }
+            #[cfg(not(target_os = "macos"))]
+            None
+        })
         .ok_or(RestartHandoffError::LocalStateUnavailable)?;
     let canonical = repo_root.canonicalize()?;
     let normalized = canonical.to_string_lossy().to_lowercase();

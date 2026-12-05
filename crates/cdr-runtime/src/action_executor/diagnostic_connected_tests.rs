@@ -53,13 +53,13 @@ async fn diagnostic_commands_use_real_prefix_and_slash_delivery_without_server_m
                 text.contains("state_db: read OK") && text.contains("bridge_state: 조회 실패"),
                 "{text}"
             );
-        } else if cfg!(windows) {
+        } else if cfg!(any(windows, target_os = "macos")) {
             assert!(
                 text.contains("CPU:") && text.contains("RAM:") && text.contains("Disk:"),
                 "{text}"
             );
         } else {
-            assert!(text.contains("Windows 실측 API만 지원"));
+            assert!(text.contains("Windows 및 macOS에서 지원"));
         }
         assert!(!root.path().join("bridge.json").exists());
         server.close().await.unwrap();

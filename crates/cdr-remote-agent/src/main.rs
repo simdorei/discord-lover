@@ -81,6 +81,7 @@ async fn run() -> Result<(), (u8, String)> {
     if let Some(parent) = paths.instance_lock_file.parent() {
         fs::create_dir_all(parent).map_err(|err| (1, err.to_string()))?;
     }
+    #[allow(clippy::let_unit_value)] // Windows holds a native guard until shutdown.
     let _instance_guard = acquire_single_instance(&paths.instance_lock_file)?;
     if should_abort_startup_due_to_stop_intent(&install_root, &paths.stop_file)? {
         let _ = fs::remove_file(&paths.instance_lock_file);
@@ -295,6 +296,7 @@ fn acquire_single_instance(
 }
 
 #[cfg(not(windows))]
+#[allow(clippy::unnecessary_wraps)] // Match the fallible Windows guard API.
 fn acquire_single_instance(lock_file: &Path) -> Result<(), (u8, String)> {
     let _ = fs::write(lock_file, format!("{}\n", std::process::id()));
     Ok(())

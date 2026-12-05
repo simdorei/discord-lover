@@ -4,6 +4,9 @@ use tokio::sync::Semaphore;
 #[cfg(windows)]
 #[path = "resource_cpu.rs"]
 mod cpu;
+#[cfg(target_os = "macos")]
+#[path = "resource_macos.rs"]
+mod macos;
 
 static PROBE_SLOT: Semaphore = Semaphore::const_new(1);
 #[cfg(test)]
@@ -84,9 +87,14 @@ fn sample(path: &std::path::Path) -> String {
     lines.join("\n")
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn sample(path: &std::path::Path) -> String {
+    macos::sample(path)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn sample(_path: &std::path::Path) -> String {
-    "Host resources: 조회 불가 · Windows 실측 API만 지원".into()
+    "Host resources: 조회 불가 · Windows 및 macOS에서 지원".into()
 }
 
 #[cfg(windows)]

@@ -451,6 +451,7 @@ fn verify_live_external_mcp_process(record: &ExternalMcpStatusRecord) -> Result<
 }
 
 #[cfg(not(windows))]
+#[allow(clippy::unnecessary_wraps)] // Match the fallible Windows process check API.
 fn verify_live_external_mcp_process(_record: &ExternalMcpStatusRecord) -> Result<(), ProError> {
     Ok(())
 }

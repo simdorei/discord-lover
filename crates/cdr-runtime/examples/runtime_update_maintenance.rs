@@ -118,7 +118,8 @@ fn verify_noop_cleanup(root: &Path) -> Result<()> {
     if !seal.is_file() || seal.file_type().is_symlink() {
         return Err("maintenance seal required before cleanup".into());
     }
-    // The guard only publishes/removes its own temporary runtime marker. No store
+    // The guard publishes/removes its temporary runtime marker and leaves empty
+    // lock files for future starters, including the shared macOS lock. No store
     // initializer, migration, transport or synchronizer exists in this branch.
     let _exclusive = RuntimeInstanceGuard::acquire(root)?;
     Ok(())
