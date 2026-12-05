@@ -32,8 +32,17 @@ pub(super) async fn run_gateway_loop<S: LiveDrainServer>(
     let mut operation_poll = interval(Duration::from_millis(250));
     operation_poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut reported_prepare_failure = None;
+    #[cfg(target_os = "macos")]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(DiscordRuntimeError::CtrlC)?;
     loop {
         tokio::select! {
+            () = async {
+                #[cfg(target_os = "macos")]
+                terminate.recv().await;
+                #[cfg(not(target_os = "macos"))]
+                std::future::pending::<()>().await;
+            } => return Ok(GatewayLoopOutcome::Shutdown),
             _ = operation_poll.tick() => {
                 if crate::operation_marker::stop_requested(&context.operation_root) {
                     eprintln!("rust_runtime_graceful_shutdown_requested");

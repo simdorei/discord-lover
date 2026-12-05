@@ -67,3 +67,30 @@ fn cfg3_missing_required_values_never_leak_token_material() {
     assert!(text.contains("CODEX_REMOTE_MCP_DEVICE_ID"));
     assert!(!text.contains("device-secret-never-print"));
 }
+
+#[test]
+fn persistent_project_requires_absolute_existing_workspace_and_defaults_empty_name() {
+    let mut values = environment("wss://example.test/bridge");
+    values.insert(
+        "CODEX_REMOTE_MCP_PROJECT_SCOPE".into(),
+        "mac-project".into(),
+    );
+    values.insert("CODEX_REMOTE_MCP_WORKSPACE".into(), "relative".into());
+    assert!(matches!(
+        load_remote_mcp_config(&values),
+        Err(ConfigError::InvalidProjectWorkspace)
+    ));
+    let directory = tempfile::tempdir().unwrap();
+    values.insert(
+        "CODEX_REMOTE_MCP_WORKSPACE".into(),
+        directory.path().to_string_lossy().into_owned(),
+    );
+    values.insert("CODEX_REMOTE_MCP_PROJECT_NAME".into(), "  ".into());
+    let project = load_remote_mcp_config(&values)
+        .unwrap()
+        .unwrap()
+        .persistent_project
+        .unwrap();
+    assert_eq!(project.name, "mac-project");
+    assert_eq!(project.root, directory.path());
+}

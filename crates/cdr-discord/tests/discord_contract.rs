@@ -35,14 +35,21 @@ fn dc1_slash_inventory_preserves_supported_python_commands_but_excludes_ipc() {
         .filter(|command| !command.conditional && command.name != "ask_ipc")
         .map(|command| command.name.as_str())
         .collect::<Vec<_>>();
-    // R09 exposes the existing prefix approval redisplay via slash too.
-    assert!(normal.contains(&"approval"));
-    assert!(normal.contains(&"stop"));
+    // These Rust commands extend the historical Python inventory.
+    let rust_commands = ["approval", "stop", "model"];
+    for commands in [&normal, &qa] {
+        for extension in rust_commands {
+            assert_eq!(
+                commands.iter().filter(|&&name| name == extension).count(),
+                1
+            );
+        }
+    }
     assert_eq!(
         normal
             .iter()
             .copied()
-            .filter(|name| !matches!(*name, "approval" | "stop"))
+            .filter(|name| !rust_commands.contains(name))
             .collect::<Vec<_>>(),
         expected
     );
@@ -52,12 +59,10 @@ fn dc1_slash_inventory_preserves_supported_python_commands_but_excludes_ipc() {
         .filter(|command| command.name != "ask_ipc")
         .map(|command| command.name.as_str())
         .collect::<Vec<_>>();
-    assert!(qa.contains(&"approval"));
-    assert!(qa.contains(&"stop"));
     assert_eq!(
         qa.iter()
             .copied()
-            .filter(|name| !matches!(*name, "approval" | "stop"))
+            .filter(|name| !rust_commands.contains(name))
             .collect::<Vec<_>>(),
         expected_qa
     );

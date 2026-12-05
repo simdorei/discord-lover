@@ -199,8 +199,23 @@ where
         tokio::time::interval_at(tokio::time::Instant::now() + ping_every, ping_every);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_inbound_at = tokio::time::Instant::now();
+    let renewal_seconds = dispatcher
+        .persistent_project
+        .as_ref()
+        .map_or(300, |p| p.ttl_seconds / 3);
+    let mut project_renewal =
+        tokio::time::interval(std::time::Duration::from_secs(renewal_seconds));
+    project_renewal.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            _ = project_renewal.tick(), if dispatcher.persistent_project.is_some() => {
+                let project = dispatcher.persistent_project.as_ref().expect("configured project");
+                let expires_at = chrono::Utc::now() + chrono::TimeDelta::seconds(i64::try_from(project.ttl_seconds).expect("bounded TTL"));
+                send_json(socket, &BridgeInboundMessage::ProjectUpsert {
+                    project_scope: project.scope.clone(), binding_id: project.binding_id.clone(),
+                    thread_id: project.scope.clone(), project_name: project.name.clone(), expires_at,
+                }).await?;
+            }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     return Ok(());
@@ -239,7 +254,11 @@ where
                             GatewayInboundMessage::HelloAck { .. } => {
                                 return Err(BridgeError::DuplicateHello);
                             }
-                            GatewayInboundMessage::ProjectAck { .. } => {}
+                            GatewayInboundMessage::ProjectAck { project_scope, binding_id } => {
+                                if dispatcher.persistent_project.as_ref().is_some_and(|p| p.scope == project_scope && p.binding_id == binding_id) {
+                                    eprintln!("remote_mcp_project_ready scope={project_scope} generation={generation}");
+                                }
+                            }
                             GatewayInboundMessage::Command(command) => {
                                 submit_command(
                                     socket,

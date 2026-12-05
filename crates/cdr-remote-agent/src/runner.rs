@@ -48,7 +48,12 @@ impl ManagedRemoteAgent {
         handoff: RestartHandoffRuntime,
         control: RemoteAgentControl,
     ) -> Result<Self, RemoteAgentRunError> {
-        let dispatcher = Arc::new(LocalProjectDispatcher::new());
+        let dispatcher = Arc::new(
+            LocalProjectDispatcher::new()
+                .with_persistent_project(config.persistent_project.clone())
+                .await
+                .map_err(RestartHandoffLifecycleError::from)?,
+        );
         let restored = handoff.restore(&dispatcher, &config, Utc::now()).await?;
         if restored > 0 {
             eprintln!("remote_mcp_restart_handoff_restored projects={restored}");
@@ -96,7 +101,16 @@ pub async fn run_remote_agent_with_status(
     shutdown: watch::Receiver<bool>,
     status: RemoteAgentStatus,
 ) {
-    let dispatcher = Arc::new(LocalProjectDispatcher::new());
+    let dispatcher = match LocalProjectDispatcher::new()
+        .with_persistent_project(config.persistent_project.clone())
+        .await
+    {
+        Ok(dispatcher) => Arc::new(dispatcher),
+        Err(error) => {
+            eprintln!("remote_mcp_configured_project_failed: {error}");
+            return;
+        }
+    };
     run_loop(&config, shutdown, &status, dispatcher).await;
 }
 

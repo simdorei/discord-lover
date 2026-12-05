@@ -31,6 +31,22 @@ fn inert_executable(directory: &Path) -> PathBuf {
     path
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn discovers_chatgpt_cli_in_user_applications_and_preserves_explicit_selection() {
+    let fixture = Fixture::new();
+    let bundled =
+        inert_executable(&fixture.home.join(
+            "Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS",
+        ));
+    let mut environment = fixture.environment();
+    let inputs = fixture.discover(&environment).unwrap();
+    assert!(inputs.local_app_candidates.contains(&bundled));
+    environment.insert("CODEX_EXE".into(), text(&fixture.executable));
+    let paths = cdr_runtime::runtime_paths::RuntimePaths::resolve(&environment, &inputs).unwrap();
+    assert_eq!(paths.codex_exe, fixture.executable);
+}
+
 impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
@@ -256,14 +272,20 @@ fn unix_discovery_remains_case_sensitive() {
 }
 
 #[test]
-fn admin_discovery_obeys_platform_path_key_case() {
+fn admin_discovery_obeys_platform_path_key_case_with_installed_app_fallback() {
     let fixture = Fixture::new();
     for key in ["PATH", "Path", "path"] {
         let mut environment = fixture.environment();
         let path = environment.remove("PATH").unwrap();
         environment.insert(key.into(), path);
+        let inputs = fixture.discover(&environment).unwrap();
+        assert_eq!(
+            !inputs.path_candidates.is_empty(),
+            cfg!(windows) || key == "PATH"
+        );
         let output = fixture.admin(&environment);
-        let expected_success = cfg!(windows) || key == "PATH";
+        let expected_success =
+            cfg!(windows) || key == "PATH" || !inputs.local_app_candidates.is_empty();
         assert_eq!(
             output.status.success(),
             expected_success,
@@ -271,10 +293,12 @@ fn admin_discovery_obeys_platform_path_key_case() {
             String::from_utf8_lossy(&output.stderr)
         );
         if expected_success {
-            assert_eq!(
-                String::from_utf8(output.stdout).unwrap().trim(),
-                text(&fixture.executable)
-            );
+            let selected = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+            if inputs.local_app_candidates.is_empty() {
+                assert_eq!(selected, fixture.executable);
+            } else {
+                assert!(inputs.local_app_candidates.contains(&selected));
+            }
         } else {
             assert!(String::from_utf8_lossy(&output.stderr).contains("no usable Codex executable"));
         }
@@ -326,7 +350,13 @@ fn admin_discovery_still_rejects_missing_executable() {
     let fixture = Fixture::new();
     let mut environment = fixture.environment();
     environment.insert("PATH".into(), text(&fixture.root.path().join("missing")));
+    environment.insert(
+        "CODEX_EXE".into(),
+        text(&fixture.root.path().join("missing/codex")),
+    );
     let output = fixture.admin(&environment);
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("no usable Codex executable"));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("configured CODEX_EXE does not exist")
+    );
 }

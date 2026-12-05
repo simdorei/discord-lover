@@ -29,10 +29,12 @@ pub enum RuntimeInstanceError {
 pub struct RuntimeInstanceGuard {
     lock_path: PathBuf,
     _filesystem_lock: fs::File,
+    #[cfg(target_os = "macos")]
+    _remote_lock: fs::File,
     #[cfg(windows)]
     _native: cdr_windows_native::SingleInstance,
     #[cfg(unix)]
-    _socket: std::os::unix::net::UnixListener,
+    socket: Option<std::os::unix::net::UnixListener>,
     #[cfg(unix)]
     socket_path: PathBuf,
 }
@@ -42,16 +44,11 @@ impl RuntimeInstanceGuard {
         fs::create_dir_all(root).map_err(|source| io_error(root, source))?;
         // File locks cover other Windows sessions and canonical path aliases too.
         let exclusive_path = root.join(".codex_discord_rust.exclusive.lock");
-        let filesystem_lock = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&exclusive_path)
-            .map_err(|source| io_error(&exclusive_path, source))?;
-        filesystem_lock
-            .try_lock()
-            .map_err(|_| RuntimeInstanceError::AlreadyRunning)?;
+        let filesystem_lock = acquire_file_lock(&exclusive_path)?;
+        // The Mac version of Codex Discord Remote uses this inode. Both runtimes
+        // must agree on ownership during a switch using the same state directory.
+        #[cfg(target_os = "macos")]
+        let remote_lock = acquire_file_lock(&root.join(".codex_discord_rust.instance.lock"))?;
         let lock_path = root.join(LOCK_NAME);
         #[cfg(windows)]
         let native = acquire_windows(root)?;
@@ -85,10 +82,12 @@ impl RuntimeInstanceGuard {
         Ok(Self {
             lock_path,
             _filesystem_lock: filesystem_lock,
+            #[cfg(target_os = "macos")]
+            _remote_lock: remote_lock,
             #[cfg(windows)]
             _native: native,
             #[cfg(unix)]
-            _socket: socket,
+            socket,
             #[cfg(unix)]
             socket_path,
         })
@@ -108,7 +107,8 @@ impl Drop for RuntimeInstanceGuard {
             eprintln!("runtime_lock_cleanup_failed: {error}");
         }
         #[cfg(unix)]
-        if let Err(error) = fs::remove_file(&self.socket_path)
+        if self.socket.is_some()
+            && let Err(error) = fs::remove_file(&self.socket_path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
             eprintln!("runtime_socket_cleanup_failed: {error}");
@@ -165,17 +165,45 @@ fn windows_mutex_name(root: &Path) -> String {
     format!("Local\\CodexDiscordBot_{}", &hex::encode(digest)[..16])
 }
 
+fn acquire_file_lock(path: &Path) -> Result<fs::File, RuntimeInstanceError> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(path)
+        .map_err(|source| io_error(path, source))?;
+    file.try_lock().map_err(|error| match error {
+        fs::TryLockError::WouldBlock => RuntimeInstanceError::AlreadyRunning,
+        fs::TryLockError::Error(source) => io_error(path, source),
+    })?;
+    Ok(file)
+}
+
 #[cfg(unix)]
-fn acquire_unix(path: &Path) -> Result<std::os::unix::net::UnixListener, RuntimeInstanceError> {
+fn acquire_unix(
+    path: &Path,
+) -> Result<Option<std::os::unix::net::UnixListener>, RuntimeInstanceError> {
     use std::os::unix::net::{UnixListener, UnixStream};
 
+    // Keep the socket for older runtimes wherever its pathname can be bound.
+    // Longer Mac paths are already protected by the file lock.
+    #[cfg(target_os = "macos")]
+    if std::os::unix::net::SocketAddr::from_pathname(path).is_err() {
+        return Ok(None);
+    }
     if path.exists() {
         if UnixStream::connect(path).is_ok() {
             return Err(RuntimeInstanceError::AlreadyRunning);
         }
         fs::remove_file(path).map_err(|source| io_error(path, source))?;
     }
-    UnixListener::bind(path).map_err(|source| io_error(path, source))
+    UnixListener::bind(path)
+        .map(Some)
+        .map_err(|source| io_error(path, source))
 }
 
 fn write_marker(path: &Path, text: &str) -> Result<(), RuntimeInstanceError> {
