@@ -175,6 +175,7 @@ mod tests {
             model: None,
             thought_level: None,
             auto_approve: false,
+            workspace_mcp: None,
         };
         let saved = first.save(0, Some(config), Some(false)).unwrap();
         assert_eq!(saved.revision, 1);

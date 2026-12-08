@@ -89,6 +89,7 @@ fn settings(root: &std::path::Path, enabled: bool) -> Settings {
             model: None,
             thought_level: None,
             auto_approve: false,
+            workspace_mcp: None,
         },
     }
 }

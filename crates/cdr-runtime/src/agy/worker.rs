@@ -484,11 +484,22 @@ async fn turns(
         let persisted = AtomicBool::new(false);
         let flag = &persisted;
         let database = service.store.clone();
+        let servers = if let Some(mcp) = &config.workspace_mcp
+            && mcp.projects.contains(&session.project)
+        {
+            let key = database
+                .call(move |store| store.workspace_key(target))
+                .await?;
+            vec![mcp.server(&key)]
+        } else {
+            Vec::new()
+        };
         let run = runner::execute(
             &config,
             &prompt,
             session.conversation.as_deref(),
             &session.cwd,
+            &servers,
             job.stop.clone(),
             &service.processes,
             move |id| {

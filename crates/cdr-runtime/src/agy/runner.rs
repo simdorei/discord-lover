@@ -57,6 +57,8 @@ pub(super) struct Acp {
     applied: Mutex<HashMap<String, Settings>>,
     /// Workspaces granted by `--add-dir` when this server was launched.
     dirs: HashSet<PathBuf>,
+    workspace_policy: Option<super::workspace_mcp::WorkspaceMcp>,
+    idle: tokio::sync::Notify,
     closed: AtomicBool,
     /// Turns holding a [`TurnGuard`]: counted from `connect`, so a turn still
     /// opening its session keeps the server from being relaunched or retired.
@@ -80,7 +82,9 @@ impl std::ops::Deref for TurnGuard {
 }
 impl Drop for TurnGuard {
     fn drop(&mut self) {
-        self.0.active_turns.fetch_sub(1, Ordering::AcqRel);
+        if self.0.active_turns.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.idle.notify_one();
+        }
     }
 }
 
@@ -256,7 +260,18 @@ async fn connect(
     stop: &mut watch::Receiver<bool>,
 ) -> Result<TurnGuard> {
     let mut slot = processes.acp.lock().await;
+    if let Some(old) = slot.as_ref()
+        && old.workspace_policy != config.workspace_mcp
+    {
+        while old.active_turns.load(Ordering::Acquire) > 0 {
+            tokio::select! {
+                _ = stop.changed() => return Err(AgyError::Stopped),
+                () = old.idle.notified() => {}
+            }
+        }
+    }
     if let Some(acp) = slot.as_ref()
+        && acp.workspace_policy == config.workspace_mcp
         && !acp.closed.load(Ordering::Acquire)
         && matches!(processes.try_wait(ACP_KEY), Ok(None))
         && (acp.dirs.contains(cwd) || acp.active_turns.load(Ordering::Acquire) > 0)
@@ -284,6 +299,8 @@ async fn connect(
         loaded: Mutex::default(),
         applied: Mutex::default(),
         dirs: config.projects.iter().map(|p| p.cwd.clone()).collect(),
+        workspace_policy: config.workspace_mcp.clone(),
+        idle: tokio::sync::Notify::new(),
         closed: AtomicBool::new(false),
         active_turns: AtomicUsize::new(0),
     });
@@ -313,7 +330,18 @@ async fn connect(
         ) => Some(initialized),
     };
     match initialized {
-        Some(Ok(Ok(result))) if result.get("protocolVersion") == Some(&json!(1)) => {}
+        Some(Ok(Ok(result))) if result.get("protocolVersion") == Some(&json!(1)) => {
+            if config.workspace_mcp.is_some()
+                && result.pointer("/agentCapabilities/mcpCapabilities/http")
+                    != Some(&Value::Bool(true))
+            {
+                acp.close();
+                processes.cleanup(ACP_KEY).await?;
+                return Err(AgyError::Protocol(
+                    "This AGY version did not advertise HTTP MCP support".into(),
+                ));
+            }
+        }
         failure => {
             acp.close();
             processes.cleanup(ACP_KEY).await?;
@@ -333,13 +361,14 @@ async fn open_session(
     config: &AgyConfig,
     conversation: Option<&str>,
     cwd: &str,
+    servers: &[Value],
 ) -> Result<String> {
     let session = match conversation {
         Some(id) if lock(&acp.loaded)?.contains(id) => id.to_owned(),
         Some(id) => {
             acp.call(
                 "session/resume",
-                json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
+                json!({"sessionId":id,"cwd":cwd,"mcpServers":servers}),
             )
             .await?;
             // A resumed session's server-side settings are unknown.
@@ -347,7 +376,7 @@ async fn open_session(
             id.to_owned()
         }
         None => acp
-            .call("session/new", json!({"cwd":cwd,"mcpServers":[]}))
+            .call("session/new", json!({"cwd":cwd,"mcpServers":servers}))
             .await?
             .get("sessionId")
             .and_then(Value::as_str)
@@ -517,6 +546,7 @@ pub(super) async fn execute<Fut: Future<Output = Result<()>> + Send>(
     prompt: &str,
     conversation: Option<&str>,
     cwd: &Path,
+    servers: &[Value],
     mut stop: watch::Receiver<bool>,
     processes: &Processes,
     mut persist: impl FnMut(String) -> Fut + Send,
@@ -532,7 +562,7 @@ pub(super) async fn execute<Fut: Future<Output = Result<()>> + Send>(
     let session = tokio::select! {
         biased;
         _ = stop.changed() => return Err(AgyError::Stopped),
-        session = open_session(&acp, config, conversation, &cwd) => session?,
+        session = open_session(&acp, config, conversation, &cwd, servers) => session?,
     };
     // The identity is durable before any prompt can create unrecoverable work.
     persist(session.clone()).await?;

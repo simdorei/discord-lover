@@ -164,6 +164,7 @@ pub(in crate::agy) async fn fixture() -> Fixture {
         model: None,
         thought_level: None,
         auto_approve: false,
+        workspace_mcp: None,
     };
     let policy = Arc::new(
         RuntimeConfig::from_map(
