@@ -151,16 +151,20 @@ async fn all_http_slots_stalled_still_allow_b_local_completion_and_later_deliver
     let remote = http::start(42..46, []).await;
     let rig = Rig::new(&temp, &remote.address, "action").await;
     let (events, receiver) = broadcast::channel(512);
-    let running = rig.run(receiver);
     for channel in 42..46 {
         let id = format!("a-{channel}");
         rig.seed(&id, channel, &id, &id);
         events.send(rig.failed(&id, &id)).unwrap();
     }
+    // Start the worker only after the mirror DB and all four A seeds exist.
+    let running = rig.run(receiver);
+    eprintln!("completion lane: setup complete, waiting for four held HTTP posts");
     wait_for(|| remote.posts.lock().unwrap().len() == 4).await;
+    eprintln!("completion lane: HTTP slots held, injecting B local completion");
     rig.seed("b", 46, "b", "turn-b");
     events.send(rig.failed("b", "turn-b")).unwrap();
     wait_for(|| rig.stored("b", "turn-b")).await;
+    eprintln!("completion lane: B completed locally, releasing HTTP slots");
     assert!(
         queue::list_filtered(rig.queue.db_path(), Some("b"), None)
             .unwrap()
