@@ -206,6 +206,31 @@ impl ServerRequestState {
         !self.pending.is_empty() || !self.claimed.is_empty() || !self.deferred.is_empty()
     }
 
+    /// An exact terminal event expires unanswered prompts without submitting a reply.
+    /// Keep claimed writes: their in-flight/indeterminate outcome still needs settlement.
+    pub(super) fn retire_pending_turn(&mut self, thread: &str, turn: &str) {
+        let keep = |request: &ServerRequest| {
+            !matches_thread(request, Some(thread))
+                || request
+                    .params
+                    .get("turnId")
+                    .and_then(serde_json::Value::as_str)
+                    != Some(turn)
+        };
+        self.pending.retain(|_, request| keep(request));
+        self.deferred.retain(|_, request| keep(request));
+        let (pending, claimed, deferred) = (&self.pending, &self.claimed, &self.deferred);
+        self.order.retain(|key| {
+            claimed.contains_key(key)
+                || pending
+                    .get(&key.id)
+                    .is_some_and(|request| request.occurrence == key.occurrence)
+                || deferred
+                    .get(&key.id)
+                    .is_some_and(|request| request.occurrence == key.occurrence)
+        });
+    }
+
     pub(super) fn settle_dead_generation_after_exact_match(&mut self) {
         self.order.clear();
         self.pending.clear();

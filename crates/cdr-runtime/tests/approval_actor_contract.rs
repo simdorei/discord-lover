@@ -103,7 +103,7 @@ async fn bound_approval_checks_original_actor_room_turn_and_confirmation_identit
                 result.is_err(),
                 "another actor/room or ended turn answered the original request"
             );
-            assert_eq!(pending, after);
+            assert_eq!(after, if expired { Vec::new() } else { pending });
         }
         server.close().await.unwrap();
         assert_response_count(&log, allowed);

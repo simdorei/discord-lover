@@ -11,6 +11,8 @@ mod idle_observation;
 mod observation_window;
 mod server_requests;
 mod settings;
+#[cfg(test)]
+mod terminal_requests_tests;
 
 use server_requests::ServerRequestState;
 pub(crate) use server_requests::{ServerRequestRecordError, ServerRequestRecordOutcome};
@@ -93,6 +95,21 @@ impl RuntimeState {
             && self.active_turns.get(&thread_id) == Some(&turn_id)
         {
             self.active_turns.remove(&thread_id);
+        }
+        if notification.method == "turn/completed"
+            && matches!(
+                notification.params["turn"]["status"].as_str(),
+                Some("completed" | "interrupted" | "failed")
+            )
+            && let (Some(thread_id), Some(turn_id)) = (
+                extract_thread_id(&notification.params),
+                notification.params["turn"]["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty() && id.trim() == *id),
+            )
+        {
+            self.server_requests
+                .retire_pending_turn(&thread_id, turn_id);
         }
         self.notifications.push_back(notification);
         if self.notifications.len() > MAX_NOTIFICATIONS {
