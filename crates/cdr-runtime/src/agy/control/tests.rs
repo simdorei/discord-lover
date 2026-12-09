@@ -25,6 +25,67 @@ fn fixture_config(root: &Path, name: &str) -> AgyConfig {
 }
 
 #[tokio::test]
+async fn control_publication_does_not_compete_with_initial_activation() {
+    use crate::agy::{lifecycle::Phase, manager::tests::routing_handle, ownership::AgyOwnership};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let ownership = AgyOwnership::for_root(&root, 1);
+    let worker = ownership.worker().unwrap();
+    let (manager, status, _failures) = routing_handle(None, ownership, Phase::Off);
+    let (stop, shutdown) = watch::channel(false);
+    let mut serving = Box::pin(serve(manager, root.clone(), shutdown));
+    assert!(futures_util::poll!(&mut serving).is_pending());
+    // A FIFO fence completes any marker write queued by the first server poll.
+    worker.call(|| Ok(())).await.unwrap();
+    assert!(
+        !root.join(MARKER).exists(),
+        "control marker I/O competed with the manager's initial quiescence check"
+    );
+    let mut initialized = status.borrow().clone();
+    initialized.phase = Phase::Checking;
+    initialized.sequence = 1;
+    status.send_replace(initialized);
+    let running = tokio::spawn(serving);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !root.join(MARKER).exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        client(&root, Operation::Status).await.unwrap().status.phase,
+        Phase::Checking
+    );
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), running)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_during_initialization_does_not_publish_control_marker() {
+    use crate::agy::{lifecycle::Phase, manager::tests::routing_handle, ownership::AgyOwnership};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let ownership = AgyOwnership::for_root(&root, 1);
+    let (manager, _status, _failures) = routing_handle(None, ownership, Phase::Off);
+    let (stop, shutdown) = watch::channel(false);
+    let mut serving = Box::pin(serve(manager, root.clone(), shutdown));
+    assert!(futures_util::poll!(&mut serving).is_pending());
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), serving)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!root.join(MARKER).exists());
+}
+
+#[tokio::test]
 #[ignore = "isolated subprocess fixture, launched by forged_pid_is_rejected_before_payload"]
 async fn forged_pipe_child() {
     let Some(root) = std::env::var_os("CDR_AGY_FAKE_PIPE_ROOT") else {

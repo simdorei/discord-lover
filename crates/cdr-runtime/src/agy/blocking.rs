@@ -102,12 +102,14 @@ impl BlockingWorker {
         let progress = Arc::clone(&self.progress);
         self.sender
             .try_send(Box::new(move || {
-                let _ticket = ticket;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
                     .unwrap_or_else(|_| {
                         progress.uncertain.store(true, Ordering::Release);
                         Err(AgyError::Invalid("AGY storage task panicked".into()))
                     });
+                // The waiter may immediately check quiescence to start AGY.
+                // Retire this completed operation before waking that waiter.
+                drop(ticket);
                 // A lost receiver never rolls back or repeats this operation.
                 let _ = sender.send(result);
             }))
@@ -131,6 +133,52 @@ impl BlockingWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct CompletionWake {
+        progress: Arc<Progress>,
+        observed: std::sync::mpsc::Sender<usize>,
+    }
+
+    impl std::task::Wake for CompletionWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            let _ = self
+                .observed
+                .send(self.progress.outstanding.load(Ordering::Acquire));
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_storage_is_idle_before_its_waiter_is_woken() {
+        use std::{future::Future, task::Context};
+
+        let worker = BlockingWorker::start().unwrap();
+        let (release, held) = std::sync::mpsc::channel();
+        let (observed, observation) = std::sync::mpsc::channel();
+        let waker = std::task::Waker::from(Arc::new(CompletionWake {
+            progress: Arc::clone(&worker.progress),
+            observed,
+        }));
+        let mut call = Box::pin(worker.call(move || {
+            held.recv().unwrap();
+            Ok(42)
+        }));
+        assert!(
+            call.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        assert!(!worker.idle());
+        release.send(()).unwrap();
+        // Observe inside the actual wake callback, before the sender continues.
+        let outstanding = observation.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(call.await.unwrap(), 42);
+        assert_eq!(outstanding, 0, "a completed call still blocks activation");
+    }
+
     #[tokio::test]
     async fn late_commit_is_not_replayed_or_replaced_and_does_not_block_async_work() {
         let worker = BlockingWorker::start().unwrap();

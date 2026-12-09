@@ -203,6 +203,44 @@ struct HeldProbe {
     verified: bool,
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn enabled_startup_with_local_control_reaches_ready_without_recheck() {
+    use crate::agy::control::{Control, Operation, client};
+
+    let temp = tempfile::tempdir().unwrap();
+    let r = resources(temp.path());
+    settings(temp.path(), true).write(&r.settings_path).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (stop, shutdown) = watch::channel(false);
+    let managed = AgyManager::start_with_probe(
+        r,
+        shutdown.clone(),
+        Arc::new(HeldProbe {
+            calls: Arc::clone(&calls),
+            release: Arc::new(tokio::sync::Semaphore::new(1)),
+            verified: true,
+        }),
+    )
+    .await;
+    let control = Control::start(Arc::clone(&managed.handle), temp.path().into(), shutdown);
+    until(&managed.handle, Phase::Ready).await;
+    let status = client(temp.path(), Operation::Status).await.unwrap().status;
+    assert_eq!(status.phase, Phase::Ready);
+    assert_eq!(status.generation, 1);
+    assert_eq!(status.config_revision, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    stop.send(true).unwrap();
+    control
+        .join(tokio::time::Instant::now() + Duration::from_secs(3))
+        .await
+        .unwrap();
+    managed
+        .join(tokio::time::Instant::now() + Duration::from_secs(3))
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn delayed_create_after_off_retains_receipt_without_ready_or_more_creation() {
     let temp = tempfile::tempdir().unwrap();
