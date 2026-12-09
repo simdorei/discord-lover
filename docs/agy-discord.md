@@ -46,3 +46,9 @@ Off는 새 접수를 막고 이미 접수한 작업을 기다린다. 즉시 중�
 계획 기준과 최신 검사 결과는 [구현 기록](agy-implementation-progress.md)에 남긴다. 로컬 검사는 임시 DB·가짜 Discord·소유한 출력용 프로세스·Windows 로컬 pipe를 사용한다. 실제 AGY 서비스에 접속하지 않는다.
 
 통합 브랜치는 `feat/latest-cdr-persistent-acp-20261127`, 기준 커밋은 최신 운영 베이스인 `d3b2b30`이다. 운영 `target/release/cdr-runtime.exe`를 즉시 덮어쓰거나 기존 봇을 자동 재시작하지 않으며, 실제 배포 전에는 기존 AGY 봇의 중복 응답 방지 및 세션 이관 여부를 확인해야 한다.
+
+## 일반 프로젝트에 VPS MCP 연결
+
+AGY 설정의 기존 `config` 안에 `"workspace_mcp": {"url": "https://your-vps.example/mcp", "projects": ["approved-project"]}`를 추가할 수 있다. 이름은 이 설정에 등록한 프로젝트와 일치해야 한다. HTTP MCP를 지원하는 AGY 버전에서 사용한다. 활성화한 프로젝트의 각 Discord 스레드에 고유한 키를 만들고, 세션 생성과 재개 시 같은 키를 쓴다. 일반 프로젝트의 파일과 도구 결과는 VPS와 AGY를 통해 전달된다. 민감한 문서는 전용 로컬 작업실에서 처리한다.
+
+VPS 쪽에서는 AGY 전용 OAuth 앱 ID와 허용할 PC·프로젝트를 지정한다. AGY가 서버에 OAuth 로그인한 뒤 가짜 파일을 읽어 실제 브리지 호출을 확인한다. Mac 검증에서는 AGY 1.5.25와 미리 승인한 테스트 토큰으로 파일 읽기와 Git 상태 조회가 성공했다.

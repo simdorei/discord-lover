@@ -825,3 +825,23 @@ async fn projects_bound_in_sqlite_survive_a_failed_settings_save_on_restart() {
         "recovery reuses the saved room"
     );
 }
+
+#[test]
+fn workspace_keys_are_distinct_and_survive_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("agy.sqlite");
+    let store = store::Store::open(&db, 7).unwrap();
+    store.create_session(100, "demo", temp.path()).unwrap();
+    store.create_session(200, "demo", temp.path()).unwrap();
+    let first = store.workspace_key(100).unwrap();
+    assert_eq!(first.len(), 32);
+    assert_ne!(first, store.workspace_key(200).unwrap());
+    drop(store);
+    assert_eq!(
+        first,
+        store::Store::open(&db, 7)
+            .unwrap()
+            .workspace_key(100)
+            .unwrap()
+    );
+}

@@ -21,6 +21,7 @@ fn fixture_config(root: &Path, name: &str) -> AgyConfig {
         model: None,
         thought_level: None,
         auto_approve: false,
+        workspace_mcp: None,
     }
 }
 
@@ -212,6 +213,7 @@ async fn real_windows_pipe_identity_replay_oversize_disconnect_and_runtime_chang
             model: None,
             thought_level: None,
             auto_approve: false,
+            workspace_mcp: None,
         },
     };
     client(

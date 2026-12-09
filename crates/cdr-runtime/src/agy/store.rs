@@ -46,6 +46,11 @@ impl Store {
             ),
             (
                 "sessions",
+                "workspace_key",
+                "ALTER TABLE sessions ADD COLUMN workspace_key TEXT",
+            ),
+            (
+                "sessions",
                 "archived",
                 "ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
             ),
@@ -232,6 +237,15 @@ impl Store {
             params![channel.to_string(), project, cwd.to_string_lossy().as_ref()],
         )?;
         Ok(())
+    }
+
+    /// Allocate a host-side key once per Discord thread, including across ACP restarts.
+    pub(super) fn workspace_key(&self, channel: u64) -> Result<String> {
+        let key = uuid::Uuid::new_v4().simple().to_string();
+        Ok(self.db()?.query_row(
+            "UPDATE sessions SET workspace_key=COALESCE(workspace_key,?1) WHERE channel=?2 AND blocked=0 AND archived=0 RETURNING workspace_key",
+            params![key, channel.to_string()], |row| row.get(0),
+        )?)
     }
 
     pub fn save_conversation(&self, channel: u64, conversation: &str) -> Result<()> {

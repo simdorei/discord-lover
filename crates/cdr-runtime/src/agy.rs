@@ -34,6 +34,7 @@ pub mod store;
 mod telemetry;
 mod transport;
 mod worker;
+pub mod workspace_mcp;
 
 use config::AgyConfig;
 use database::Database;
