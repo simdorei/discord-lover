@@ -66,7 +66,11 @@ impl Install {
         }
         for file in fs::read_dir(repo().join("scripts")).unwrap() {
             let file = file.unwrap();
-            if file.path().extension().is_some_and(|e| e == "ps1") {
+            if file
+                .path()
+                .extension()
+                .is_some_and(|e| e == "ps1" || e == "psm1")
+            {
                 fs::copy(file.path(), root.join("scripts").join(file.file_name())).unwrap();
             }
         }
