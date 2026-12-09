@@ -2,7 +2,7 @@ use super::*;
 use crate::agy::{
     lifecycle::Phase,
     manager::tests::routing_handle,
-    tests::support::{fixture, message},
+    tests::support::{fixture, fixture_preloaded_routing_snapshot, message},
 };
 use cdr_discord::gateway::ingress::{GatewayIngress, GatewayIngressConfig};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -171,7 +171,7 @@ fn stats(values: &[f64]) -> (f64, f64) {
     reason = "one cohesive lifecycle or contract scenario preserves ordering visibly"
 )]
 async fn measure(mode: &str, run: usize) -> Measurement {
-    let mut fixture = fixture().await;
+    let mut fixture = fixture_preloaded_routing_snapshot().await;
     let calls = Arc::new(AtomicUsize::new(0));
     let until = Instant::now() + Duration::from_secs(5);
     let held: Arc<dyn Messenger> = Arc::new(HeldMessages {
@@ -374,15 +374,25 @@ async fn agy_gateway_route_performance_contract_five_interleaved_runs() {
             ["faulted", "ready", "off"]
         } {
             let measured = measure(mode, run).await;
-            for (value, base) in [
-                (measured.admit_p95, baseline.admit_p95),
-                (measured.ack_p95, baseline.ack_p95),
-                (measured.stop_p95, baseline.stop_p95),
-                (measured.first_p95, baseline.first_p95),
+            for (index, metric, value, base) in [
+                (0usize, "admit", measured.admit_p95, baseline.admit_p95),
+                (1usize, "ack", measured.ack_p95, baseline.ack_p95),
+                (2usize, "stop", measured.stop_p95, baseline.stop_p95),
+                (3usize, "first", measured.first_p95, baseline.first_p95),
             ] {
                 assert!(
                     value - base <= 5.0_f64.max(base * 0.05),
-                    "{mode} run {run}: p95 {value} baseline {base}"
+                    "{mode} run {run}: p95 {value} baseline {base}; metric {metric}; measured samples {:?}; baseline samples {:?}",
+                    measured
+                        .samples
+                        .iter()
+                        .filter(|(_, kind, _)| *kind == index)
+                        .collect::<Vec<_>>(),
+                    baseline
+                        .samples
+                        .iter()
+                        .filter(|(_, kind, _)| *kind == index)
+                        .collect::<Vec<_>>()
                 );
             }
             assert!(measured.agy_sends > 0);
