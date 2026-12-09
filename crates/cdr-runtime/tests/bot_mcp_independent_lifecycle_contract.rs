@@ -181,13 +181,12 @@ impl DiscordRuntimeDouble {
                     } else if first_line.contains("/__test/inject_help") {
                         let before = help_req.load(Ordering::SeqCst);
                         let reply_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-                        let mut last_send = None::<tokio::time::Instant>;
+                        // One probe represents one user command: latch after a single successful enqueue.
+                        let mut injected = false;
                         while help_req.load(Ordering::SeqCst) <= before
                             && tokio::time::Instant::now() < reply_deadline
                         {
-                            if ready_req.load(Ordering::SeqCst)
-                                && last_send.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
-                            {
+                            if ready_req.load(Ordering::SeqCst) && !injected {
                                 let seq = seq_req.fetch_add(1, Ordering::SeqCst);
                                 let msg_id = 2000 + seq;
                                 let event = format!(
@@ -196,7 +195,7 @@ impl DiscordRuntimeDouble {
                                 if let Some(tx) = inject_req.lock().await.as_ref()
                                     && tx.send(event).is_ok()
                                 {
-                                    last_send = Some(tokio::time::Instant::now());
+                                    injected = true;
                                 }
                             }
                             tokio::time::sleep(Duration::from_millis(25)).await;
