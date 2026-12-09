@@ -2,6 +2,11 @@ name: Windows contract
 
 on:
   workflow_dispatch:
+    inputs:
+      base_sha:
+        description: Full immutable comparison-base commit SHA (40 hexadecimal characters)
+        required: true
+        type: string
 
 jobs:
   windows-contract:
@@ -51,11 +56,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify packaged plugin cachebuster
         if: >-
+          github.event_name == 'workflow_dispatch' ||
           github.event_name == 'pull_request' ||
-          github.event.before != '0000000000000000000000000000000000000000'
+          (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000')
         env:
-          PLUGIN_VERSION_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
+          PLUGIN_VERSION_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before || inputs.base_sha }}
         run: |
+          if ($env:PLUGIN_VERSION_BASE_REF -notmatch '\A[0-9a-fA-F]{40}\z') {
+            throw 'PLUGIN_VERSION_BASE_REF must be a nonempty 40-character hexadecimal commit SHA'
+          }
           ./target/debug/cdr-pro-helper.exe verify-cachebuster --repo-root .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify native Pro and installation contracts
