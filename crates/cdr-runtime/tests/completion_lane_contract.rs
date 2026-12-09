@@ -159,7 +159,44 @@ async fn all_http_slots_stalled_still_allow_b_local_completion_and_later_deliver
     // Start the worker only after the mirror DB and all four A seeds exist.
     let running = rig.run(receiver);
     eprintln!("completion lane: setup complete, waiting for four held HTTP posts");
-    wait_for(|| remote.posts.lock().unwrap().len() == 4).await;
+    // Worker bootstrap (SQLite, dispatch) is separate from the B 5s contract, so the
+    // first POST gets a wider budget; the four distinct channels are still required.
+    let setup_started = std::time::Instant::now();
+    let mut logged_channels: Vec<u64> = Vec::new();
+    let mut observe_posts = || -> usize {
+        let channels: Vec<u64> = remote
+            .posts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| p.channel)
+            .collect();
+        let observed = channels.len();
+        assert!(
+            observed <= 4,
+            "more than four HTTP posts arrived: {channels:?}"
+        );
+        for (index, channel) in channels.iter().enumerate() {
+            assert!(
+                (42..46).contains(channel),
+                "unexpected HTTP channel {channel}"
+            );
+            assert!(
+                !channels[..index].contains(channel),
+                "duplicate HTTP channel {channel}"
+            );
+        }
+        if channels != logged_channels {
+            eprintln!(
+                "completion lane: {}ms elapsed, observed channels {channels:?}",
+                setup_started.elapsed().as_millis()
+            );
+            logged_channels = channels;
+        }
+        observed
+    };
+    fixture::wait_for_with_budget(Duration::from_secs(10), || observe_posts() > 0).await;
+    wait_for(|| observe_posts() == 4).await;
     eprintln!("completion lane: HTTP slots held, injecting B local completion");
     rig.seed("b", 46, "b", "turn-b");
     events.send(rig.failed("b", "turn-b")).unwrap();
