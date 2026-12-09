@@ -59,8 +59,14 @@ async fn incremental_cold_recovery_preserves_uncertain_starting_across_generatio
         let started = std::time::Instant::now();
         let mut milestones = [false; 4];
         events.send(cold.failed(&b, &b)).unwrap();
-        wait_for(|| cold_recovery_ready(&cold, &remote, &b, restart, started, &mut milestones))
-            .await;
+        wait_for(|| {
+            cold_recovery_ready(&cold, &remote, &b, restart, started, &mut milestones, false)
+        })
+        .await;
+        wait_for(|| {
+            cold_recovery_ready(&cold, &remote, &b, restart, started, &mut milestones, true)
+        })
+        .await;
         for (target, generation) in [("cold-current", 1), ("cold-old", 37)] {
             let jobs = queue::list_filtered(cold.queue.db_path(), Some(target), None).unwrap();
             assert_eq!(jobs.len(), 1);
@@ -94,6 +100,7 @@ fn cold_recovery_ready(
     restart: usize,
     started: std::time::Instant,
     milestones: &mut [bool; 4],
+    require_delivery: bool,
 ) -> bool {
     let stored = rig.stored(job, job);
     let states = [
@@ -121,7 +128,11 @@ fn cold_recovery_ready(
             milestones[index] = true;
         }
     }
-    states[..3].iter().all(|ready| *ready)
+    if require_delivery {
+        states.iter().all(|ready| *ready)
+    } else {
+        states[0] && states[2]
+    }
 }
 
 fn count(remote: &http::Server, channel: u64) -> usize {

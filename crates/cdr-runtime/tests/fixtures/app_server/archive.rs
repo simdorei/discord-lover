@@ -42,6 +42,10 @@ pub(super) fn run() -> Result {
                 if scenario == "stall_list" {
                     std::thread::sleep(Duration::from_secs(5));
                 }
+                if scenario == "deadline_list" {
+                    std::fs::write(format!("{log}.deadline_ready"), b"ready")?;
+                    return Ok(());
+                }
                 let mut result = json!({"data":if scenario.starts_with("descendant_") {json!([{"id":"child"}])} else {json!([])},"nextCursor":null});
                 if scenario == "scope_malformed" {
                     result = json!({"data":{}});
@@ -84,6 +88,10 @@ pub(super) fn run() -> Result {
                     }
                     if scenario == "archive_disconnect" {
                         std::process::exit(0);
+                    }
+                    if scenario == "deadline_archive" {
+                        std::fs::write(format!("{log}.deadline_ready"), b"ready")?;
+                        return Ok(());
                     }
                 }
                 json!({})
