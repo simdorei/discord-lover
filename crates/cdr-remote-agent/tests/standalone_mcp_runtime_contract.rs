@@ -847,3 +847,77 @@ async fn wait_for_status(
     .await
     .expect("timed out waiting for status predicate")
 }
+
+#[test]
+fn standalone_mcp_check_config_rejects_invalid_project_scope_and_name_without_leaking_token() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
+    let address = listener.local_addr().expect("listener address");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir(&workspace).expect("workspace dir");
+    let env_file = temp.path().join(".env");
+    let token = "fake-token-never-print";
+    fs::write(
+        &env_file,
+        format!(
+            "CODEX_REMOTE_MCP_ENABLED=1\n\
+             CODEX_REMOTE_MCP_BRIDGE_URL=ws://{address}/bridge\n\
+             CODEX_REMOTE_MCP_DEVICE_ID=device-standalone\n\
+             CODEX_REMOTE_MCP_DEVICE_TOKEN={token}\n\
+             CODEX_REMOTE_MCP_WORKSPACE={}\n\
+             CODEX_REMOTE_MCP_PROJECT_SCOPE=valid-project-scope\n",
+            workspace.to_string_lossy()
+        ),
+    )
+    .expect("write env");
+    for (key, value, expected) in [
+        (
+            "CODEX_REMOTE_MCP_PROJECT_SCOPE",
+            "a".repeat(11),
+            "CODEX_REMOTE_MCP_PROJECT_SCOPE",
+        ),
+        (
+            "CODEX_REMOTE_MCP_PROJECT_SCOPE",
+            "項".repeat(201),
+            "CODEX_REMOTE_MCP_PROJECT_SCOPE",
+        ),
+        (
+            "CODEX_REMOTE_MCP_PROJECT_SCOPE",
+            " codex-device-control ".to_string(),
+            "CODEX_REMOTE_MCP_PROJECT_SCOPE",
+        ),
+        (
+            "CODEX_REMOTE_MCP_PROJECT_NAME",
+            "項".repeat(201),
+            "CODEX_REMOTE_MCP_PROJECT_NAME",
+        ),
+    ] {
+        let check = clean_mcp_command()
+            .arg("--check-config")
+            .arg("--env")
+            .arg(&env_file)
+            .env(key, value)
+            .output()
+            .expect("run --check-config");
+        assert!(
+            !check.status.success(),
+            "{key} must fail validation: {}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&check.stderr);
+        assert!(stderr.contains(expected), "stderr: {stderr}");
+        assert!(!stderr.contains(token), "stderr leaked token: {stderr}");
+        assert!(
+            !String::from_utf8_lossy(&check.stdout).contains(token),
+            "stdout leaked token: {}",
+            String::from_utf8_lossy(&check.stdout)
+        );
+    }
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}

@@ -73,7 +73,7 @@ fn persistent_project_requires_absolute_existing_workspace_and_defaults_empty_na
     let mut values = environment("wss://example.test/bridge");
     values.insert(
         "CODEX_REMOTE_MCP_PROJECT_SCOPE".into(),
-        "mac-project".into(),
+        "valid-project-scope".into(),
     );
     values.insert("CODEX_REMOTE_MCP_WORKSPACE".into(), "relative".into());
     assert!(matches!(
@@ -91,6 +91,123 @@ fn persistent_project_requires_absolute_existing_workspace_and_defaults_empty_na
         .unwrap()
         .persistent_project
         .unwrap();
-    assert_eq!(project.name, "mac-project");
+    assert_eq!(project.name, "valid-project-scope");
     assert_eq!(project.root, directory.path());
+}
+
+#[test]
+fn cfg4_project_scope_length_and_reserved_identifier_are_validated() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().to_string_lossy().into_owned();
+    for (scope, expected) in [
+        ("a".repeat(11), Err(ConfigError::InvalidProjectScopeLength)),
+        ("a".repeat(12), Ok(())),
+        ("項".repeat(200), Ok(())),
+        (
+            "項".repeat(201),
+            Err(ConfigError::InvalidProjectScopeLength),
+        ),
+        (
+            " codex-device-control ".to_string(),
+            Err(ConfigError::ReservedProjectScope),
+        ),
+    ] {
+        let mut values = environment("wss://example.test/bridge");
+        values.insert("CODEX_REMOTE_MCP_PROJECT_SCOPE".into(), scope);
+        values.insert("CODEX_REMOTE_MCP_WORKSPACE".into(), workspace.clone());
+        match load_remote_mcp_config(&values) {
+            Ok(Some(config)) => {
+                assert!(expected.is_ok(), "unexpected success: {config:?}");
+                let project = config.persistent_project.expect("project");
+                assert_eq!(project.name, project.scope);
+                assert_eq!(project.root, directory.path());
+            }
+            Ok(None) => panic!("persistence unexpectedly disabled"),
+            Err(error) => {
+                let text = error.to_string();
+                assert!(!text.contains("device-secret-never-print"));
+                match expected {
+                    Ok(()) => panic!("unexpected error: {text}"),
+                    Err(ConfigError::InvalidProjectScopeLength) => {
+                        assert!(matches!(error, ConfigError::InvalidProjectScopeLength));
+                        assert!(text.contains("CODEX_REMOTE_MCP_PROJECT_SCOPE"));
+                    }
+                    Err(ConfigError::ReservedProjectScope) => {
+                        assert!(matches!(error, ConfigError::ReservedProjectScope));
+                        assert!(text.contains("reserved"));
+                    }
+                    Err(other) => panic!("unexpected variant: {other:?}"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cfg5_project_name_length_and_blank_name_fall_back_to_scope() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut values = environment("wss://example.test/bridge");
+    values.insert(
+        "CODEX_REMOTE_MCP_PROJECT_SCOPE".into(),
+        "fallback-project-scope".into(),
+    );
+    values.insert(
+        "CODEX_REMOTE_MCP_WORKSPACE".into(),
+        directory.path().to_string_lossy().into_owned(),
+    );
+    for (name, expected) in [
+        ("n".to_string(), Ok("n".to_string())),
+        ("項".repeat(200), Ok("項".repeat(200))),
+        ("項".repeat(201), Err(ConfigError::InvalidProjectNameLength)),
+        ("   ".to_string(), Ok("fallback-project-scope".to_string())),
+    ] {
+        values.insert("CODEX_REMOTE_MCP_PROJECT_NAME".into(), name);
+        match load_remote_mcp_config(&values) {
+            Ok(Some(config)) => {
+                let project = config.persistent_project.expect("project");
+                match expected {
+                    Ok(expected_name) => assert_eq!(project.name, expected_name),
+                    Err(other) => panic!("unexpected success: {other:?}"),
+                }
+            }
+            Ok(None) => panic!("persistence unexpectedly disabled"),
+            Err(error) => {
+                let text = error.to_string();
+                assert!(!text.contains("device-secret-never-print"));
+                match expected {
+                    Ok(expected_name) => panic!("unexpected error: {expected_name}"),
+                    Err(ConfigError::InvalidProjectNameLength) => {
+                        assert!(matches!(error, ConfigError::InvalidProjectNameLength));
+                        assert!(text.contains("CODEX_REMOTE_MCP_PROJECT_NAME"));
+                    }
+                    Err(other) => panic!("unexpected variant: {other:?}"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cfg6_absent_or_blank_scope_disables_persistence_and_disabled_mcp_ignores_invalid_project() {
+    let directory = tempfile::tempdir().unwrap();
+    for scope in [None, Some(String::new()), Some("   ".to_string())] {
+        let mut values = environment("wss://example.test/bridge");
+        values.insert(
+            "CODEX_REMOTE_MCP_WORKSPACE".into(),
+            directory.path().to_string_lossy().into_owned(),
+        );
+        if let Some(scope) = scope {
+            values.insert("CODEX_REMOTE_MCP_PROJECT_SCOPE".into(), scope);
+        }
+        let config = load_remote_mcp_config(&values)
+            .expect("valid config")
+            .expect("enabled");
+        assert_eq!(config.persistent_project, None);
+    }
+    let mut disabled = environment("wss://example.test/bridge");
+    disabled.insert("CODEX_REMOTE_MCP_ENABLED".into(), "false".into());
+    disabled.insert("CODEX_REMOTE_MCP_PROJECT_SCOPE".into(), "x".into());
+    disabled.insert("CODEX_REMOTE_MCP_PROJECT_NAME".into(), "項".repeat(201));
+    disabled.remove("CODEX_REMOTE_MCP_WORKSPACE");
+    assert_eq!(load_remote_mcp_config(&disabled).expect("disabled"), None);
 }

@@ -127,6 +127,12 @@ impl RemoteMcpConfig {
 pub enum ConfigError {
     #[error("configured remote MCP project requires an existing absolute workspace")]
     InvalidProjectWorkspace,
+    #[error("CODEX_REMOTE_MCP_PROJECT_SCOPE must contain between 12 and 200 characters.")]
+    InvalidProjectScopeLength,
+    #[error("CODEX_REMOTE_MCP_PROJECT_NAME must contain between 1 and 200 characters.")]
+    InvalidProjectNameLength,
+    #[error("CODEX_REMOTE_MCP_PROJECT_SCOPE must not use the reserved project identifier.")]
+    ReservedProjectScope,
     #[error("{name} is required when remote MCP is enabled.")]
     Missing { name: &'static str },
     #[error("CODEX_REMOTE_MCP_BRIDGE_URL must use wss:// (ws:// is allowed only for localhost).")]
@@ -186,6 +192,12 @@ pub fn load_remote_mcp_config<M: EnvLookup>(
     }))
 }
 
+const RESERVED_PROJECT_SCOPE: &str = "codex-device-control";
+const PROJECT_SCOPE_MIN_CHARS: usize = 12;
+const PROJECT_SCOPE_MAX_CHARS: usize = 200;
+const PROJECT_NAME_MIN_CHARS: usize = 1;
+const PROJECT_NAME_MAX_CHARS: usize = 200;
+
 fn persistent_project<M: EnvLookup>(
     values: &M,
     ttl_seconds: u64,
@@ -197,19 +209,36 @@ fn persistent_project<M: EnvLookup>(
     else {
         return Ok(None);
     };
+    cdr_core::length(
+        "CODEX_REMOTE_MCP_PROJECT_SCOPE",
+        scope,
+        PROJECT_SCOPE_MIN_CHARS,
+        PROJECT_SCOPE_MAX_CHARS,
+    )
+    .map_err(|_| ConfigError::InvalidProjectScopeLength)?;
+    if scope == RESERVED_PROJECT_SCOPE {
+        return Err(ConfigError::ReservedProjectScope);
+    }
     let root = PathBuf::from(required(values, "CODEX_REMOTE_MCP_WORKSPACE")?);
     if !root.is_absolute() || !root.is_dir() {
         return Err(ConfigError::InvalidProjectWorkspace);
     }
+    let name = values
+        .get_env("CODEX_REMOTE_MCP_PROJECT_NAME")
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(scope);
+    cdr_core::length(
+        "CODEX_REMOTE_MCP_PROJECT_NAME",
+        name,
+        PROJECT_NAME_MIN_CHARS,
+        PROJECT_NAME_MAX_CHARS,
+    )
+    .map_err(|_| ConfigError::InvalidProjectNameLength)?;
     let digest = Sha256::digest(format!("{scope}\0{}", root.display()).as_bytes());
     Ok(Some(PersistentProject {
         scope: scope.into(),
-        name: values
-            .get_env("CODEX_REMOTE_MCP_PROJECT_NAME")
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .unwrap_or(scope)
-            .into(),
+        name: name.into(),
         root,
         binding_id: hex::encode(&digest[..16]),
         ttl_seconds,

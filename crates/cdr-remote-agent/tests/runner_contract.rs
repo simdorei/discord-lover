@@ -18,6 +18,8 @@ async fn configured_project_keeps_scope_and_binding_across_reconnects() {
     let root = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let expected_scope = "項".repeat(200);
+    let expected_name = "名".repeat(200);
     let config = load_remote_mcp_config(&HashMap::from([
         ("CODEX_REMOTE_MCP_ENABLED".into(), "1".into()),
         (
@@ -34,7 +36,11 @@ async fn configured_project_keeps_scope_and_binding_across_reconnects() {
         ),
         (
             "CODEX_REMOTE_MCP_PROJECT_SCOPE".into(),
-            "existing-project".into(),
+            expected_scope.clone(),
+        ),
+        (
+            "CODEX_REMOTE_MCP_PROJECT_NAME".into(),
+            expected_name.clone(),
         ),
         (
             "CODEX_REMOTE_MCP_WORKSPACE".into(),
@@ -70,6 +76,7 @@ async fn configured_project_keeps_scope_and_binding_across_reconnects() {
             let message = socket.next().await.unwrap().unwrap();
             let cdr_remote_protocol::message::BridgeInboundMessage::ProjectUpsert {
                 project_scope,
+                project_name,
                 binding_id,
                 thread_id,
                 expires_at,
@@ -78,7 +85,8 @@ async fn configured_project_keeps_scope_and_binding_across_reconnects() {
             else {
                 panic!("project registration expected");
             };
-            assert_eq!(project_scope, "existing-project");
+            assert_eq!(project_scope, expected_scope);
+            assert_eq!(project_name, expected_name);
             assert_eq!(thread_id, project_scope);
             assert_eq!(binding_id, binding);
             assert!(expires_at > chrono::Utc::now());

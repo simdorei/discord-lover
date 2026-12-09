@@ -162,7 +162,7 @@ async fn known_refusal(kind: &str, fail_notice: bool) {
         ).unwrap();
     }
     let server = f.server.clone();
-    run_worker(f, &id, &work).await;
+    Box::pin(run_worker(f, &id, &work)).await;
     let row = cdr_store::ingress::get(&db, "interaction:501")
         .unwrap()
         .unwrap();
@@ -252,7 +252,7 @@ async fn timeout_after_actual_start_keeps_unknown_outcome_without_replay() {
     queue::complete(&db, "origin").unwrap();
     control(&f, "test/drop-reply").await;
     let server = f.server.clone();
-    run_worker(f, &id, &work).await;
+    Box::pin(run_worker(f, &id, &work)).await;
     let row = cdr_store::ingress::get(&db, "interaction:501")
         .unwrap()
         .unwrap();
