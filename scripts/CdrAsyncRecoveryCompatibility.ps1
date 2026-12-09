@@ -95,6 +95,9 @@ function Assert-CdrAsyncRecoveryCompatibility {
         $start.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
         $start.RedirectStandardOutput = $true
         $start.RedirectStandardError = $true
+        # The native probe emits UTF-8 JSON; decode explicitly instead of the system ANSI codepage.
+        $start.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+        $start.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
         $probe = New-Object Diagnostics.Process
         $probe.StartInfo = $start
         $remaining=[Math]::Min([double]($TimeoutSeconds*1000),($DeadlineUtc-[DateTimeOffset]::UtcNow).TotalMilliseconds)

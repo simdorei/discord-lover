@@ -1187,7 +1187,8 @@ if (`$p.HasExited -and -not [IO.File]::Exists('$escapedExit')) {
 }
 "@
         try {
-            [IO.File]::WriteAllText($trampolineScript, $scriptBody, [Text.UTF8Encoding]::new($false))
+            # Windows PowerShell 5.1 -File reads BOM-less UTF-8 as ANSI (CP949), corrupting the embedded literal paths; write this generated script with a BOM.
+            [IO.File]::WriteAllText($trampolineScript, $scriptBody, [Text.UTF8Encoding]::new($true))
             $trampolineCmd = Format-CdrWindowsCommandLine -FilePath $psExe -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $trampolineScript)
             $result = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
                 CommandLine               = $trampolineCmd
