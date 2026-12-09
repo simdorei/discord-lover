@@ -19,21 +19,74 @@ async fn start(db: &Path, log: &Path, runtime: &str, mode: &str) -> Arc<Resident
     )
 }
 
+async fn hold_resume_request(first: &ResidentAppServer, db: &Path, log: &Path) {
+    // The caller starts the resident before this helper runs.
+    tokio::time::pause();
+    // Clone the borrowed log into a distinct path for the blocking reader.
+    let log_path = log.to_path_buf();
+    let reader = tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            if support::count(&log_path, "thread/resume", "A") == 1 {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    });
+    // The request expiry is controlled AFTER the actual wire record is written.
+    let (result, marker_seen) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            first.request(
+                "thread/resume",
+                json!({"threadId":"A","fixture":"hold"}),
+                support::EXPIRY,
+                Some(1),
+            ),
+        ),
+        async {
+            let marker_result = reader.await;
+            // Advance explicitly: Windows child pipe reads can block Tokio clock auto-advance.
+            tokio::time::advance(support::EXPIRY + Duration::from_millis(1)).await;
+            tokio::time::resume();
+            marker_result.unwrap_or(false)
+        },
+    );
+    // Compute non-panicking validation facts after the clock is resumed.
+    let rpc_count = support::count(log, "thread/resume", "A");
+    let is_mutation_unknown = matches!(
+        &result,
+        Ok(Err(cdr_app_server::AppServerError::MutationOutcomeUnknown { method, .. }))
+            if method == "thread/resume"
+    );
+    let fence_err = cdr_store::mutation_attempt::check(db, "old", Some("A")).is_err();
+    // If any validation fact fails, close only the first owned resident before asserting.
+    if !marker_seen || rpc_count != 1 || !is_mutation_unknown || !fence_err {
+        first.close().await.unwrap();
+    }
+    assert!(
+        marker_seen,
+        "the app-server fixture never reached its deadline milestone within 15s"
+    );
+    assert_eq!(
+        rpc_count, 1,
+        "expected exactly one thread/resume wire record"
+    );
+    assert!(
+        is_mutation_unknown,
+        "expected MutationOutcomeUnknown for thread/resume, got {result:?}"
+    );
+    assert!(fence_err, "expected mutation_attempt fence error for old/A");
+}
+
 #[tokio::test]
 async fn cold_restart_recovers_idle_resume_without_replaying_a_prompt() {
     let temp = tempfile::tempdir().unwrap();
     let db = temp.path().join("mirror.sqlite");
     let log = temp.path().join("rpc.jsonl");
     let first = start(&db, &log, "old", "normal").await;
-    let result = first
-        .request(
-            "thread/resume",
-            json!({"threadId":"A","fixture":"hold"}),
-            support::EXPIRY,
-            Some(1),
-        )
-        .await;
-    assert!(result.is_err());
+    hold_resume_request(&first, &db, &log).await;
     recover(&first, &db, "old").await;
     assert!(cdr_store::mutation_attempt::check(&db, "old", Some("A")).is_err());
     first.close().await.unwrap();
@@ -66,14 +119,7 @@ async fn cold_restart_holds_active_unreadable_or_malformed_threads() {
         let db = temp.path().join("mirror.sqlite");
         let log = temp.path().join("rpc.jsonl");
         let first = start(&db, &log, "old", "normal").await;
-        let _ = first
-            .request(
-                "thread/resume",
-                json!({"threadId":"A","fixture":"hold"}),
-                support::EXPIRY,
-                Some(1),
-            )
-            .await;
+        hold_resume_request(&first, &db, &log).await;
         first.close().await.unwrap();
         let next = start(&db, &log, "new", mode).await;
         recover(&next, &db, "new").await;
