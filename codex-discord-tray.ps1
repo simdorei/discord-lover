@@ -238,9 +238,15 @@ try {
     Add-Type -AssemblyName System.Drawing
     [Windows.Forms.Application]::EnableVisualStyles()
     $mutexName = Get-CdrTrayMutexName $ScriptDir
-    $mutex = New-Object Threading.Mutex($false, $mutexName)
-    try { $mutexOwned = $mutex.WaitOne(0) }
-    catch [Threading.AbandonedMutexException] { $mutexOwned = $true }
+    # Short admission gate around only the primary acquire; released before any UI or process work.
+    $admission = Enter-CdrTrayMutexAdmission $mutexName
+    try {
+        $mutex = New-Object Threading.Mutex($false, $mutexName)
+        try { $mutexOwned = $mutex.WaitOne(0) }
+        catch [Threading.AbandonedMutexException] { $mutexOwned = $true }
+    } finally {
+        try { $admission.ReleaseMutex() } finally { $admission.Dispose() }
+    }
     if (-not $mutexOwned) {
         Write-LauncherLog "tray_duplicate_exit script=$PSCommandPath"
         exit 0
