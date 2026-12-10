@@ -92,6 +92,11 @@ async fn text_answers_share_original_actor_room_and_turn_checks() {
             if allowed {
                 assert!(result.unwrap().is_some());
                 assert!(pending.is_empty());
+            } else if ended {
+                // The terminal event expires this prompt; unbound new text is
+                // no longer consumed as a reply to the ended turn.
+                assert!(result.unwrap().is_none());
+                assert!(pending.is_empty());
             } else {
                 assert!(result.is_err());
                 assert_eq!(pending.len(), 1);
@@ -107,4 +112,63 @@ async fn text_answers_share_original_actor_room_and_turn_checks() {
             assert_eq!(responses, usize::from(allowed));
         }
     }
+}
+
+#[tokio::test]
+async fn finished_prompt_releases_new_text_but_rejects_an_explicit_stale_reply() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("db.sqlite");
+    let log = temp.path().join("rpc.jsonl");
+    let server = app::start(&temp, &log).await;
+    server
+        .request("test/pending", json!({}), Duration::from_secs(2), None)
+        .await
+        .unwrap();
+    let before = server
+        .pending_server_requests(Some("thread-b"))
+        .await
+        .unwrap();
+    assert_eq!(before.len(), 1);
+    let stale_reply = format!(
+        "[codex-reply:{}] 1",
+        cdr_discord::components::request_fingerprint(
+            server.generation(),
+            before[0].occurrence.as_bytes(),
+            cdr_discord::components::ComponentRequestId::String("approval-1"),
+        )
+    );
+    server
+        .request("test/finish", json!({}), Duration::from_secs(2), None)
+        .await
+        .unwrap();
+    assert!(
+        server
+            .pending_server_requests(Some("thread-b"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        handle_pending_text_reply("thread-b", "멈추고 진행상황 md", &server, &db, 42, 3)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        handle_pending_text_reply("thread-b", &stale_reply, &server, &db, 42, 3)
+            .await
+            .is_err()
+    );
+    server.close().await.unwrap();
+    let frames: Vec<serde_json::Value> = std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(!frames.iter().any(|frame| frame["id"] == "approval-1"
+        && (frame.get("result").is_some() || frame.get("error").is_some())));
+    assert!(!frames.iter().any(|frame| matches!(
+        frame["method"].as_str(),
+        Some("turn/start" | "turn/steer" | "thread/start")
+    )));
 }

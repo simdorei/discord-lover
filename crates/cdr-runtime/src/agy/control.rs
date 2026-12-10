@@ -117,6 +117,16 @@ async fn serve(
     };
     let name = pipe_name(&root);
     let mut listener = native::pipe(&name, true)?;
+    // Marker I/O shares AGY storage. Queue it only after the manager's initial
+    // activation/quiescence decision, so startup cannot mistake it for old work.
+    if *shutdown.borrow() {
+        return Ok(());
+    }
+    tokio::select! {
+        biased;
+        _ = shutdown.changed() => return Ok(()),
+        result = manager.wait_for_initialization() => result?,
+    }
     let marker = root.join(MARKER);
     let bytes = serde_json::to_vec(&binding)?;
     manager

@@ -246,3 +246,47 @@ async fn turn_finished_while_response_waits_for_writer_preserves_unsent_request(
     ));
     assert_eq!(client.pending_server_requests(None), vec![original]);
 }
+
+#[tokio::test]
+async fn exact_terminal_while_response_waits_for_writer_expires_without_sending() {
+    let mut original = request(1, 1);
+    original.params["turnId"] = json!("first");
+    let client = unwritable_client([original.clone()]);
+    client
+        .inner
+        .state
+        .lock()
+        .unwrap()
+        .record_notification(crate::Notification {
+            method: "turn/started".into(),
+            params: json!({"threadId":"thread-a", "turn":{"id":"first"}}),
+        });
+    let pause = Arc::new(crate::client::WriteTestPause::new());
+    *client.inner.write_pause.lock().unwrap() = Some(pause.clone());
+    let held = client.inner.stdin.lock().await;
+    let running = tokio::spawn({
+        let (client, original) = (client.clone(), original.clone());
+        async move {
+            client
+                .respond_current(&original.id, original.occurrence, json!({}))
+                .await
+        }
+    });
+    pause.wait_until_before_lock().await;
+    client
+        .inner
+        .state
+        .lock()
+        .unwrap()
+        .record_notification(crate::Notification {
+            method: "turn/completed".into(),
+            params: json!({"threadId":"thread-a", "turn":{"id":"first", "status":"interrupted"}}),
+        });
+    drop(held);
+    assert!(matches!(
+        running.await.unwrap(),
+        Err(AppServerError::StaleServerRequest { .. })
+    ));
+    assert!(client.pending_server_requests(None).is_empty());
+    assert!(!client.has_unsettled_server_requests());
+}

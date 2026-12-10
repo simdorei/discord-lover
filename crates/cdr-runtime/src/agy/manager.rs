@@ -187,6 +187,15 @@ impl AgyManager {
             .map(|s| s.clone())
             .map_err(|_| AgyError::Invalid("AGY settings cache unavailable".into()))
     }
+    #[cfg(windows)]
+    pub(super) async fn wait_for_initialization(&self) -> Result<()> {
+        self.status
+            .clone()
+            .wait_for(|status| status.sequence != 0)
+            .await
+            .map(|_| ())
+            .map_err(|_| AgyError::Invalid("AGY manager stopped during initialization".into()))
+    }
     pub(super) fn service(&self) -> Option<Arc<AgyRuntime>> {
         self.service.read().ok().and_then(|s| s.clone())
     }
