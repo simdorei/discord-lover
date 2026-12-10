@@ -133,6 +133,18 @@ fn sealed_cleanup_preserves_all_data_and_markers_without_opening_a_store() {
         .chain([exclusive_name])
         .map(OsString::from)
         .collect::<std::collections::BTreeSet<_>>();
+    #[cfg(target_os = "macos")]
+    let expected = {
+        let mut expected = expected;
+        let remote_lock = ".codex_discord_rust.instance.lock";
+        assert!(
+            std::fs::read(temp.path().join(remote_lock))
+                .unwrap()
+                .is_empty()
+        );
+        expected.insert(OsString::from(remote_lock));
+        expected
+    };
     let actual = std::fs::read_dir(temp.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name())

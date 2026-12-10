@@ -208,3 +208,11 @@ fn real_watchdog_control_modes_keep_ui_outside_control_and_maintenance() {
         ],
     );
 }
+
+#[test]
+fn admission_gate_serializes_primary_acquire_and_recovers_from_owners() {
+    cases(
+        "admission-mutex.ps1",
+        &["ownership", "fresh", "retained", "timeout", "abandoned"],
+    );
+}

@@ -120,9 +120,31 @@ function Get-CdrTrayMutexName {
     } finally { $hash.Dispose() }
 }
 
+function Enter-CdrTrayMutexAdmission {
+    param([string]$Name)
+    # Short-lived admission gate: serializes observer and tray primary acquire.
+    $gate = New-Object Threading.Mutex($false, ($Name + '_Admission'))
+    $acquired = $false
+    try {
+        try { if ($gate.WaitOne(1000)) { $acquired = $true } }
+        catch [Threading.AbandonedMutexException] { $acquired = $true }
+        if (-not $acquired) { throw (New-Object System.TimeoutException('tray_mutex_admission_timeout')) }
+        return $gate
+    } catch {
+        # Failure cleanup only; a successful return hands ownership to the caller.
+        if ($acquired) {
+            try { $gate.ReleaseMutex() } finally { $gate.Dispose() }
+        } else {
+            $gate.Dispose()
+        }
+        throw
+    }
+}
+
 function Get-CdrTrayMutexBusy {
     param([string]$Name)
     $mutex = $null; $owned = $false
+    $gate = Enter-CdrTrayMutexAdmission $Name
     try {
         try { $mutex = [Threading.Mutex]::OpenExisting($Name) }
         catch [Threading.WaitHandleCannotBeOpenedException] { return $false }
@@ -130,9 +152,14 @@ function Get-CdrTrayMutexBusy {
         catch [Threading.AbandonedMutexException] { $owned = $true }
         return (-not $owned)
     } finally {
-        if ($null -ne $mutex) {
-            try { if ($owned) { $mutex.ReleaseMutex() } }
-            finally { $mutex.Dispose() }
+        try {
+            if ($null -ne $mutex) {
+                try { if ($owned) { $mutex.ReleaseMutex() } }
+                finally { $mutex.Dispose() }
+            }
+        } finally {
+            # Nested finally: admission release+dispose always run, even if primary cleanup throws.
+            try { $gate.ReleaseMutex() } finally { $gate.Dispose() }
         }
     }
 }

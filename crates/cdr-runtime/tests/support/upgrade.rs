@@ -6,7 +6,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::OnceLock,
+    sync::{Mutex, MutexGuard, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -40,6 +40,8 @@ fn fixture() -> &'static Path {
         })
         .1
 }
+static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+
 pub struct Install {
     pub temp: tempfile::TempDir,
     pub root: PathBuf,
@@ -47,9 +49,13 @@ pub struct Install {
     pub previous: Vec<u8>,
     pub environment: Vec<u8>,
     pub old: Child,
+    _install_guard: MutexGuard<'static, ()>,
 }
 impl Install {
     pub fn new(guarded: bool) -> Self {
+        let install_guard = INSTALL_LOCK
+            .lock()
+            .expect("earlier fixture panicked while holding the install lock");
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("기존 설치");
         fs::create_dir_all(root.join("target/release")).unwrap();
@@ -66,7 +72,11 @@ impl Install {
         }
         for file in fs::read_dir(repo().join("scripts")).unwrap() {
             let file = file.unwrap();
-            if file.path().extension().is_some_and(|e| e == "ps1") {
+            if file
+                .path()
+                .extension()
+                .is_some_and(|e| e == "ps1" || e == "psm1")
+            {
                 fs::copy(file.path(), root.join("scripts").join(file.file_name())).unwrap();
             }
         }
@@ -140,6 +150,7 @@ impl Install {
             previous,
             environment,
             old,
+            _install_guard: install_guard,
         }
     }
     pub fn command(&self) -> Command {

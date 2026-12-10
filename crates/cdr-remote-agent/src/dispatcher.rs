@@ -17,6 +17,7 @@ use state::{ActiveProject, DispatchState};
 use crate::restart_handoff::RestartProject;
 
 pub struct LocalProjectDispatcher {
+    pub(crate) persistent_project: Option<crate::config::PersistentProject>,
     state: RwLock<DispatchState>,
 }
 
@@ -32,8 +33,23 @@ impl LocalProjectDispatcher {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            persistent_project: None,
             state: RwLock::new(DispatchState::default()),
         }
+    }
+
+    pub async fn with_persistent_project(
+        mut self,
+        project: Option<crate::config::PersistentProject>,
+    ) -> Result<Self, ProjectBindingError> {
+        if let Some(project) = &project {
+            // This configured workspace lives for the process lifetime. Gateway
+            // registrations still expire and are renewed over the live connection.
+            self.upsert(&project.scope, &project.root, DateTime::<Utc>::MAX_UTC)
+                .await?;
+        }
+        self.persistent_project = project;
+        Ok(self)
     }
 
     pub async fn upsert(
@@ -59,12 +75,18 @@ impl LocalProjectDispatcher {
         Ok(())
     }
 
+    fn is_configured_scope(&self, id: &str) -> bool {
+        self.persistent_project
+            .as_ref()
+            .is_some_and(|p| p.scope == id)
+    }
+
     pub async fn restart_projects(&self, now: DateTime<Utc>) -> Vec<RestartProject> {
         let state = self.state.read().await;
         let mut projects = state
             .projects
             .iter()
-            .filter(|(_, project)| project.expires_at > now)
+            .filter(|(id, project)| project.expires_at > now && !self.is_configured_scope(id))
             .map(|(thread_id, project)| RestartProject {
                 thread_id: thread_id.clone(),
                 root: project.access.root().to_path_buf(),
@@ -80,6 +102,9 @@ impl LocalProjectDispatcher {
         projects: &[RestartProject],
     ) -> Result<(), ProjectBindingError> {
         for project in projects {
+            if self.is_configured_scope(&project.thread_id) {
+                continue;
+            }
             self.upsert(&project.thread_id, &project.root, project.expires_at)
                 .await?;
         }

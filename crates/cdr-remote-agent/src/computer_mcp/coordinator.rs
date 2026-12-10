@@ -208,7 +208,10 @@ fn acquire_gate(name: &str) -> Result<cdr_windows_native::SingleInstance, Comput
 }
 
 #[cfg(all(not(windows), not(test)))]
-fn acquire_gate(_: &str) -> Result<(), ComputerError> {
+struct UnsupportedGate;
+
+#[cfg(all(not(windows), not(test)))]
+fn acquire_gate(_: &str) -> Result<UnsupportedGate, ComputerError> {
     Err(ComputerError::Platform(
         "Computer control is currently available only on Windows.".into(),
     ))

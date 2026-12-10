@@ -147,11 +147,22 @@ pub(in crate::agy) struct Fixture {
     pub thread: u64,
 }
 
+pub(in crate::agy) async fn fixture() -> Fixture {
+    fixture_with_mode(false).await
+}
+
+/// Routing-measurement-only fixture: publishes a READY ownership snapshot with one
+/// production `read_snapshot` call before any measurement, instead of the startup
+/// `ensure_loaded` path. Not a product behavior change.
+pub(in crate::agy) async fn fixture_preloaded_routing_snapshot() -> Fixture {
+    fixture_with_mode(true).await
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "one cohesive lifecycle or contract scenario preserves ordering visibly"
 )]
-pub(in crate::agy) async fn fixture() -> Fixture {
+async fn fixture_with_mode(preload_ready_snapshot: bool) -> Fixture {
     let temp = tempfile::tempdir().unwrap();
     let config = AgyConfig {
         executable: std::env::current_exe().unwrap(),
@@ -183,7 +194,12 @@ pub(in crate::agy) async fn fixture() -> Fixture {
     let remote = Arc::new(Remote::default());
     let transport: Arc<dyn MirrorTransport> = remote.clone();
     let ownership = AgyOwnership::for_root(temp.path(), 1);
-    ownership.ensure_loaded(&mirror_db).await.unwrap();
+    if preload_ready_snapshot {
+        let snapshot = ownership::read_snapshot(temp.path(), &mirror_db, 1).unwrap();
+        ownership.replace(snapshot).unwrap();
+    } else {
+        ownership.ensure_loaded(&mirror_db).await.unwrap();
+    }
     let store = Database::open(
         ownership.worker().unwrap(),
         temp.path().join(".codex_discord_agy.sqlite"),

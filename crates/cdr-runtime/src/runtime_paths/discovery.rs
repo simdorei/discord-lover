@@ -37,9 +37,16 @@ pub fn discover_inputs(
     local_roots.push(user_home.join("AppData/Local/OpenAI/Codex/bin"));
     local_roots.push(user_home.join("Library/Application Support/OpenAI/Codex/bin"));
     if cfg!(target_os = "macos") {
-        local_roots.push(PathBuf::from(
-            "/Applications/Codex.app/Contents/Resources/bin",
-        ));
+        for applications in [
+            PathBuf::from("/Applications"),
+            user_home.join("Applications"),
+        ] {
+            local_roots.push(applications.join("Codex.app/Contents/Resources/bin"));
+            local_roots.push(
+                applications
+                    .join("ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS"),
+            );
+        }
     }
     let mut local_app_candidates = Vec::new();
     for root in &local_roots {

@@ -20,6 +20,10 @@ fn publish(path: &str, text: String) {
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() == 1 && args[0] == "--build-info" {
+        eprintln!("unknown argument: --build-info");
+        return ExitCode::FAILURE;
+    }
     if args.first().is_some_and(|v| v == "--admin") {
         return ExitCode::from(
             Command::new(std::env::var_os("CDR_UPGRADE_REAL_RUNTIME").unwrap())

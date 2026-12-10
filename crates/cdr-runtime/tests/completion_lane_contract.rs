@@ -59,8 +59,14 @@ async fn incremental_cold_recovery_preserves_uncertain_starting_across_generatio
         let started = std::time::Instant::now();
         let mut milestones = [false; 4];
         events.send(cold.failed(&b, &b)).unwrap();
-        wait_for(|| cold_recovery_ready(&cold, &remote, &b, restart, started, &mut milestones))
-            .await;
+        wait_for(|| {
+            cold_recovery_ready(&cold, &remote, &b, restart, started, &mut milestones, false)
+        })
+        .await;
+        wait_for(|| {
+            cold_recovery_ready(&cold, &remote, &b, restart, started, &mut milestones, true)
+        })
+        .await;
         for (target, generation) in [("cold-current", 1), ("cold-old", 37)] {
             let jobs = queue::list_filtered(cold.queue.db_path(), Some(target), None).unwrap();
             assert_eq!(jobs.len(), 1);
@@ -94,6 +100,7 @@ fn cold_recovery_ready(
     restart: usize,
     started: std::time::Instant,
     milestones: &mut [bool; 4],
+    require_delivery: bool,
 ) -> bool {
     let stored = rig.stored(job, job);
     let states = [
@@ -121,7 +128,11 @@ fn cold_recovery_ready(
             milestones[index] = true;
         }
     }
-    states[..3].iter().all(|ready| *ready)
+    if require_delivery {
+        states.iter().all(|ready| *ready)
+    } else {
+        states[0] && states[2]
+    }
 }
 
 fn count(remote: &http::Server, channel: u64) -> usize {
@@ -140,16 +151,57 @@ async fn all_http_slots_stalled_still_allow_b_local_completion_and_later_deliver
     let remote = http::start(42..46, []).await;
     let rig = Rig::new(&temp, &remote.address, "action").await;
     let (events, receiver) = broadcast::channel(512);
-    let running = rig.run(receiver);
     for channel in 42..46 {
         let id = format!("a-{channel}");
         rig.seed(&id, channel, &id, &id);
         events.send(rig.failed(&id, &id)).unwrap();
     }
-    wait_for(|| remote.posts.lock().unwrap().len() == 4).await;
+    // Start the worker only after the mirror DB and all four A seeds exist.
+    let running = rig.run(receiver);
+    eprintln!("completion lane: setup complete, waiting for four held HTTP posts");
+    // Worker bootstrap (SQLite, dispatch) is separate from the B 5s contract, so the
+    // first POST gets a wider budget; the four distinct channels are still required.
+    let setup_started = std::time::Instant::now();
+    let mut logged_channels: Vec<u64> = Vec::new();
+    let mut observe_posts = || -> usize {
+        let channels: Vec<u64> = remote
+            .posts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| p.channel)
+            .collect();
+        let observed = channels.len();
+        assert!(
+            observed <= 4,
+            "more than four HTTP posts arrived: {channels:?}"
+        );
+        for (index, channel) in channels.iter().enumerate() {
+            assert!(
+                (42..46).contains(channel),
+                "unexpected HTTP channel {channel}"
+            );
+            assert!(
+                !channels[..index].contains(channel),
+                "duplicate HTTP channel {channel}"
+            );
+        }
+        if channels != logged_channels {
+            eprintln!(
+                "completion lane: {}ms elapsed, observed channels {channels:?}",
+                setup_started.elapsed().as_millis()
+            );
+            logged_channels = channels;
+        }
+        observed
+    };
+    fixture::wait_for_with_budget(Duration::from_secs(10), || observe_posts() > 0).await;
+    wait_for(|| observe_posts() == 4).await;
+    eprintln!("completion lane: HTTP slots held, injecting B local completion");
     rig.seed("b", 46, "b", "turn-b");
     events.send(rig.failed("b", "turn-b")).unwrap();
     wait_for(|| rig.stored("b", "turn-b")).await;
+    eprintln!("completion lane: B completed locally, releasing HTTP slots");
     assert!(
         queue::list_filtered(rig.queue.db_path(), Some("b"), None)
             .unwrap()

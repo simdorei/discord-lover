@@ -1,12 +1,12 @@
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use cdr_runtime::{bridge_state::BridgeState, command_plan::CommandAction};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::sync::Arc;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[path = "support/action_target.rs"]
 mod target;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn actual_resources_action_includes_host_measurements() {
     let root = tempfile::tempdir().unwrap();
@@ -26,7 +26,11 @@ async fn actual_resources_action_includes_host_measurements() {
         "{}",
         result.text
     );
-    assert!(result.text.contains("GiB") && result.text.contains("CPU sample"));
+    assert!(result.text.contains("GiB"));
+    #[cfg(windows)]
+    assert!(result.text.contains("CPU sample"));
+    #[cfg(target_os = "macos")]
+    assert!(result.text.contains("Rust remote + MCP RSS:"));
     assert!(!bridge.path().exists());
     assert!(backend.starts.lock().await.is_empty());
     assert!(backend.resumes.lock().await.is_empty());

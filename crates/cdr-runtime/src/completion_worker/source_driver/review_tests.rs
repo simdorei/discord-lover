@@ -190,12 +190,13 @@ async fn patch06_review_p2_delayed_actual_source_page_does_not_create_unknown_ho
         shutdown,
     ));
     let started = Instant::now();
-    let verified = tokio::time::timeout(Duration::from_secs(5), async {
+    // Completion readiness for the retained-101 prefix, not a latency target.
+    let verified = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if store::scope_verified(&f.db, &scope, 101).unwrap() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await;

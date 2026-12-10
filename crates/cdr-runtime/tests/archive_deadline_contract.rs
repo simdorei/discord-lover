@@ -28,18 +28,44 @@ async fn deadline_scenario(name: &str, expected_phase: &str, archive_calls: usiz
     )
     .with_server(server.clone())
     .with_app_server_resume_timeout(Duration::from_millis(300));
-    let observed = tokio::time::timeout(
-        Duration::from_secs(2),
-        executor.execute(CommandAction::Archive { reference: None }, 99, 20),
-    )
-    .await;
+    let marker = temp.path().join("rpc.jsonl.deadline_ready");
+    tokio::time::pause();
+    let reader = tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            if marker.exists() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    });
+    let (observed, marker_seen) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            executor.execute(CommandAction::Archive { reference: None }, 99, 20),
+        ),
+        async {
+            let marker_result = reader.await;
+            tokio::time::advance(Duration::from_millis(301)).await;
+            tokio::time::resume();
+            marker_result
+        },
+    );
     // Always stop the disposable resident, including on the expected RED path.
     server.close().await.unwrap();
+    assert!(
+        marker_seen.unwrap(),
+        "the app-server fixture never reached its deadline milestone within 15s"
+    );
     let error = observed
         .expect("archive must honor its total operation deadline")
         .expect_err("a timed-out archive is not verified success")
         .to_string();
     assert!(error.contains(expected_phase), "{error}");
+    if archive_calls == 1 {
+        assert!(error.contains("do not automatically retry"), "{error}");
+    }
     assert_eq!(
         bridge.selected_thread_id().unwrap().as_deref(),
         Some("thread-b")
@@ -69,10 +95,10 @@ async fn deadline_scenario(name: &str, expected_phase: &str, archive_calls: usiz
 
 #[tokio::test]
 async fn scope_lookup_timeout_does_not_send_archive() {
-    deadline_scenario("stall_list", "no archive was sent", 0).await;
+    deadline_scenario("deadline_list", "no archive was sent", 0).await;
 }
 
 #[tokio::test]
 async fn timeout_after_archive_dispatch_preserves_uncertain_outcome_without_retry() {
-    deadline_scenario("stall_archive", "outcome is unverified", 1).await;
+    deadline_scenario("deadline_archive", "outcome is unverified", 1).await;
 }

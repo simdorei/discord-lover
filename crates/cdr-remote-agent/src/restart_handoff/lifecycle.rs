@@ -85,8 +85,14 @@ fn restart_handoff_path(repo_root: &Path) -> Result<PathBuf, RestartHandoffError
             std::env::var_os("USERPROFILE")
                 .map(PathBuf::from)
                 .map(|path| path.join(".local/state"))
-        })
-        .ok_or(RestartHandoffError::LocalStateUnavailable)?;
+        });
+    #[cfg(target_os = "macos")]
+    let base = base.or_else(|| {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|home| home.join("Library/Application Support"))
+    });
+    let base = base.ok_or(RestartHandoffError::LocalStateUnavailable)?;
     let canonical = repo_root.canonicalize()?;
     let normalized = canonical.to_string_lossy().to_lowercase();
     let digest = format!("{:x}", Sha256::digest(normalized.as_bytes()));

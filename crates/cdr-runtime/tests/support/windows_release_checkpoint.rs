@@ -39,6 +39,7 @@ pub fn sha256(path: &Path) -> String {
 
 pub fn archive_entries(path: &Path) -> Vec<String> {
     let output = Command::new("powershell.exe")
+        .env_remove("PSModulePath")
         .args([
             "-NoProfile",
             "-Command",
@@ -405,6 +406,7 @@ fn source_fingerprint_record(root: &Path) -> Value {
     );
     let output = Command::new("powershell.exe")
         .args(["-NoProfile", "-Command", &command])
+        .env_remove("PSModulePath")
         .output()
         .expect("calculate fixture source fingerprint");
     assert!(
@@ -424,6 +426,7 @@ fn powershell_source_record(root: &Path) -> Value {
     );
     let output = Command::new("powershell.exe")
         .args(["-NoProfile", "-Command", &command])
+        .env_remove("PSModulePath")
         .output()
         .expect("calculate fixture PowerShell source record");
     assert!(
@@ -443,6 +446,7 @@ fn rollback_source_record(root: &Path) -> Value {
     );
     let output = Command::new("powershell.exe")
         .args(["-NoProfile", "-Command", &command])
+        .env_remove("PSModulePath")
         .output()
         .expect("calculate fixture rollback source record");
     assert!(
@@ -463,6 +467,7 @@ pub fn run_checkpoint(
     let snapshot = snapshot.unwrap_or(&fixture.snapshot);
     let mut command = Command::new("powershell.exe");
     command
+        .env_remove("PSModulePath")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(repo_root().join("scripts/New-RustMigrationCheckpoint.ps1"))
         .arg("-RepoRoot")
@@ -554,6 +559,7 @@ $null = New-CdrCheckpointPackage @package
     )
     .expect("write staged binding probe");
     let output = Command::new("powershell.exe")
+        .env_remove("PSModulePath")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&probe)
         .env(
@@ -719,6 +725,7 @@ Write-Output "passed=$($cases.Count)"
     )
     .expect("write archive adversarial probe");
     Command::new("powershell.exe")
+        .env_remove("PSModulePath")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&probe)
         .env(
@@ -758,6 +765,7 @@ pub fn run_external_output_override_probe(
 ) -> Output {
     let _process_guard = checkpoint_process_test_lock();
     Command::new("powershell.exe")
+        .env_remove("PSModulePath")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(repo_root().join("scripts/New-RustMigrationCheckpoint.ps1"))
         .arg("-RepoRoot")
@@ -783,6 +791,7 @@ pub fn run_external_output_override_probe(
 
 fn run_checkpoint_with_stamp(fixture: &Fixture, stamp: &str) -> Output {
     Command::new("powershell.exe")
+        .env_remove("PSModulePath")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(repo_root().join("scripts/New-RustMigrationCheckpoint.ps1"))
         .arg("-RepoRoot")
@@ -840,6 +849,7 @@ pub fn run_process_enumeration_failure_probe() -> Output {
     );
     Command::new("powershell.exe")
         .args(["-NoProfile", "-Command", &command])
+        .env_remove("PSModulePath")
         .output()
         .expect("run fail-closed process enumeration probe")
 }
@@ -856,6 +866,7 @@ $null = Get-CdrCheckpointEvidenceBundle `
     -ExpectedRuntimeSha256 $env:CDR_RUNTIME_SHA256
 ";
     Command::new(shell)
+        .env_remove("PSModulePath")
         .args(["-NoProfile", "-Command", command])
         .env(
             "CDR_EVIDENCE_MODULE",
@@ -886,6 +897,7 @@ if ($env:CDR_EVIDENCE_KIND -ceq 'soak') {
 }
 ";
     Command::new(shell)
+        .env_remove("PSModulePath")
         .args(["-NoProfile", "-Command", command])
         .env(
             "CDR_EVIDENCE_CONTRACT_MODULE",
@@ -924,6 +936,7 @@ if ($partials.Count -ne 0) { throw 'Temporary partial archive survived failure' 
 Write-Output 'publish_failure_clean'
 ";
     Command::new("powershell.exe")
+        .env_remove("PSModulePath")
         .args(["-NoProfile", "-Command", command])
         .env(
             "CDR_ARCHIVE_PUBLISH_MODULE",
@@ -1078,6 +1091,7 @@ Write-Output (
 )
 "#;
     Command::new(shell)
+        .env_remove("PSModulePath")
         .args(["-NoProfile", "-Command", command])
         .env(
             "CDR_PROCESS_SAFETY_MODULE",

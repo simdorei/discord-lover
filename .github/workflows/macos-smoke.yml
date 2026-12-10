@@ -2,6 +2,11 @@ name: macOS smoke
 
 on:
   workflow_dispatch:
+    inputs:
+      base_sha:
+        description: Full immutable comparison-base commit SHA (40 hexadecimal characters)
+        required: true
+        type: string
 
 jobs:
   macos-smoke:
@@ -15,21 +20,42 @@ jobs:
           node-version: "24"
       - name: Verify portable browser host contracts
         run: node --test experiments/browser-host/authority.test.mjs
+      - name: Verify AGY routing performance contract
+        env:
+          CDR_AGY_PERFORMANCE_REPORT: ${{ runner.temp }}/agy-routing-performance-${{ github.run_id }}-${{ github.run_attempt }}.json
+        run: |
+          set -euo pipefail
+          if [[ -e "${CDR_AGY_PERFORMANCE_REPORT}" ]]; then
+            echo 'CDR_AGY_PERFORMANCE_REPORT must not already exist' >&2
+            exit 1
+          fi
+          cargo test --locked -p cdr-runtime --lib agy::routing::tests::agy_gateway_route_performance_contract_five_interleaved_runs -- --exact --test-threads=1 --nocapture
+          if [[ ! -s "${CDR_AGY_PERFORMANCE_REPORT}" ]]; then
+            echo 'CDR_AGY_PERFORMANCE_REPORT was not written by the performance contract' >&2
+            exit 1
+          fi
       - name: Verify pinned Rust workspace
         run: |
           set -euo pipefail
           rustup show active-toolchain
           cargo fmt --all -- --check
           cargo build --workspace --locked
-          cargo test --workspace --locked --all-targets --no-fail-fast -- --test-threads=2
+          cargo test --workspace --locked --all-targets --no-fail-fast -- --test-threads=2 --exact --skip agy::routing::tests::agy_gateway_route_performance_contract_five_interleaved_runs
           cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Verify packaged plugin cachebuster
         if: >-
+          github.event_name == 'workflow_dispatch' ||
           github.event_name == 'pull_request' ||
-          github.event.before != '0000000000000000000000000000000000000000'
+          (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000')
         env:
-          PLUGIN_VERSION_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: ./target/debug/cdr-pro-helper verify-cachebuster --repo-root .
+          PLUGIN_VERSION_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before || inputs.base_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${PLUGIN_VERSION_BASE_REF:-}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo 'PLUGIN_VERSION_BASE_REF must be a nonempty 40-character hexadecimal commit SHA' >&2
+            exit 1
+          fi
+          ./target/debug/cdr-pro-helper verify-cachebuster --repo-root .
       - name: Verify native Pro and installation contracts
         run: |
           set -euo pipefail
