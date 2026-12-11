@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -23,6 +26,34 @@ use ledger::{Decision, Ledger};
 const PROTOCOL: u32 = 1;
 const MAX_FRAME: usize = 128 * 1024;
 const MARKER: &str = ".codex_discord_agy.control.json";
+const MARKER_LOCK: &str = ".codex_discord_agy.control.lock";
+
+struct CancelOnDrop(Arc<AtomicBool>);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn persist_marker_sync(marker: &Path, bytes: &[u8], cancel: &AtomicBool) -> Result<()> {
+    use std::io::Write;
+    let parent = marker.parent().expect("marker parent");
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(parent.join(MARKER_LOCK))?;
+    lock.lock()?;
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    cdr_windows_native::atomic_replace(file.path(), marker)?;
+    Ok(())
+}
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Binding {
@@ -101,11 +132,54 @@ struct Endpoint {
     #[cfg(test)]
     settings_read: Option<Arc<tests::SettingsReadBarrier>>,
 }
+async fn persist_control_marker(
+    marker: PathBuf,
+    bytes: Vec<u8>,
+    listener: &mut Option<NamedPipeServer>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<bool> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let thread_cancel = Arc::clone(&cancel);
+    std::thread::Builder::new()
+        .name("agy-control-marker".into())
+        .spawn(move || {
+            let _ = tx.send(persist_marker_sync(&marker, &bytes, &thread_cancel));
+        })?;
+    let marker_deadline = tokio::time::Instant::now() + super::blocking::DB_BUDGET;
+    let persisted = tokio::select! {
+        biased;
+        _ = shutdown.changed() => {
+            cancel.store(true, Ordering::Release);
+            drop(listener.take());
+            let _ = rx.await;
+            return Ok(false);
+        }
+        result = tokio::time::timeout_at(marker_deadline, &mut rx) => result,
+    };
+    match persisted {
+        Ok(Ok(Ok(()))) => Ok(true),
+        Ok(Ok(Err(error))) => Err(error),
+        _ => {
+            cancel.store(true, Ordering::Release);
+            drop(listener.take());
+            let _ = rx.await;
+            Err(AgyError::Invalid(
+                "AGY control marker write timed out or exited unexpectedly".into(),
+            ))
+        }
+    }
+}
+
 async fn serve(
     manager: Arc<AgyManager>,
     root: PathBuf,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
+    if *shutdown.borrow() || shutdown.has_changed().is_err() {
+        return Ok(());
+    }
     let root = root.canonicalize()?;
     let own = native::identity(std::process::id())?;
     let binding = Binding {
@@ -116,22 +190,13 @@ async fn serve(
         creation: own.creation,
     };
     let name = pipe_name(&root);
-    let mut listener = native::pipe(&name, true)?;
+    let mut listener_slot = Some(native::pipe(&name, true)?);
     let marker = root.join(MARKER);
     let bytes = serde_json::to_vec(&binding)?;
-    manager
-        .ownership
-        .worker()?
-        .call(move || {
-            use std::io::Write;
-            let mut file =
-                tempfile::NamedTempFile::new_in(marker.parent().expect("marker parent"))?;
-            file.write_all(&bytes)?;
-            file.as_file().sync_all()?;
-            cdr_windows_native::atomic_replace(file.path(), &marker)?;
-            Ok(())
-        })
-        .await?;
+    if !persist_control_marker(marker, bytes, &mut listener_slot, &mut shutdown).await? {
+        return Ok(());
+    }
+    let mut listener = listener_slot.expect("listener retained after marker persistence");
     let (mutations, mut requests) = mpsc::channel(32);
     let endpoint = Endpoint {
         binding,

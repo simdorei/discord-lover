@@ -244,6 +244,18 @@ struct Manager {
     cleaning: Option<JoinHandle<Result<()>>>,
     cleanup_started: Option<tokio::time::Instant>,
 }
+fn shutdown_requested(shutdown: &watch::Receiver<bool>) -> bool {
+    *shutdown.borrow() || shutdown.has_changed().is_err()
+}
+
+async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    while !shutdown_requested(shutdown) {
+        if shutdown.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
 impl Manager {
     fn publish(&mut self) {
         self.view.active = self
@@ -289,31 +301,153 @@ impl Manager {
         }
         true
     }
-    async fn initialize(&mut self) -> Result<()> {
+    async fn wait_for_startup_storage(
+        &self,
+        worker: &super::blocking::BlockingWorker,
+        deadline: tokio::time::Instant,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<bool> {
+        if !worker.uncertain() && worker.idle() {
+            return Ok(true);
+        }
+        while !worker.idle() {
+            if shutdown_requested(shutdown) {
+                return Ok(false);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let delay = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(10));
+            tokio::select! {
+                biased;
+                () = wait_for_shutdown(shutdown) => return Ok(false),
+                () = tokio::time::sleep(delay) => {}
+            }
+        }
+        if shutdown_requested(shutdown) {
+            return Ok(false);
+        }
+        if !self.quiescent() {
+            return Err(AgyError::Invalid(
+                "AGY storage is still settling; recovery is blocked".into(),
+            ));
+        }
+        worker.allow_recovery_after_quiescence()?;
+        Ok(true)
+    }
+    async fn refresh_startup_ownership(
+        &mut self,
+        worker: &super::blocking::BlockingWorker,
+        deadline: tokio::time::Instant,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Option<Option<AgyError>>> {
+        if self.handle.ownership.available() {
+            return Ok(Some(None));
+        }
+        loop {
+            if shutdown_requested(shutdown) {
+                return Ok(None);
+            }
+            let refresh_result = tokio::select! {
+                biased;
+                () = wait_for_shutdown(shutdown) => return Ok(None),
+                result = self.handle.ownership.refresh_until(&self.resources.mirror_db, deadline) => result,
+            };
+            match refresh_result {
+                Ok(()) => {
+                    if self.view.detail.starts_with("AGY 소유권 확인 보류:") {
+                        self.view.detail.clear();
+                    }
+                    return Ok(Some(None));
+                }
+                Err(error)
+                    if super::ownership::is_transient_sqlite_busy(&error)
+                        && !worker.uncertain() =>
+                {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining <= Duration::from_millis(25) {
+                        self.view.detail = format!("AGY 소유권 확인 보류: {error}");
+                        return Ok(Some(Some(error)));
+                    }
+                    tokio::select! {
+                        biased;
+                        () = wait_for_shutdown(shutdown) => return Ok(None),
+                        () = tokio::time::sleep(Duration::from_millis(25)) => {}
+                    }
+                }
+                Err(error) => {
+                    if worker.uncertain() {
+                        return Err(error);
+                    }
+                    self.view.detail = format!("AGY 소유권 확인 보류: {error}");
+                    return Ok(Some(Some(error)));
+                }
+            }
+        }
+    }
+    async fn initialize(&mut self, shutdown: &mut watch::Receiver<bool>) -> Result<bool> {
+        let deadline = tokio::time::Instant::now() + super::blocking::DB_BUDGET;
+        let worker = self.handle.ownership.worker()?;
+        if !self
+            .wait_for_startup_storage(&worker, deadline, shutdown)
+            .await?
+        {
+            return Ok(false);
+        }
+        let Some(mut ownership_error) = self
+            .refresh_startup_ownership(&worker, deadline, shutdown)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if shutdown_requested(shutdown) {
+            return Ok(false);
+        }
         let path = self.resources.settings_path.clone();
-        let writer = self
-            .handle
-            .ownership
-            .worker()?
-            .call(move || Configuration::acquire(&path))
-            .await?;
+        let writer = tokio::select! {
+            biased;
+            () = wait_for_shutdown(shutdown) => return Ok(false),
+            result = worker.call_until(deadline, move || Configuration::acquire(&path)) => result?,
+        };
         self.writer = Some(Arc::clone(&writer));
         let settings = writer.snapshot()?;
         if let Some(settings) = settings {
             let enabled = settings.enabled;
             self.cache(settings);
             if enabled {
+                if let Some(error) = ownership_error.take() {
+                    return Err(error);
+                }
+                if shutdown_requested(shutdown) {
+                    return Ok(false);
+                }
                 self.begin_activation()?;
             }
         }
-        Ok(())
+        Ok(true)
     }
     async fn run(&mut self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
-        if let Err(error) = self.initialize().await {
-            self.view
-                .transition(Phase::SetupRequired, error.to_string());
+        if shutdown_requested(&shutdown) {
+            return self.shutdown_cleanup().await;
+        }
+        match self.initialize(&mut shutdown).await {
+            Ok(true) => {}
+            Ok(false) => return self.shutdown_cleanup().await,
+            Err(error) => {
+                if shutdown_requested(&shutdown) {
+                    return self.shutdown_cleanup().await;
+                }
+                self.view
+                    .transition(Phase::SetupRequired, error.to_string());
+            }
         }
         self.publish();
+        if shutdown_requested(&shutdown) {
+            return self.shutdown_cleanup().await;
+        }
         let mut tick = tokio::time::interval(Duration::from_millis(50));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {

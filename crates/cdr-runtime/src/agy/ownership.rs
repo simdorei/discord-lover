@@ -35,7 +35,19 @@ pub(super) struct Snapshot {
     pub revision: u64,
     pub agy: HashMap<u64, Option<u64>>,
     pub codex: HashSet<u64>,
+    pub codex_remembered: HashMap<u64, u64>,
     pub verified: HashMap<u64, (Option<u64>, u64)>,
+}
+
+pub(super) fn is_transient_sqlite_busy(error: &AgyError) -> bool {
+    matches!(
+        error,
+        AgyError::Sql(rusqlite::Error::SqliteFailure(err, _))
+            if matches!(
+                err.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
 }
 
 pub struct AgyOwnership {
@@ -119,8 +131,11 @@ impl AgyOwnership {
             .clone()
             .map_err(AgyError::Invalid)
     }
+    pub(super) fn available(&self) -> bool {
+        self.snapshot.read().is_ok_and(|s| s.available)
+    }
     pub async fn ensure_loaded(&self, mirror_db: &Path) -> Result<()> {
-        if self.snapshot.read().is_ok_and(|s| s.available) {
+        if self.available() {
             return Ok(());
         }
         let outcome = self
@@ -142,34 +157,64 @@ impl AgyOwnership {
                 result.map_err(|e: AgyError| e.to_string())
             })
             .await;
+        if self.available() {
+            return Ok(());
+        }
         outcome.clone().map_err(AgyError::Invalid)
     }
     pub(super) async fn refresh(&self, mirror_db: &Path) -> Result<()> {
+        self.refresh_until(
+            mirror_db,
+            tokio::time::Instant::now() + super::blocking::DB_BUDGET,
+        )
+        .await
+    }
+    pub(super) async fn refresh_until(
+        &self,
+        mirror_db: &Path,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let base_revision = self
+            .snapshot
+            .read()
+            .map_err(|_| AgyError::Invalid("Ownership lock poisoned".into()))?
+            .revision;
         let root = self.root.clone();
         let mirror = mirror_db.to_owned();
         let guild = self.guild;
         match self
             .worker()?
-            .call_with_budget(super::blocking::DB_BUDGET, move || {
-                read_snapshot(&root, &mirror, guild)
-            })
+            .call_until(deadline, move || read_snapshot(&root, &mirror, guild))
             .await
         {
             Ok(mut snapshot) => {
-                let prior = self
+                let mut slot = self
                     .snapshot
-                    .read()
+                    .write()
                     .map_err(|_| AgyError::Invalid("Ownership lock poisoned".into()))?;
+                let prior = &*slot;
                 for (id, parent) in &prior.agy {
                     snapshot.agy.entry(*id).or_insert(*parent);
+                }
+                for (&id, &added_at) in &prior.codex_remembered {
+                    if added_at > base_revision {
+                        snapshot.codex.insert(id);
+                        snapshot.codex_remembered.insert(id, added_at);
+                    }
+                }
+                let epoch = self.topology_epoch();
+                for (&id, &(parent, at)) in &prior.verified {
+                    if at == epoch {
+                        snapshot.verified.entry(id).or_insert((parent, at));
+                    }
                 }
                 snapshot
                     .pending_creations
                     .extend(prior.pending_creations.iter().cloned());
                 snapshot.never_configured &= prior.agy.is_empty();
                 snapshot.revision = prior.revision.saturating_add(1);
-                drop(prior);
-                self.replace(snapshot)
+                *slot = Arc::new(snapshot);
+                Ok(())
             }
             Err(error) => {
                 self.unavailable();
@@ -242,7 +287,9 @@ impl AgyOwnership {
     /// Record a freshly created or synced Codex room so AGY routing immediately permits it.
     pub fn remember_codex(&self, id: u64) -> Result<()> {
         self.update(|s| {
+            let next_revision = s.revision.saturating_add(1);
             s.codex.insert(id);
+            s.codex_remembered.insert(id, next_revision);
         })
     }
     pub(super) fn creations_settled(&self, receipt: &str) -> Result<()> {

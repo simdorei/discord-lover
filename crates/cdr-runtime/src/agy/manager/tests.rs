@@ -649,3 +649,60 @@ async fn real_manager_ready_off_recheck_and_corrupt_settings_remain_optional() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn restart_with_enabled_agy_concurrent_control_and_initial_timeout_reaches_ready() {
+    let temp = tempfile::tempdir().unwrap();
+    let r = resources(temp.path());
+    settings(temp.path(), true).write(&r.settings_path).unwrap();
+    let owner = AgyOwnership::for_root(temp.path(), 1);
+    let worker = owner.worker().unwrap();
+    // Simulate a brief >75ms post-restart storage delay leaving the worker temporarily uncertain.
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let timed_out = worker
+        .call_with_budget(Duration::from_millis(15), move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+            Ok(())
+        })
+        .await;
+    assert!(timed_out.is_err());
+    entered_rx.await.unwrap();
+    assert!(worker.uncertain());
+
+    let (stop, shutdown) = watch::channel(false);
+    let managed = AgyManager::start_with_probe(
+        r,
+        shutdown.clone(),
+        Arc::new(HeldProbe {
+            calls: Arc::new(AtomicUsize::new(0)),
+            release: Arc::new(tokio::sync::Semaphore::new(1)),
+            verified: true,
+        }),
+    )
+    .await;
+    #[cfg(windows)]
+    let control = crate::agy::control::Control::start(
+        Arc::clone(&managed.handle),
+        temp.path().to_path_buf(),
+        shutdown,
+    );
+
+    // Release the brief storage stall well inside DB_BUDGET; AGY must settle and reach Ready.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    release_tx.send(()).unwrap();
+    until(&managed.handle, Phase::Ready).await;
+    assert!(managed.handle.status().enabled);
+
+    stop.send(true).unwrap();
+    managed
+        .join(tokio::time::Instant::now() + Duration::from_secs(3))
+        .await
+        .unwrap();
+    #[cfg(windows)]
+    control
+        .join(tokio::time::Instant::now() + Duration::from_secs(3))
+        .await
+        .unwrap();
+}

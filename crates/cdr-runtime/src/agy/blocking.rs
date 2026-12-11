@@ -91,32 +91,49 @@ impl BlockingWorker {
         budget: Duration,
         work: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        self.call_until(tokio::time::Instant::now() + budget, work)
+            .await
+    }
+
+    pub async fn call_until<T: Send + 'static>(
+        &self,
+        deadline: tokio::time::Instant,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         if self.uncertain() {
             return Err(AgyError::Invalid(
                 "AGY storage outcome is uncertain; cleanup/recovery required".into(),
+            ));
+        }
+        let permit = self
+            .sender
+            .try_reserve()
+            .map_err(|_| AgyError::Invalid("AGY storage queue is full or closed".into()))?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(AgyError::Invalid(
+                "AGY storage is still settling; recovery is blocked".into(),
             ));
         }
         let (sender, receiver) = oneshot::channel();
         self.progress.outstanding.fetch_add(1, Ordering::AcqRel);
         let ticket = Ticket(Arc::clone(&self.progress));
         let progress = Arc::clone(&self.progress);
-        self.sender
-            .try_send(Box::new(move || {
-                let _ticket = ticket;
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-                    .unwrap_or_else(|_| {
-                        progress.uncertain.store(true, Ordering::Release);
-                        Err(AgyError::Invalid("AGY storage task panicked".into()))
-                    });
-                // A lost receiver never rolls back or repeats this operation.
-                let _ = sender.send(result);
-            }))
-            .map_err(|_| AgyError::Invalid("AGY storage queue is full or closed".into()))?;
+        permit.send(Box::new(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                .unwrap_or_else(|_| {
+                    progress.uncertain.store(true, Ordering::Release);
+                    Err(AgyError::Invalid("AGY storage task panicked".into()))
+                });
+            // Send `(result, ticket)` together so delivery drops `ticket` before returning
+            // (guaranteeing `idle()`), while abandonment drops `result` before `ticket`.
+            let _ = sender.send((result, ticket));
+        }));
         let mut awaiting = Awaiting {
             progress: Arc::clone(&self.progress),
             answered: false,
         };
-        if let Ok(Ok(result)) = tokio::time::timeout(budget, receiver).await {
+        if let Ok(Ok((result, ticket))) = tokio::time::timeout_at(deadline, receiver).await {
+            drop(ticket);
             awaiting.answered = true;
             result
         } else {
@@ -167,5 +184,56 @@ mod tests {
         assert_eq!(committed.load(Ordering::SeqCst), 1);
         worker.allow_recovery_after_quiescence().unwrap();
         assert_eq!(worker.call(|| Ok(7)).await.unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn worker_is_idle_immediately_after_call_returns_and_waits_for_abandoned_drop() {
+        struct HoldOnDrop {
+            entered: Option<std::sync::mpsc::Sender<()>>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+        impl Drop for HoldOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.entered.take() {
+                    let _ = tx.send(());
+                }
+                let _ = self.release.recv_timeout(Duration::from_secs(2));
+            }
+        }
+        let worker = BlockingWorker::start().unwrap();
+        for i in 0..32 {
+            assert_eq!(worker.call(move || Ok(i)).await.unwrap(), i);
+            assert!(
+                worker.idle(),
+                "worker must be idle synchronously when call() returns"
+            );
+        }
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (work_tx, work_rx) = std::sync::mpsc::channel();
+        let res = worker
+            .call_with_budget(Duration::from_millis(15), move || {
+                let _ = work_rx.recv_timeout(Duration::from_secs(2));
+                Ok(HoldOnDrop {
+                    entered: Some(entered_tx),
+                    release: release_rx,
+                })
+            })
+            .await;
+        assert!(res.is_err());
+        work_tx.send(()).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            !worker.idle(),
+            "abandoned result Drop must finish before worker reports idle"
+        );
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !worker.idle() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 }
