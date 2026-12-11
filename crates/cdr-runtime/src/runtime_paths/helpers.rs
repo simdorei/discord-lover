@@ -181,6 +181,34 @@ pub(super) fn expand_home(path: &str, user_home: &Path) -> PathBuf {
     }
 }
 
+#[cfg(windows)]
+pub(super) fn normalized_slash_lower(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/").to_lowercase()
+}
+
+#[cfg(windows)]
+pub(super) fn is_windowsapps_execution_alias(path: &Path) -> bool {
+    let normalized = normalized_slash_lower(path);
+    let parts: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
+    let n = parts.len();
+    (n >= 2 && parts[n - 2] == "windowsapps") || (n >= 3 && parts[n - 3] == "windowsapps")
+}
+
+#[cfg(windows)]
+pub(super) fn is_official_store_package_dir_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let parts: Vec<&str> = lower.split('_').collect();
+    parts.len() == 5
+        && parts[0] == "openai.codex"
+        && parts[1].split('.').count() == 4
+        && parts[1]
+            .split('.')
+            .all(|piece| !piece.is_empty() && piece.bytes().all(|byte| byte.is_ascii_digit()))
+        && matches!(parts[2], "x64" | "arm64" | "x86")
+        && parts[3].is_empty()
+        && parts[4] == "2p2nqsd0c76g0"
+}
+
 #[cfg(not(windows))]
 fn is_file(path: &Path) -> bool {
     path.metadata().is_ok_and(|metadata| metadata.is_file())

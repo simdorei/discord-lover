@@ -354,3 +354,46 @@ fn existing_official_store_pin_remains_an_explicit_pin() {
     let paths = RuntimePaths::resolve(&environment, &inputs(root.path(), vec![latest])).unwrap();
     assert_eq!(paths.codex_exe, old);
 }
+
+#[test]
+fn empty_msix_dir_zero_byte_host_and_family_alias_do_not_break_selection() {
+    use cdr_runtime::runtime_paths::PathSource;
+    let root = tempfile::tempdir().unwrap();
+    let missing_msix = root.path().join(
+        "Program Files/WindowsApps/OpenAI.Codex_26.1100.0.0_x64__2p2nqsd0c76g0/app/resources/codex.exe",
+    );
+    fs::create_dir_all(missing_msix.parent().unwrap()).unwrap();
+
+    let broken_host = packaged_codex(root.path(), "26.1111.9664.0", "0.169.1");
+    fs::write(broken_host.with_file_name("codex-code-mode-host.exe"), b"").unwrap();
+    let healthy = packaged_codex(root.path(), "26.1201.5006.0", "0.169.1");
+    let family_alias = root
+        .path()
+        .join("Microsoft/WindowsApps/OpenAI.Codex_2p2nqsd0c76g0/codex.exe");
+    fs::create_dir_all(family_alias.parent().unwrap()).unwrap();
+    fs::write(&family_alias, b"alias").unwrap();
+
+    let paths = RuntimePaths::resolve(
+        &BTreeMap::new(),
+        &PathInputs::new(
+            root.path().to_owned(),
+            root.path().join("home"),
+            vec![missing_msix, broken_host, healthy.clone()],
+            vec![family_alias],
+        ),
+    )
+    .unwrap();
+    assert_eq!(paths.codex_exe, healthy);
+    assert_eq!(paths.codex_exe_source, PathSource::StorePackage);
+
+    // A 0-byte CLI stub must fail closed rather than downgrade or execute.
+    let stub = root.path().join("stub/codex.exe");
+    fs::create_dir_all(stub.parent().unwrap()).unwrap();
+    fs::write(&stub, b"").unwrap();
+    let err = RuntimePaths::resolve(
+        &BTreeMap::from([("CODEX_EXE".into(), stub.display().to_string())]),
+        &inputs(root.path(), vec![healthy]),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("empty_executable_stub"), "{err}");
+}

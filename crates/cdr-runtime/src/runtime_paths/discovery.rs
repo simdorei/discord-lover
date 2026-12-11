@@ -55,6 +55,7 @@ pub fn discover_inputs(
     let path_candidates = environment_value(environment, "PATH")?
         .into_iter()
         .flat_map(|raw| env::split_paths(raw))
+        .filter(|directory| allowed_path_entry(directory))
         .map(|directory| directory.join(executable_name()))
         .map(|candidate| observed_file(&candidate).map(|exists| exists.then_some(candidate)))
         .collect::<Result<Vec<_>, _>>()?
@@ -110,10 +111,52 @@ fn executables_below(root: &Path) -> Result<Vec<PathBuf>, PathDiscoveryError> {
 }
 
 #[cfg(windows)]
+fn allowed_path_entry(dir: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    if dir.as_os_str().is_empty() {
+        return false;
+    }
+    let mut components = dir.components();
+    let prefix_ok = matches!(
+        components.next(),
+        Some(Component::Prefix(prefix))
+            if matches!(
+                prefix.kind(),
+                Prefix::Disk(_)
+                    | Prefix::VerbatimDisk(_)
+                    | Prefix::UNC(_, _)
+                    | Prefix::VerbatimUNC(_, _)
+            )
+    );
+    if !prefix_ok || !matches!(components.next(), Some(Component::RootDir)) {
+        return false;
+    }
+    components.all(|component| match component {
+        Component::Normal(seg) => seg
+            .to_string_lossy()
+            .chars()
+            .all(|ch| !ch.is_control() && !matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*')),
+        _ => false,
+    })
+}
+
+#[cfg(not(windows))]
+const fn allowed_path_entry(_dir: &Path) -> bool {
+    true
+}
+
+#[cfg(windows)]
 fn observed_file(path: &Path) -> Result<bool, PathDiscoveryError> {
+    const ERROR_CANT_ACCESS_FILE: i32 = 1920;
     match fs::metadata(path) {
         Ok(metadata) => Ok(metadata.is_file()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error)
+            if error.raw_os_error() == Some(ERROR_CANT_ACCESS_FILE)
+                && super::helpers::is_windowsapps_execution_alias(path) =>
+        {
+            Ok(true)
+        }
         Err(error) => Err(PathDiscoveryError::Observation {
             path: path.to_owned(),
             message: error.to_string(),
@@ -191,4 +234,28 @@ fn first_path(
 
 const fn executable_name() -> &'static str {
     if cfg!(windows) { "codex.exe" } else { "codex" }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_path_filter_skips_empty_relative_device_and_bad_chars() {
+        assert!(allowed_path_entry(Path::new(r"C:\bin")));
+        assert!(allowed_path_entry(Path::new(r"\\server\share\bin")));
+        for bad in [
+            "",
+            ".",
+            "rel\\bin",
+            r"\root-rel",
+            r"C:drive-rel",
+            r"C:\bin\..\other",
+            r"C:\Windows\bad|name",
+            r"\\.\pipe\codex",
+            r"\\?\GlobalRoot\Device\HarddiskVolume1\bin",
+        ] {
+            assert!(!allowed_path_entry(Path::new(bad)), "should reject {bad}");
+        }
+    }
 }

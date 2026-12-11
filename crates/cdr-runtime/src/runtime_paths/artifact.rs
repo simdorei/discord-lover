@@ -16,12 +16,13 @@ pub struct ArtifactFile {
     pub sha256: String,
 }
 
-pub(super) fn locked_file(path: &Path) -> Result<File, RuntimePathError> {
+pub(super) fn open_locked_file(path: &Path) -> std::io::Result<File> {
     // FILE_SHARE_READ only: no writer or rename/delete can race the retained lease.
-    OpenOptions::new()
-        .read(true)
-        .share_mode(1)
-        .open(path)
+    OpenOptions::new().read(true).share_mode(1).open(path)
+}
+
+pub(super) fn locked_file(path: &Path) -> Result<File, RuntimePathError> {
+    open_locked_file(path)
         .map_err(|error| failed(format!("artifact unavailable {}: {error}", path.display())))
 }
 
@@ -53,6 +54,9 @@ fn fingerprint(
         }
         hash.update(&block[..count]);
         bytes += count as u64;
+    }
+    if bytes == 0 {
+        return Err(failed(format!("empty_artifact: {}", path.display())));
     }
     Ok(ArtifactFile {
         path: path.to_owned(),
@@ -106,7 +110,16 @@ pub(super) fn lease(
     files
         .iter()
         .map(|expected| {
-            let mut file = locked_file(&expected.path)?;
+            let mut file = open_locked_file(&expected.path).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    failed(format!("artifact_vanished: {}", expected.path.display()))
+                } else {
+                    failed(format!(
+                        "artifact unavailable {}: {error}",
+                        expected.path.display()
+                    ))
+                }
+            })?;
             if fingerprint(&expected.path, &mut file, deadline)? != *expected {
                 return Err(failed(format!(
                     "artifact_changed: {}",

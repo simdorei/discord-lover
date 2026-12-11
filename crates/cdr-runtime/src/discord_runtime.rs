@@ -79,7 +79,7 @@ pub async fn run(
 ) -> Result<(), DiscordRuntimeError> {
     let root = std::env::current_dir().map_err(DiscordRuntimeError::CurrentDirectory)?;
     let startup_deadline = std::time::Instant::now() + cdr_app_server::APP_SERVER_STARTUP_TIMEOUT;
-    let paths = RuntimePaths::discover(
+    let mut paths = RuntimePaths::discover(
         environment,
         &root,
         startup_deadline,
@@ -103,7 +103,9 @@ pub async fn run(
     eprintln!("manual_reserve_retirement: {retirement:?}");
 
     let server = start_app_server(
-        &paths,
+        &mut paths,
+        environment,
+        &root,
         drain_controller.runtime_id(),
         config.startup_channel_id,
         startup_deadline,
@@ -387,15 +389,47 @@ pub async fn run(
 }
 
 async fn start_app_server(
-    paths: &RuntimePaths,
+    paths: &mut RuntimePaths,
+    environment: &std::collections::BTreeMap<String, String>,
+    root: &std::path::Path,
     runtime_id: &str,
     startup_channel_id: Option<u64>,
     startup_deadline: std::time::Instant,
     local_computer_enabled: bool,
 ) -> Result<Arc<ResidentAppServer>, AppServerError> {
-    let mut config = paths
-        .app_server_config(startup_deadline)
-        .map_err(|e| AppServerError::StartupHeld(e.to_string()))?;
+    let mut config = match paths.app_server_config(startup_deadline) {
+        Ok(config) => config,
+        #[cfg(windows)]
+        Err(error)
+            if paths.codex_exe_source == crate::runtime_paths::PathSource::StorePackage
+                && error.to_string().contains("artifact_vanished:") =>
+        {
+            let mut store_env = environment.clone();
+            store_env.retain(|key, _| !key.eq_ignore_ascii_case("CODEX_EXE"));
+            store_env.insert("CODEX_EXE".into(), "auto".into());
+            let refreshed = RuntimePaths::discover(
+                &store_env,
+                root,
+                startup_deadline,
+                std::time::Duration::from_secs(8),
+            )
+            .map_err(|e| AppServerError::StartupHeld(e.to_string()))?;
+            if refreshed.codex_exe_source != crate::runtime_paths::PathSource::StorePackage {
+                return Err(AppServerError::StartupHeld(
+                    "Store refresh did not yield an official Store package".into(),
+                ));
+            }
+            paths.codex_exe = refreshed.codex_exe;
+            paths.codex_exe_source = refreshed.codex_exe_source;
+            paths.codex_selection = refreshed.codex_selection;
+            paths
+                .app_server_config(startup_deadline)
+                .map_err(|e| AppServerError::StartupHeld(e.to_string()))?
+        }
+        Err(error) => return Err(AppServerError::StartupHeld(error.to_string())),
+    };
+    #[cfg(not(windows))]
+    let _ = (environment, root);
     crate::local_computer::configure_available(&mut config, local_computer_enabled)?;
     let fence = Arc::new(RuntimeDeadGenerationFence::new(
         paths.mirror_db.clone(),

@@ -334,11 +334,153 @@ pub fn settings_identity(home: &Path, root: &Path, deadline: Instant) -> Result<
     .map_err(|e| e.to_string())
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AppxStatus {
+    Bits(u32),
+    Text(String),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StorePackageOutput {
+    Path(PathBuf),
+    Record {
+        #[serde(alias = "PackageFullName")]
+        package_full_name: String,
+        #[serde(default, alias = "InstallLocation")]
+        install_location: Option<String>,
+        #[serde(default, alias = "Status")]
+        status: Option<AppxStatus>,
+        #[serde(default, alias = "IsPartiallyStaged")]
+        is_partially_staged: Option<bool>,
+    },
+}
+
+fn appx_status_bits(status: &AppxStatus) -> Option<u32> {
+    match status {
+        AppxStatus::Bits(bits) => Some(*bits),
+        AppxStatus::Text(text) => {
+            let mut bits = 0_u32;
+            let mut saw_any = false;
+            for part in text.split(',') {
+                let token = part.trim();
+                if token.is_empty() {
+                    return None;
+                }
+                saw_any = true;
+                bits |= match token.to_ascii_lowercase().as_str() {
+                    "ok" => 0,
+                    "verifyerror" | "verifyfail" => 1,
+                    "licenseissue" => 2,
+                    "modified" => 4,
+                    "tampered" => 2048,
+                    "disabled" => 8,
+                    "dependencyissue" => 16,
+                    "dataoffline" => 32,
+                    "packageoffline" => 64,
+                    "needsremediation" => 128,
+                    "deploymentinprogress" => 256,
+                    "notavailable" => 512,
+                    "servicing" => 1024,
+                    _ => return None,
+                };
+            }
+            saw_any.then_some(bits)
+        }
+    }
+}
+
+fn parse_store_packages(stdout: &[u8]) -> Result<Vec<PathBuf>, String> {
+    const HOLD_BITS: u32 = 1 | 2 | 4 | 2048;
+    const INELIGIBLE_BITS: u32 = 8 | 16 | 32 | 64 | 128 | 256 | 512;
+    const KNOWN_BITS: u32 = HOLD_BITS | INELIGIBLE_BITS | 1024;
+    let body = stdout.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(stdout);
+    let rows: Vec<StorePackageOutput> = serde_json::from_slice(body)
+        .map_err(|e| format!("invalid Store package observation: {e}"))?;
+    let mut paths = Vec::new();
+    for row in rows {
+        match row {
+            StorePackageOutput::Path(path) => {
+                if !path.as_os_str().is_empty() {
+                    paths.push(path);
+                }
+            }
+            StorePackageOutput::Record {
+                package_full_name,
+                install_location,
+                status,
+                is_partially_staged,
+            } => {
+                if let Some(status) = status.as_ref() {
+                    let Some(bits) = appx_status_bits(status) else {
+                        return Err(format!(
+                            "Store package has unrecognised status ({package_full_name}); selection held"
+                        ));
+                    };
+                    if (bits & HOLD_BITS) != 0 || (bits & !KNOWN_BITS) != 0 {
+                        return Err(format!(
+                            "Store package integrity/status requires attention ({package_full_name}); selection held"
+                        ));
+                    }
+                    if (bits & INELIGIBLE_BITS) != 0 {
+                        continue;
+                    }
+                } else if is_partially_staged != Some(true) {
+                    return Err(format!(
+                        "Store package status missing ({package_full_name}); selection held"
+                    ));
+                }
+                if is_partially_staged == Some(true)
+                    || !super::helpers::is_official_store_package_dir_name(&package_full_name)
+                {
+                    continue;
+                }
+                let Some(loc_text) = install_location
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let root = PathBuf::from(loc_text);
+                if root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_none_or(|n| n != package_full_name)
+                {
+                    continue;
+                }
+                let exe = root.join(r"app\resources\codex.exe");
+                match std::fs::metadata(&exe) {
+                    Ok(meta) if meta.is_file() => {
+                        if let (Ok(canon_root), Ok(canon_exe)) =
+                            (std::fs::canonicalize(&root), std::fs::canonicalize(&exe))
+                            && canon_exe.starts_with(&canon_root)
+                        {
+                            paths.push(exe);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(format!(
+                            "cannot observe Store executable {}: {err}",
+                            exe.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(paths)
+}
+
 fn store_packages(deadline: Instant) -> Result<Vec<PathBuf>, String> {
     let windows =
         std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:/Windows"), PathBuf::from);
     let shell = windows.join("System32/WindowsPowerShell/v1.0/powershell.exe");
-    let script = "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $p=@(Get-AppxPackage -Name OpenAI.Codex -ErrorAction Stop | Where-Object { $_.PackageFamilyName -eq 'OpenAI.Codex_2p2nqsd0c76g0' } | ForEach-Object { Join-Path $_.InstallLocation 'app\\resources\\codex.exe' }); ConvertTo-Json -InputObject $p -Compress";
+    let script = "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $p=@(Get-AppxPackage -Name OpenAI.Codex -ErrorAction Stop | Where-Object { $_.PackageFamilyName -eq 'OpenAI.Codex_2p2nqsd0c76g0' } | Select-Object PackageFullName,InstallLocation,Status,IsPartiallyStaged); ConvertTo-Json -InputObject $p -Compress";
     let output = cdr_windows_native::capture_bounded(
         &shell,
         &[
@@ -357,6 +499,67 @@ fn store_packages(deadline: Instant) -> Result<Vec<PathBuf>, String> {
     if output.code != 0 {
         return Err("Store package registration not observable; automatic selection held".into());
     }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("invalid Store package observation: {e}"))
+    parse_store_packages(&output.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_store_packages_skips_empty_not_available_and_partial_and_holds_tampered() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_empty = "OpenAI.Codex_26.1100.0.0_x64__2p2nqsd0c76g0";
+        let empty_root = dir.path().join(pkg_empty);
+        std::fs::create_dir_all(&empty_root).unwrap();
+
+        let pkg_ok = "OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0";
+        let ok_root = dir.path().join(pkg_ok);
+        let ok_exe = ok_root.join(r"app\resources\codex.exe");
+        std::fs::create_dir_all(ok_exe.parent().unwrap()).unwrap();
+        std::fs::write(&ok_exe, b"MZ").unwrap();
+
+        let payload = serde_json::json!([
+            {
+                "PackageFullName": pkg_empty,
+                "InstallLocation": empty_root,
+                "Status": 0,
+                "IsPartiallyStaged": false
+            },
+            {
+                "PackageFullName": pkg_ok,
+                "InstallLocation": "",
+                "Status": 0,
+                "IsPartiallyStaged": false
+            },
+            {
+                "PackageFullName": pkg_ok,
+                "InstallLocation": ok_root,
+                "Status": 512,
+                "IsPartiallyStaged": false
+            },
+            {
+                "PackageFullName": pkg_ok,
+                "InstallLocation": ok_root,
+                "Status": 0,
+                "IsPartiallyStaged": true
+            },
+            {
+                "PackageFullName": pkg_ok,
+                "InstallLocation": ok_root,
+                "Status": 1024,
+                "IsPartiallyStaged": false
+            }
+        ]);
+        let parsed = parse_store_packages(payload.to_string().as_bytes()).unwrap();
+        assert_eq!(parsed, vec![ok_exe]);
+
+        let tampered = serde_json::json!([{
+            "PackageFullName": pkg_ok,
+            "InstallLocation": ok_root,
+            "Status": 2048,
+            "IsPartiallyStaged": false
+        }]);
+        assert!(parse_store_packages(tampered.to_string().as_bytes()).is_err());
+    }
 }

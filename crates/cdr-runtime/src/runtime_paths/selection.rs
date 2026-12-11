@@ -3,7 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::helpers::{clean_executable, env_path, expand_home};
+use super::helpers::{
+    clean_executable, env_path, expand_home, is_official_store_package_dir_name,
+    is_windowsapps_execution_alias, normalized_slash_lower,
+};
 use super::version::Version;
 use super::{PathInputs, PathSource, RuntimePathError};
 use serde::{Deserialize, Serialize};
@@ -54,7 +57,15 @@ pub(super) fn select(
         } else {
             inputs.root.join(configured)
         };
-        return pinned(path, deadline);
+        return match pinned(path, deadline) {
+            Ok(selection) => Ok(selection),
+            Err(RuntimePathError::ConfiguredExecutableMissing(missing))
+                if official_store_executable(&missing) =>
+            {
+                automatic(home, inputs, deadline, true)
+            }
+            Err(error) => Err(error),
+        };
     }
     automatic(home, inputs, deadline, false)
 }
@@ -82,21 +93,12 @@ fn official_store_executable(path: &Path) -> bool {
         return false;
     }
     let n = parts.len();
-    let package_parts: Vec<&str> = parts[n - 4].split('_').collect();
     parts[n - 6] == "program files"
         && parts[n - 5] == "windowsapps"
+        && is_official_store_package_dir_name(parts[n - 4])
         && parts[n - 3] == "app"
         && parts[n - 2] == "resources"
         && parts[n - 1] == "codex.exe"
-        && package_parts.len() == 5
-        && package_parts[0] == "openai.codex"
-        && package_parts[1].split('.').count() == 4
-        && package_parts[1]
-            .split('.')
-            .all(|piece| !piece.is_empty() && piece.bytes().all(|byte| byte.is_ascii_digit()))
-        && matches!(package_parts[2], "x64" | "arm64" | "x86")
-        && package_parts[3].is_empty()
-        && package_parts[4] == "2p2nqsd0c76g0"
 }
 
 fn pinned(path: PathBuf, deadline: Instant) -> Result<CodexSelection, RuntimePathError> {
@@ -117,10 +119,24 @@ fn pinned(path: PathBuf, deadline: Instant) -> Result<CodexSelection, RuntimePat
         _ => return Err(RuntimePathError::ConfiguredExecutableMissing(path)),
     }
     complete_bundle(&path)?;
-    let version_lease = super::artifact::locked_file(&path)?;
+    let version_lease = super::artifact::open_locked_file(&path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            RuntimePathError::ConfiguredExecutableMissing(path.clone())
+        } else {
+            failed(format!("artifact unavailable {}: {error}", path.display()))
+        }
+    })?;
     let require_host = requires_host(&path);
     let path = cdr_windows_native::resolved_file_path(&version_lease)
         .map_err(|e| failed(e.to_string()))?;
+    if version_lease
+        .metadata()
+        .map_err(|e| failed(format!("cannot observe {}: {e}", path.display())))?
+        .len()
+        == 0
+    {
+        return Err(failed(format!("empty_executable_stub: {}", path.display())));
+    }
     let require_host = require_host || requires_host(&path);
     complete_bundle_at(&path, require_host)?;
     let version = probe_version(&path, deadline)?;
@@ -135,20 +151,19 @@ fn pinned(path: PathBuf, deadline: Instant) -> Result<CodexSelection, RuntimePat
     })
 }
 
-fn automatic(
+fn collect_candidates(
     home: &Path,
     inputs: &PathInputs,
-    deadline: Instant,
     store_only: bool,
-) -> Result<CodexSelection, RuntimePathError> {
+) -> Result<Vec<(PathBuf, PathSource)>, RuntimePathError> {
     let mut candidates: Vec<_> = inputs
         .local_app_candidates
         .iter()
         .filter(|p| !store_only || official_store_executable(p))
         .map(|p| (p.clone(), source(p, PathSource::LocalAppBin)))
         .collect();
-    let sandbox = home.join(".sandbox-bin/codex.exe");
     if !store_only {
+        let sandbox = home.join(".sandbox-bin/codex.exe");
         match fs::metadata(&sandbox) {
             Ok(meta) if meta.is_file() => candidates.push((sandbox, PathSource::SandboxBin)),
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -166,6 +181,16 @@ fn automatic(
                 .map(|p| (p.clone(), source(p, PathSource::Path))),
         );
     }
+    Ok(candidates)
+}
+
+fn automatic(
+    home: &Path,
+    inputs: &PathInputs,
+    deadline: Instant,
+    store_only: bool,
+) -> Result<CodexSelection, RuntimePathError> {
+    let candidates = collect_candidates(home, inputs, store_only)?;
     let mut observations = Vec::new();
     let mut ranked = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -180,9 +205,34 @@ fn automatic(
             continue;
         }
         let require_host = requires_host(&path);
-        let version_lease = super::artifact::locked_file(&path)?;
+        let version_lease = match super::artifact::open_locked_file(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                observations.push(CandidateObservation {
+                    path,
+                    source,
+                    version: None,
+                    rejection: Some("missing_executable".into()),
+                });
+                continue;
+            }
+            Err(error) => {
+                return Err(failed(format!(
+                    "artifact unavailable {}: {error}",
+                    path.display()
+                )));
+            }
+        };
         let path = cdr_windows_native::resolved_file_path(&version_lease)
             .map_err(|e| failed(e.to_string()))?;
+        if version_lease
+            .metadata()
+            .map_err(|e| failed(format!("cannot observe {}: {e}", path.display())))?
+            .len()
+            == 0
+        {
+            return Err(failed(format!("empty_executable_stub: {}", path.display())));
+        }
         let require_host = require_host || requires_host(&path);
         version_leases.push(version_lease);
         let version = probe_version(&path, deadline)?;
@@ -190,13 +240,22 @@ fn automatic(
         let rejection = complete_bundle_at(&path, require_host)
             .err()
             .map(|e| e.to_string());
+        let obs_index = observations.len();
         observations.push(CandidateObservation {
             path: path.clone(),
             source,
             version: Some(version.clone()),
             rejection: rejection.clone(),
         });
-        ranked.push((parsed, path, source, version, rejection, require_host));
+        ranked.push((
+            parsed,
+            path,
+            source,
+            version,
+            rejection,
+            require_host,
+            obs_index,
+        ));
     }
     ranked.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
     let Some(highest) = ranked.first().map(|v| v.0.clone()) else {
@@ -206,32 +265,40 @@ fn automatic(
             RuntimePathError::ExecutableNotFound
         });
     };
-    let chosen = ranked
-        .into_iter()
-        .find(|entry| entry.0 == highest && entry.4.is_none());
-    let Some((_, path, source, version, _, require_host)) = chosen else {
-        return Err(failed(format!(
-            "highest installed Codex version is incomplete; automatic downgrade held: {}",
-            serde_json::to_string(&observations).unwrap_or_default()
-        )));
-    };
-    let artifacts = super::artifact::observe(&path, require_host, deadline)?;
-    Ok(CodexSelection {
-        schema_version: 1,
-        path,
-        source,
-        version,
-        candidates: observations,
-        artifacts,
-    })
+    for (parsed, path, source, version, rejection, require_host, obs_index) in ranked {
+        if parsed != highest || rejection.is_some() {
+            continue;
+        }
+        match super::artifact::observe(&path, require_host, deadline) {
+            Ok(artifacts) => {
+                return Ok(CodexSelection {
+                    schema_version: 1,
+                    path,
+                    source,
+                    version,
+                    candidates: observations,
+                    artifacts,
+                });
+            }
+            Err(error) => {
+                observations[obs_index].rejection = Some(error.to_string());
+            }
+        }
+    }
+    Err(failed(format!(
+        "highest installed Codex version is incomplete; automatic downgrade held: {}",
+        serde_json::to_string(&observations).unwrap_or_default()
+    )))
 }
 
 fn normalize(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/").to_lowercase()
+    normalized_slash_lower(path)
 }
 
 pub(super) fn source(path: &Path, otherwise: PathSource) -> PathSource {
-    if normalize(path).contains("/windowsapps/openai.codex_") {
+    if !is_windowsapps_execution_alias(path)
+        && normalize(path).contains("/windowsapps/openai.codex_")
+    {
         PathSource::StorePackage
     } else {
         otherwise
@@ -239,8 +306,7 @@ pub(super) fn source(path: &Path, otherwise: PathSource) -> PathSource {
 }
 
 fn windows_alias(path: &Path) -> bool {
-    normalize(path).contains("/windowsapps/")
-        && source(path, PathSource::Path) != PathSource::StorePackage
+    is_windowsapps_execution_alias(path)
 }
 
 pub(super) fn complete_bundle(path: &Path) -> Result<(), RuntimePathError> {
@@ -251,7 +317,7 @@ fn complete_bundle_at(path: &Path, require_host: bool) -> Result<(), RuntimePath
     if require_host || requires_host(path) {
         let host = path.with_file_name("codex-code-mode-host.exe");
         match fs::metadata(&host) {
-            Ok(meta) if meta.is_file() => {}
+            Ok(meta) if meta.is_file() && meta.len() > 0 => {}
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 return Err(failed(format!(
                     "cannot observe {}: {error}",
@@ -268,7 +334,8 @@ pub(super) fn requires_host(path: &Path) -> bool {
     let normalized = normalize(path);
     normalized.contains("/openai/codex/bin/")
         || normalized.contains("/.sandbox-bin/")
-        || normalized.contains("/windowsapps/openai.codex_")
+        || (!is_windowsapps_execution_alias(path)
+            && normalized.contains("/windowsapps/openai.codex_"))
 }
 
 pub fn probe_version(path: &Path, deadline: Instant) -> Result<String, RuntimePathError> {
