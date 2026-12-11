@@ -12,7 +12,7 @@ const MAX_CARD: usize = 1800;
 pub(super) const STREAM_LIMIT: usize = 1850;
 pub(super) const STREAM_START_DELAY: Duration = Duration::from_millis(1500);
 
-pub(super) fn format_elapsed(duration: Duration) -> String {
+pub(crate) fn format_elapsed(duration: Duration) -> String {
     let secs = duration.as_secs();
     if secs < 60 {
         format!("{secs}s")
@@ -30,8 +30,10 @@ struct Tool {
     finished: Option<Duration>,
 }
 
-pub(super) struct Card {
+pub(crate) struct Card {
     pub label: String,
+    subject: &'static str,
+    footer: &'static str,
     started: Instant,
     last_activity: Instant,
     thought: String,
@@ -68,11 +70,19 @@ fn head(text: &str, max: usize) -> String {
     format!("{kept}…")
 }
 
+const AGY_FOOTER: &str = "\n(중단: !stop · 추가 지시/방향 전환: 메시지 입력)";
+
 impl Card {
     pub fn new(label: String) -> Self {
+        Self::with_chrome(label, "AGY", AGY_FOOTER)
+    }
+
+    pub(crate) fn with_chrome(label: String, subject: &'static str, footer: &'static str) -> Self {
         let now = Instant::now();
         Self {
             label,
+            subject,
+            footer,
             started: now,
             last_activity: now,
             thought: String::new(),
@@ -82,28 +92,83 @@ impl Card {
         }
     }
 
+    pub(crate) fn touch_activity(&mut self) {
+        self.last_activity = Instant::now();
+    }
+
+    pub(crate) fn append_thought(&mut self, chunk: &str) -> bool {
+        self.last_activity = Instant::now();
+        if chunk.is_empty() {
+            return false;
+        }
+        self.thought.push_str(chunk);
+        // Only the tail is ever shown; keep the buffer bounded.
+        if self.thought.len() > 8 * THOUGHT_TAIL * 4 {
+            let mut cut = self.thought.len() - 2 * THOUGHT_TAIL * 4;
+            while !self.thought.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.thought.drain(..cut);
+        }
+        true
+    }
+
+    pub(crate) fn upsert_tool(
+        &mut self,
+        id: &str,
+        name: Option<String>,
+        title: Option<String>,
+        status: Option<String>,
+        duration_override: Option<Duration>,
+    ) {
+        let now = Instant::now();
+        self.last_activity = now;
+        if let Some(tool) = self.tools.iter_mut().find(|t| t.id == id) {
+            // Updates may carry only the changed fields.
+            for (slot, value) in [
+                (&mut tool.name, name),
+                (&mut tool.title, title),
+                (&mut tool.status, status),
+            ] {
+                if let Some(value) = value {
+                    *slot = value;
+                }
+            }
+            if matches!(tool.status.as_str(), "completed" | "failed") {
+                if let Some(duration) = duration_override {
+                    tool.finished = Some(duration);
+                } else if tool.finished.is_none() {
+                    tool.finished = Some(now.saturating_duration_since(tool.started));
+                }
+            }
+        } else {
+            let status = status.unwrap_or_else(|| "in_progress".into());
+            let finished = matches!(status.as_str(), "completed" | "failed")
+                .then(|| duration_override.unwrap_or(Duration::ZERO));
+            self.tools.push(Tool {
+                id: id.to_owned(),
+                name: name.unwrap_or_default(),
+                title: title.unwrap_or_default(),
+                status,
+                started: now,
+                finished,
+            });
+        }
+    }
+
     /// Folds one update in; `true` when the visible card changed.
     pub fn apply(&mut self, update: &Value) -> bool {
         match update["sessionUpdate"].as_str() {
             Some("agent_thought_chunk") => {
-                self.last_activity = Instant::now();
+                self.touch_activity();
                 let Some(chunk) = update["content"]["text"].as_str() else {
                     return false;
                 };
-                self.thought.push_str(chunk);
-                // Only the tail is ever shown; keep the buffer bounded.
-                if self.thought.len() > 8 * THOUGHT_TAIL * 4 {
-                    let mut cut = self.thought.len() - 2 * THOUGHT_TAIL * 4;
-                    while !self.thought.is_char_boundary(cut) {
-                        cut += 1;
-                    }
-                    self.thought.drain(..cut);
-                }
+                self.append_thought(chunk);
                 true
             }
             Some("tool_call" | "tool_call_update") => {
-                let now = Instant::now();
-                self.last_activity = now;
+                self.touch_activity();
                 let Some(id) = update["toolCallId"].as_str() else {
                     return false;
                 };
@@ -118,43 +183,15 @@ impl Card {
                     field("title"),
                     field("status"),
                 );
-                if let Some(tool) = self.tools.iter_mut().find(|t| t.id == id) {
-                    // Updates may carry only the changed fields.
-                    for (slot, value) in [
-                        (&mut tool.name, name),
-                        (&mut tool.title, title),
-                        (&mut tool.status, status),
-                    ] {
-                        if let Some(value) = value {
-                            *slot = value;
-                        }
-                    }
-                    if matches!(tool.status.as_str(), "completed" | "failed")
-                        && tool.finished.is_none()
-                    {
-                        tool.finished = Some(now.saturating_duration_since(tool.started));
-                    }
-                } else {
-                    let status = status.unwrap_or_else(|| "in_progress".into());
-                    let finished =
-                        matches!(status.as_str(), "completed" | "failed").then_some(Duration::ZERO);
-                    self.tools.push(Tool {
-                        id: id.to_owned(),
-                        name: name.unwrap_or_default(),
-                        title: title.unwrap_or_default(),
-                        status,
-                        started: now,
-                        finished,
-                    });
-                }
+                self.upsert_tool(id, name, title, status, None);
                 true
             }
             Some("agent_message_chunk") => {
-                self.last_activity = Instant::now();
+                self.touch_activity();
                 false
             }
             Some("usage_update") => {
-                self.last_activity = Instant::now();
+                self.touch_activity();
                 if let Some(tokens) = update["usage"]["thoughtTokens"].as_u64() {
                     self.thought_tokens = Some(tokens);
                 }
@@ -198,12 +235,22 @@ impl Card {
     }
 
     pub fn running(&self) -> String {
-        let mut text = format!(
-            "🧠 AGY 추론 및 작업 중… ({} · {} · 활동 {} 전)",
-            self.label,
-            format_elapsed(self.started.elapsed()),
-            format_elapsed(self.last_activity.elapsed()),
-        );
+        let mut text = if self.label.is_empty() {
+            format!(
+                "🧠 {} 추론 및 작업 중… ({} · 활동 {} 전)",
+                self.subject,
+                format_elapsed(self.started.elapsed()),
+                format_elapsed(self.last_activity.elapsed()),
+            )
+        } else {
+            format!(
+                "🧠 {} 추론 및 작업 중… ({} · {} · 활동 {} 전)",
+                self.subject,
+                self.label,
+                format_elapsed(self.started.elapsed()),
+                format_elapsed(self.last_activity.elapsed()),
+            )
+        };
         if let Some(steer) = &self.steer {
             let _ = write!(text, "\n🔄 방향 전환 반영 중: \"{steer}\"");
         }
@@ -217,18 +264,26 @@ impl Card {
             text.push_str("\n🔧 도구 실행:");
             self.tool_lines(&mut text);
         }
-        text.push_str("\n(중단: !stop · 추가 지시/방향 전환: 메시지 입력)");
+        text.push_str(self.footer);
         Self::fit(text)
     }
 
     /// The final card, e.g. `finished("✅ AGY 작업 완료")`.
     pub fn finished(&self, headline: &str) -> String {
-        let mut text = format!(
-            "{headline} ({} · {} · 도구 {}회",
-            self.label,
-            format_elapsed(self.started.elapsed()),
-            self.tools.len()
-        );
+        let mut text = if self.label.is_empty() {
+            format!(
+                "{headline} ({} · 도구 {}회",
+                format_elapsed(self.started.elapsed()),
+                self.tools.len()
+            )
+        } else {
+            format!(
+                "{headline} ({} · {} · 도구 {}회",
+                self.label,
+                format_elapsed(self.started.elapsed()),
+                self.tools.len()
+            )
+        };
         if let Some(tokens) = self.thought_tokens {
             let _ = write!(text, " · 생각 {tokens} 토큰");
         }

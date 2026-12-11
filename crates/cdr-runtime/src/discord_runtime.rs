@@ -125,6 +125,7 @@ pub async fn run(
         eprintln!("rust_ingress_startup_held: {held_ingress}");
     }
     let completion_receiver = server.subscribe_notifications();
+    let codex_progress_receiver = server.subscribe_notifications();
     let server_request_receiver = server.subscribe_server_requests();
     let remote_status = RemoteAgentStatus::default();
     let (queue, executor) = build_executor(
@@ -253,6 +254,17 @@ pub async fn run(
             config.stream_commentary,
             config.app_server_history_read_timeout,
             completion_shutdown_rx,
+        ),
+    ));
+    workers.push(spawn_unit_worker(
+        "codex-progress",
+        worker_exit_notifier.clone(),
+        crate::codex_progress::run(
+            codex_progress_receiver,
+            Arc::clone(&server),
+            paths.mirror_db.clone(),
+            Arc::clone(&http),
+            completion_shutdown.subscribe(),
         ),
     ));
     workers.push(spawn_unit_worker(

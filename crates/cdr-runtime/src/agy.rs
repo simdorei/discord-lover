@@ -26,7 +26,7 @@ pub mod lifecycle;
 pub mod manager;
 pub mod ownership;
 mod processes;
-mod progress;
+pub(crate) mod progress;
 mod rooms;
 pub(crate) mod routing;
 mod runner;

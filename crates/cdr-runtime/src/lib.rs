@@ -17,6 +17,7 @@ pub mod attachments;
 pub mod bridge_state;
 pub mod build_info;
 mod cleanup_refusal;
+mod codex_progress;
 pub mod codex_tools;
 pub mod command_plan;
 pub mod commentary_stream;
