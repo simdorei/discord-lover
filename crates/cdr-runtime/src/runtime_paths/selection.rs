@@ -73,17 +73,26 @@ pub(super) fn select(
 /// A removed Store update is the only explicit missing pin eligible for
 /// rebinding. Unknown paths and unreadable pins still fail closed.
 pub(super) fn expired_official_store_pin(raw: &str, inputs: &PathInputs) -> bool {
+    configured_official_store_pin_path(raw, inputs).is_some_and(|path| {
+        matches!(fs::metadata(&path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+pub(super) fn is_configured_official_store_pin(raw: &str, inputs: &PathInputs) -> bool {
+    configured_official_store_pin_path(raw, inputs).is_some()
+}
+
+fn configured_official_store_pin_path(raw: &str, inputs: &PathInputs) -> Option<PathBuf> {
     let configured = expand_home(raw, &inputs.user_home);
     let path = if configured.is_absolute() {
         configured
     } else {
         inputs.root.join(configured)
     };
-    official_store_executable(&path)
-        && matches!(fs::metadata(&path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    official_store_executable(&path).then_some(path)
 }
 
-fn official_store_executable(path: &Path) -> bool {
+pub(crate) fn official_store_executable(path: &Path) -> bool {
     let normalized = normalize(path);
     let parts: Vec<&str> = normalized
         .split('/')

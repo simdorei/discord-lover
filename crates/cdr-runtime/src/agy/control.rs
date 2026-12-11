@@ -132,6 +132,14 @@ struct Endpoint {
     #[cfg(test)]
     settings_read: Option<Arc<tests::SettingsReadBarrier>>,
 }
+async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    while !*shutdown.borrow() {
+        if shutdown.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
 async fn persist_control_marker(
     marker: PathBuf,
     bytes: Vec<u8>,
@@ -150,10 +158,9 @@ async fn persist_control_marker(
     let marker_deadline = tokio::time::Instant::now() + super::blocking::DB_BUDGET;
     let persisted = tokio::select! {
         biased;
-        _ = shutdown.changed() => {
+        () = wait_for_shutdown(shutdown) => {
             cancel.store(true, Ordering::Release);
             drop(listener.take());
-            let _ = rx.await;
             return Ok(false);
         }
         result = tokio::time::timeout_at(marker_deadline, &mut rx) => result,
@@ -161,12 +168,18 @@ async fn persist_control_marker(
     match persisted {
         Ok(Ok(Ok(()))) => Ok(true),
         Ok(Ok(Err(error))) => Err(error),
-        _ => {
+        Ok(Err(_)) => {
             cancel.store(true, Ordering::Release);
             drop(listener.take());
-            let _ = rx.await;
             Err(AgyError::Invalid(
-                "AGY control marker write timed out or exited unexpectedly".into(),
+                "AGY control marker worker exited unexpectedly".into(),
+            ))
+        }
+        Err(_) => {
+            cancel.store(true, Ordering::Release);
+            drop(listener.take());
+            Err(AgyError::Invalid(
+                "AGY control marker write timed out".into(),
             ))
         }
     }

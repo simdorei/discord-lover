@@ -401,7 +401,10 @@ async fn start_app_server(
         Ok(config) => config,
         #[cfg(windows)]
         Err(error)
-            if paths.codex_exe_source == crate::runtime_paths::PathSource::StorePackage
+            if (paths.codex_exe_source == crate::runtime_paths::PathSource::StorePackage
+                || crate::runtime_paths::selection::official_store_executable(
+                    &paths.codex_exe,
+                ))
                 && error.to_string().contains("artifact_vanished:") =>
         {
             let mut store_env = environment.clone();

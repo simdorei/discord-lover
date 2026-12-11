@@ -256,6 +256,12 @@ async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
     }
 }
 
+enum StartupOwnership {
+    Shutdown,
+    Available,
+    Deferred(AgyError),
+}
+
 impl Manager {
     fn publish(&mut self) {
         self.view.active = self
@@ -343,17 +349,17 @@ impl Manager {
         worker: &super::blocking::BlockingWorker,
         deadline: tokio::time::Instant,
         shutdown: &mut watch::Receiver<bool>,
-    ) -> Result<Option<Option<AgyError>>> {
+    ) -> Result<StartupOwnership> {
         if self.handle.ownership.available() {
-            return Ok(Some(None));
+            return Ok(StartupOwnership::Available);
         }
         loop {
             if shutdown_requested(shutdown) {
-                return Ok(None);
+                return Ok(StartupOwnership::Shutdown);
             }
             let refresh_result = tokio::select! {
                 biased;
-                () = wait_for_shutdown(shutdown) => return Ok(None),
+                () = wait_for_shutdown(shutdown) => return Ok(StartupOwnership::Shutdown),
                 result = self.handle.ownership.refresh_until(&self.resources.mirror_db, deadline) => result,
             };
             match refresh_result {
@@ -361,7 +367,7 @@ impl Manager {
                     if self.view.detail.starts_with("AGY 소유권 확인 보류:") {
                         self.view.detail.clear();
                     }
-                    return Ok(Some(None));
+                    return Ok(StartupOwnership::Available);
                 }
                 Err(error)
                     if super::ownership::is_transient_sqlite_busy(&error)
@@ -370,11 +376,11 @@ impl Manager {
                     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                     if remaining <= Duration::from_millis(25) {
                         self.view.detail = format!("AGY 소유권 확인 보류: {error}");
-                        return Ok(Some(Some(error)));
+                        return Ok(StartupOwnership::Deferred(error));
                     }
                     tokio::select! {
                         biased;
-                        () = wait_for_shutdown(shutdown) => return Ok(None),
+                        () = wait_for_shutdown(shutdown) => return Ok(StartupOwnership::Shutdown),
                         () = tokio::time::sleep(Duration::from_millis(25)) => {}
                     }
                 }
@@ -383,34 +389,38 @@ impl Manager {
                         return Err(error);
                     }
                     self.view.detail = format!("AGY 소유권 확인 보류: {error}");
-                    return Ok(Some(Some(error)));
+                    return Ok(StartupOwnership::Deferred(error));
                 }
             }
         }
     }
     async fn initialize(&mut self, shutdown: &mut watch::Receiver<bool>) -> Result<bool> {
-        let deadline = tokio::time::Instant::now() + super::blocking::DB_BUDGET;
         let worker = self.handle.ownership.worker()?;
+        let settle_deadline = tokio::time::Instant::now() + super::blocking::DB_BUDGET;
         if !self
-            .wait_for_startup_storage(&worker, deadline, shutdown)
+            .wait_for_startup_storage(&worker, settle_deadline, shutdown)
             .await?
         {
             return Ok(false);
         }
-        let Some(mut ownership_error) = self
-            .refresh_startup_ownership(&worker, deadline, shutdown)
+        let ownership_deadline = tokio::time::Instant::now() + super::blocking::DB_BUDGET;
+        let mut ownership_error = match self
+            .refresh_startup_ownership(&worker, ownership_deadline, shutdown)
             .await?
-        else {
-            return Ok(false);
+        {
+            StartupOwnership::Shutdown => return Ok(false),
+            StartupOwnership::Available => None,
+            StartupOwnership::Deferred(error) => Some(error),
         };
         if shutdown_requested(shutdown) {
             return Ok(false);
         }
         let path = self.resources.settings_path.clone();
+        let config_deadline = tokio::time::Instant::now() + super::blocking::DB_BUDGET;
         let writer = tokio::select! {
             biased;
             () = wait_for_shutdown(shutdown) => return Ok(false),
-            result = worker.call_until(deadline, move || Configuration::acquire(&path)) => result?,
+            result = worker.call_until(config_deadline, move || Configuration::acquire(&path)) => result?,
         };
         self.writer = Some(Arc::clone(&writer));
         let settings = writer.snapshot()?;
