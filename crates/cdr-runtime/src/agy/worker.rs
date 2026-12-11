@@ -1,6 +1,6 @@
 use super::{
     Active, AgyError, AgyRuntime, Job, Result, Room,
-    progress::{self, Card},
+    progress::{self, Card, LiveStream, StreamOp},
     rooms, runner,
     transport::Messenger,
 };
@@ -259,36 +259,126 @@ fn stopped(service: &AgyRuntime, job: &Job) -> bool {
 const EDIT_INTERVAL: Duration = Duration::from_millis(1500);
 const TYPING_INTERVAL: Duration = Duration::from_secs(7);
 
-/// Rate-limited live card edits and typing indicator for one running turn;
-/// never returns, so callers race it against the turn.
+struct TurnOutput {
+    full_text: String,
+    unsent: Option<String>,
+}
+
+async fn apply_stream_op(
+    messenger: &dyn Messenger,
+    target: u64,
+    stream: &std::sync::Mutex<LiveStream>,
+    op: &StreamOp,
+) {
+    let succeeded = match op {
+        StreamOp::Create { text, .. } => match messenger.send_progress(target, text).await {
+            Ok(Some(id)) => {
+                if let Ok(mut guard) = stream.lock() {
+                    guard.record_success(op, Some(id), std::time::Instant::now());
+                }
+                true
+            }
+            _ => false,
+        },
+        StreamOp::Edit { message, text, .. } => {
+            match messenger.edit_progress(target, *message, text).await {
+                Ok(()) => {
+                    if let Ok(mut guard) = stream.lock() {
+                        guard.record_success(op, None, std::time::Instant::now());
+                    }
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+    };
+    if !succeeded && let Ok(mut guard) = stream.lock() {
+        guard.record_failure();
+    }
+}
+
+async fn flush_stream_final(
+    messenger: &dyn Messenger,
+    target: u64,
+    stream: &std::sync::Mutex<LiveStream>,
+) {
+    while let Some(op) = stream
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.next_op(std::time::Instant::now(), true))
+    {
+        apply_stream_op(messenger, target, stream, &op).await;
+    }
+}
+
+/// Rate-limited live card edits, live speech streaming, and typing indicator
+/// for one running turn; exits cleanly once `done` is signalled so in-flight
+/// Discord message creates/edits are never cancelled mid-flight.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit turn display state keeps progress and streaming testable without Arc boilerplate"
+)]
 async fn show_progress(
     messenger: &dyn Messenger,
     target: u64,
     message: Option<u64>,
     card: &std::sync::Mutex<Card>,
-    changed: &Notify,
+    stream: &std::sync::Mutex<LiveStream>,
+    card_changed: &Notify,
+    stream_changed: &Notify,
+    mut done: watch::Receiver<bool>,
 ) {
-    let _ = messenger.trigger_typing(target).await;
+    if *done.borrow() {
+        return;
+    }
+    tokio::select! {
+        biased;
+        _ = done.changed() => return,
+        _ = messenger.trigger_typing(target) => {}
+    }
     let mut typing = tokio::time::interval_at(Instant::now() + TYPING_INTERVAL, TYPING_INTERVAL);
-    let mut last_edit: Option<Instant> = None;
-    let mut dirty = false;
+    let mut last_card_edit: Option<Instant> = None;
+    let mut last_stream_edit: Option<std::time::Instant> = None;
+    let mut card_dirty = false;
     loop {
-        // The first change is shown at once, later ones at most every 1.5s.
-        let due = last_edit.map_or_else(Instant::now, |at| at + EDIT_INTERVAL);
+        if *done.borrow() {
+            break;
+        }
+        // The first card change is shown at once, later ones at most every 1.5s.
+        let card_due = last_card_edit.map_or_else(Instant::now, |at| at + EDIT_INTERVAL);
+        let stream_due = stream
+            .lock()
+            .ok()
+            .and_then(|s| s.next_wake(last_stream_edit, EDIT_INTERVAL))
+            .map(Instant::from_std);
         tokio::select! {
-            () = changed.notified(), if !dirty => dirty = true,
-            () = tokio::time::sleep_until(due), if dirty && message.is_some() => {
+            biased;
+            _ = done.changed() => break,
+            () = card_changed.notified(), if !card_dirty => card_dirty = true,
+            () = stream_changed.notified() => {}
+            () = tokio::time::sleep_until(stream_due.unwrap_or_else(Instant::now)), if stream_due.is_some() => {
+                let op = stream.lock().ok().and_then(|mut s| s.next_op(std::time::Instant::now(), false));
+                if let Some(op) = op {
+                    apply_stream_op(messenger, target, stream, &op).await;
+                    last_stream_edit = Some(std::time::Instant::now());
+                }
+            }
+            () = tokio::time::sleep_until(card_due), if card_dirty && message.is_some() => {
                 let text = card.lock().map(|c| c.running()).unwrap_or_default();
                 if let Some(message) = message {
                     let _ = messenger.edit_progress(target, message, &text).await;
                 }
-                last_edit = Some(Instant::now());
-                dirty = false;
+                last_card_edit = Some(Instant::now());
+                card_dirty = false;
             }
             _ = typing.tick() => {
-                let _ = messenger.trigger_typing(target).await;
-                // Also refreshes the elapsed time on a quiet turn.
-                dirty = true;
+                tokio::select! {
+                    biased;
+                    _ = done.changed() => break,
+                    _ = messenger.trigger_typing(target) => {}
+                }
+                // Also refreshes the elapsed & tool timers on a quiet turn.
+                card_dirty = true;
             }
         }
     }
@@ -297,8 +387,8 @@ async fn show_progress(
 async fn perform(service: Arc<AgyRuntime>, job: Job) -> Result<()> {
     let mut target = job.origin;
     let outcome = execute(&service, &job, &mut target).await;
-    let (state, text, execution_error) = match outcome {
-        Ok(text) => ("completed", text, None),
+    let (state, text, to_send, execution_error) = match outcome {
+        Ok(TurnOutput { full_text, unsent }) => ("completed", full_text, unsent, None),
         Err(error) => {
             if (target != job.origin || matches!(job.room, Room::Session(_)))
                 && let Err(save) = service.store.block_unbound_session(target).await
@@ -313,17 +403,19 @@ async fn perform(service: Arc<AgyRuntime>, job: Job) -> Result<()> {
             } else {
                 "failed"
             };
-            (state, format!("AGY: {error}"), Some(error))
+            let formatted = format!("AGY: {error}");
+            (state, formatted.clone(), Some(formatted), Some(error))
         }
     };
     let saved = service.store.finish(&job.id, state, &text).await;
     let cleaned = service.processes.cleanup(&job.id).await;
     cleaned?;
     saved?;
-    if let Err(error) = service
-        .messenger
-        .send(target, &format!("{}:result", job.id), &text)
-        .await
+    if let Some(outbound) = to_send
+        && let Err(error) = service
+            .messenger
+            .send(target, &format!("{}:result", job.id), &outbound)
+            .await
     {
         let saved = service
             .store
@@ -341,7 +433,7 @@ async fn perform(service: Arc<AgyRuntime>, job: Job) -> Result<()> {
     Ok(())
 }
 
-async fn execute(service: &AgyRuntime, job: &Job, target: &mut u64) -> Result<String> {
+async fn execute(service: &AgyRuntime, job: &Job, target: &mut u64) -> Result<TurnOutput> {
     if stopped(service, job) {
         return Err(AgyError::Stopped);
     }
@@ -418,7 +510,12 @@ async fn execute(service: &AgyRuntime, job: &Job, target: &mut u64) -> Result<St
 }
 
 /// Opens the live status card, runs the turns, then leaves the card final.
-async fn with_card(service: &AgyRuntime, job: &Job, target: u64, label: String) -> Result<String> {
+async fn with_card(
+    service: &AgyRuntime,
+    job: &Job,
+    target: u64,
+    label: String,
+) -> Result<TurnOutput> {
     let card = std::sync::Mutex::new(Card::new(label));
     let initial = card.lock().map(|c| c.running()).unwrap_or_default();
     let message = if let Ok(Some(message)) = service.messenger.send_progress(target, &initial).await
@@ -453,7 +550,17 @@ async fn with_card(service: &AgyRuntime, job: &Job, target: u64, label: String) 
             );
         }
     }
-    outcome
+    match outcome {
+        Ok((full_text, stream)) => {
+            flush_stream_final(service.messenger.as_ref(), target, &stream).await;
+            let unsent = stream.lock().ok().map_or_else(
+                || Some(full_text.clone()),
+                |s| s.remaining_unsent(&full_text).map(str::to_owned),
+            );
+            Ok(TurnOutput { full_text, unsent })
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Runs the job's turn, then each steered follow-up on the same conversation.
@@ -463,10 +570,12 @@ async fn turns(
     target: u64,
     card: &std::sync::Mutex<Card>,
     message: Option<u64>,
-) -> Result<String> {
+) -> Result<(String, std::sync::Mutex<LiveStream>)> {
     let mut prompt = job.prompt.clone();
     loop {
-        let changed = Notify::new();
+        let card_changed = Notify::new();
+        let stream_changed = Notify::new();
+        let stream = std::sync::Mutex::new(LiveStream::new());
         // Re-read per turn: a steer may follow a `!model` or the first turn's
         // newly persisted conversation id.
         let session = service
@@ -498,20 +607,37 @@ async fn turns(
             },
             |update| {
                 if card.lock().is_ok_and(|mut c| c.apply(update)) {
-                    changed.notify_one();
+                    card_changed.notify_one();
+                }
+                if stream
+                    .lock()
+                    .is_ok_and(|mut s| s.apply(update, std::time::Instant::now()))
+                {
+                    stream_changed.notify_one();
                 }
             },
         );
-        let outcome = tokio::select! {
-            biased;
-            outcome = run => outcome,
-            () = show_progress(service.messenger.as_ref(), target, message, card, &changed) => {
-                unreachable!("progress display never ends")
-            }
-        };
+        let (done_tx, done_rx) = watch::channel(false);
+        let (outcome, ()) = tokio::join!(
+            async {
+                let outcome = run.await;
+                let _ = done_tx.send(true);
+                outcome
+            },
+            show_progress(
+                service.messenger.as_ref(),
+                target,
+                message,
+                card,
+                &stream,
+                &card_changed,
+                &stream_changed,
+                done_rx,
+            ),
+        );
         let can_continue = matches!(outcome, Ok(_) | Err(AgyError::Stopped));
         let Some(steer) = take_steer_or_close(service, job, can_continue)? else {
-            return outcome;
+            return outcome.map(|text| (text, stream));
         };
         let text = card.lock().map_or_else(
             |_| String::new(),

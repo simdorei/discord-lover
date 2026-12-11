@@ -189,3 +189,56 @@ async fn a_steer_while_queued_keeps_the_unsent_prompt() {
     shutdown.send(true).unwrap();
     worker.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn interim_message_streams_live_before_tools_finish_without_duplicate_final_send() {
+    let support::Fixture {
+        temp,
+        service,
+        receiver,
+        messages,
+        thread,
+        ..
+    } = fixture().await;
+    service.config.write().unwrap().executable = stub(temp.path(), false);
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    let worker = tokio::spawn(worker::run(Arc::clone(&service), receiver, shutdown_rx));
+    service
+        .handle_message(&message(1, thread, "stream"), Some(50))
+        .await
+        .unwrap();
+    until("the final remainder after live interim stream", || {
+        answered(&messages, thread, "최종 완료 보고입니다.")
+    })
+    .await;
+
+    let progress = messages.1.lock().unwrap().clone();
+    // Card opened first (9001) and interim speech streamed into its own message (second start).
+    assert_eq!(progress[0].1, "progress:start");
+    let interim_starts: Vec<&String> = progress[1..]
+        .iter()
+        .filter(|(_, kind, _)| kind == "progress:start")
+        .map(|(_, _, text)| text)
+        .collect();
+    assert_eq!(
+        interim_starts,
+        vec!["중간 보고입니다."],
+        "interim reply should stream live in its own message: {progress:#?}"
+    );
+    // Final idempotent send delivers ONLY the unsent final segment, never duplicating interim.
+    let final_sends: Vec<String> = messages
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(c, text)| *c == thread && text != "AGY 요청을 접수했습니다.")
+        .map(|(_, text)| text.clone())
+        .collect();
+    assert_eq!(final_sends, vec!["최종 완료 보고입니다."]);
+    // Full combined text is still persisted in SQLite.
+    let saved = service.store.last_result(thread).await.unwrap().unwrap();
+    assert_eq!(saved.0, "completed");
+    assert_eq!(saved.1, "중간 보고입니다.최종 완료 보고입니다.");
+    shutdown.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+}

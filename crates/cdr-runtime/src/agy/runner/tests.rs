@@ -122,6 +122,15 @@ while ($true) {
         [Console]::Out.WriteLine($head + '"result":{"stopReason":"end_turn","usage":{"thoughtTokens":42}}}')
         break
       }
+      if ($text -eq 'stream') {
+        Chunk $sid '\uc911\uac04 \ubcf4\uace0\uc785\ub2c8\ub2e4.'
+        Update $sid '{"sessionUpdate":"tool_call","toolCallId":"t1","name":"run_command","title":"stage1","status":"in_progress"}'
+        Start-Sleep -Milliseconds 2000
+        Update $sid '{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed"}'
+        Chunk $sid '\ucd5c\uc885 \uc644\ub8cc \ubcf4\uace0\uc785\ub2c8\ub2e4.'
+        [Console]::Out.WriteLine($head + '"result":{"stopReason":"end_turn"}}')
+        break
+      }
       if ($text -eq 'big') {
         $big = 'x' * 400000
         1..3 | ForEach-Object { Chunk $sid $big }
