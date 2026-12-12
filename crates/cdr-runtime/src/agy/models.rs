@@ -370,6 +370,8 @@ pub(crate) struct ModelCatalog {
     active_cli_ops: Arc<AtomicUsize>,
     unconfirmed_cleanup: Arc<AtomicBool>,
     #[cfg(test)]
+    refresh_scheduled: AtomicUsize,
+    #[cfg(test)]
     refresh_attempts: AtomicUsize,
     cancel: watch::Sender<bool>,
 }
@@ -595,9 +597,17 @@ impl ModelCatalog {
             active_cli_ops: Arc::new(AtomicUsize::new(0)),
             unconfirmed_cleanup: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
+            refresh_scheduled: AtomicUsize::new(0),
+            #[cfg(test)]
             refresh_attempts: AtomicUsize::new(0),
             cancel,
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn refresh_scheduled(&self) -> usize {
+        self.refresh_scheduled.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -615,11 +625,17 @@ impl ModelCatalog {
         let _ = self.cancel.send_replace(true);
     }
 
+    /// Active background work only (excludes latched `unconfirmed_cleanup` so normal Off
+    /// can finish draining active turns and surface `FaultedBlocked`, R4-M4).
     #[must_use]
-    pub(crate) fn background_idle(&self) -> bool {
+    pub(crate) fn background_work_idle(&self) -> bool {
         !self.bg_inflight.load(Ordering::Acquire)
             && self.active_cli_ops.load(Ordering::Acquire) == 0
-            && !self.unconfirmed_cleanup.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub(crate) fn background_idle(&self) -> bool {
+        self.background_work_idle() && !self.unconfirmed_cleanup.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -637,7 +653,7 @@ impl ModelCatalog {
             .is_ok_and(|s| s.fetched_at.is_none_or(|t| t.elapsed() >= CACHE_TTL))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     #[must_use]
     pub(crate) fn last_error(&self) -> Option<String> {
         self.state.read().ok().and_then(|s| s.last_error.clone())
@@ -790,6 +806,8 @@ impl ModelCatalog {
             drop(clear);
             return;
         }
+        #[cfg(test)]
+        self.refresh_scheduled.fetch_add(1, Ordering::AcqRel);
         let catalog = Arc::clone(self);
         tokio::spawn(async move {
             let _clear = clear;
@@ -1121,5 +1139,22 @@ exit 0
             "concurrent refreshes must coalesce into one CLI execution"
         );
         assert!(coalesced.background_idle());
+    }
+
+    #[test]
+    fn unconfirmed_cleanup_allows_work_drain_while_blocking_quiescence() {
+        let catalog = ModelCatalog::new();
+        assert!(catalog.background_work_idle());
+        assert!(catalog.background_idle());
+        catalog.unconfirmed_cleanup.store(true, Ordering::Release);
+        assert!(catalog.has_unconfirmed_cleanup());
+        assert!(
+            catalog.background_work_idle(),
+            "active background work must still report drained so normal Off reaches FaultedBlocked"
+        );
+        assert!(
+            !catalog.background_idle(),
+            "quiescence must stay blocked when cleanup is unconfirmed"
+        );
     }
 }

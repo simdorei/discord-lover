@@ -67,9 +67,14 @@ impl Database {
         self.call(move |s| s.set_session_archived(id, archived))
             .await
     }
+    #[cfg(all(test, windows))]
     pub async fn claim(&self, id: &str, origin: u64) -> Result<bool> {
         let id = id.to_owned();
         self.call(move |s| s.claim(&id, origin)).await
+    }
+    pub async fn claim_control(&self, id: &str, origin: u64) -> Result<bool> {
+        let id = id.to_owned();
+        self.call(move |s| s.claim_control(&id, origin)).await
     }
     pub async fn running(&self, id: &str, target: u64) -> Result<()> {
         let id = id.to_owned();

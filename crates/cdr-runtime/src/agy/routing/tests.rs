@@ -288,6 +288,7 @@ async fn unauthorized_autocomplete_returns_empty_without_triggering_cli_refresh(
     )
     .await;
     assert!(unauth_choices.is_empty());
+    assert_eq!(fixture.service.models.refresh_scheduled(), 0);
     assert_eq!(fixture.service.models.refresh_attempts(), 0);
     assert!(!invocation_log.exists());
 
@@ -303,6 +304,7 @@ async fn unauthorized_autocomplete_returns_empty_without_triggering_cli_refresh(
         "7",
     )
     .await;
+    assert_eq!(fixture.service.models.refresh_scheduled(), 1);
     tokio::time::timeout(Duration::from_secs(5), async {
         while fixture.service.models.snapshot().is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;

@@ -540,8 +540,14 @@ async fn open_session(
                     json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
                 )
                 .await?;
-            // A resumed session's server-side settings are unknown.
-            lock(&acp.applied)?.remove(id);
+            // M15: a resumed session's server-side settings are UNKNOWN (never assume Default).
+            lock(&acp.applied)?.insert(
+                id.to_owned(),
+                AppliedSettings {
+                    model: AppliedField::Unknown,
+                    level: AppliedField::Unknown,
+                },
+            );
             (id.to_owned(), Some(result), false)
         }
         None => {
@@ -594,11 +600,16 @@ fn append(text: &mut String, update: &Value) -> Result<()> {
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "prompt execution coordinates wire send confirmation, updates channel, and cancel teardown"
+)]
 async fn prompt_turn(
     acp: &Acp,
     processes: &Processes,
     session: &str,
     prompt: &str,
+    prompt_sent: Option<&AtomicBool>,
     stop: &mut watch::Receiver<bool>,
     updates: &mut mpsc::Receiver<Value>,
     progress: &mut (dyn FnMut(&Value) + Send),
@@ -609,6 +620,10 @@ async fn prompt_turn(
             json!({"sessionId":session,"prompt":[{"type":"text","text":prompt}]}),
         )
         .await?;
+    // R4-M5: mark prompt sent ONLY after `session/prompt` was actually written to ACP stdin.
+    if let Some(flag) = prompt_sent {
+        flag.store(true, Ordering::Release);
+    }
     let mut text = String::new();
     let outcome = loop {
         tokio::select! {
@@ -683,7 +698,7 @@ async fn prompt_turn(
 
 /// `progress` sees every `session/update` of the turn (thoughts, tool calls,
 /// usage) for live status display; it must not block.
-#[cfg(test)]
+#[cfg(all(test, windows))]
 #[allow(
     clippy::too_many_arguments,
     reason = "explicit turn dependencies keep cancellation and progress testable"
@@ -698,13 +713,45 @@ pub(super) async fn execute<Fut: Future<Output = Result<()>> + Send>(
     persist: impl FnMut(String) -> Fut + Send,
     progress: impl FnMut(&Value) + Send,
 ) -> Result<String> {
-    execute_with_catalog(
+    execute_with_catalog_tracked(
         config,
         prompt,
         conversation,
         cwd,
         stop,
         processes,
+        None,
+        None,
+        persist,
+        progress,
+    )
+    .await
+}
+
+#[cfg(all(test, windows))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit turn dependencies keep cancellation and progress testable"
+)]
+pub(super) async fn execute_with_catalog<Fut: Future<Output = Result<()>> + Send>(
+    config: &AgyConfig,
+    prompt: &str,
+    conversation: Option<&str>,
+    cwd: &Path,
+    stop: watch::Receiver<bool>,
+    processes: &Processes,
+    catalog: Option<&ModelCatalog>,
+    persist: impl FnMut(String) -> Fut + Send,
+    progress: impl FnMut(&Value) + Send,
+) -> Result<String> {
+    execute_with_catalog_tracked(
+        config,
+        prompt,
+        conversation,
+        cwd,
+        stop,
+        processes,
+        catalog,
         None,
         persist,
         progress,
@@ -718,7 +765,7 @@ pub(super) async fn execute<Fut: Future<Output = Result<()>> + Send>(
     clippy::too_many_arguments,
     reason = "explicit turn dependencies keep cancellation and progress testable"
 )]
-pub(super) async fn execute_with_catalog<Fut: Future<Output = Result<()>> + Send>(
+pub(super) async fn execute_with_catalog_tracked<Fut: Future<Output = Result<()>> + Send>(
     config: &AgyConfig,
     prompt: &str,
     conversation: Option<&str>,
@@ -726,6 +773,7 @@ pub(super) async fn execute_with_catalog<Fut: Future<Output = Result<()>> + Send
     mut stop: watch::Receiver<bool>,
     processes: &Processes,
     catalog: Option<&ModelCatalog>,
+    prompt_sent: Option<&AtomicBool>,
     mut persist: impl FnMut(String) -> Fut + Send,
     mut progress: impl FnMut(&Value) + Send,
 ) -> Result<String> {
@@ -757,6 +805,7 @@ pub(super) async fn execute_with_catalog<Fut: Future<Output = Result<()>> + Send
         processes,
         &session,
         prompt,
+        prompt_sent,
         &mut stop,
         &mut updates,
         &mut progress,

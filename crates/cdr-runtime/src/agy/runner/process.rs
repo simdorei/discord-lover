@@ -72,7 +72,10 @@ impl Child {
 }
 
 #[cfg(not(windows))]
-pub(in crate::agy) struct Child(tokio::process::Child);
+pub(in crate::agy) struct Child {
+    child: tokio::process::Child,
+    pgid: Option<u32>,
+}
 
 #[cfg(not(windows))]
 pub(in crate::agy) fn launch_piped(
@@ -81,19 +84,22 @@ pub(in crate::agy) fn launch_piped(
     cwd: &Path,
 ) -> Result<(Child, Writer, Reader, Reader)> {
     use std::process::Stdio;
-    let mut child = tokio::process::Command::new(exe)
-        .args(args)
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.args(args)
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn()?;
+    let pgid = child.id();
     let stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     Ok((
-        Child(child),
+        Child { child, pgid },
         Box::pin(stdin),
         Box::pin(stdout),
         Box::pin(stderr),
@@ -103,10 +109,16 @@ pub(in crate::agy) fn launch_piped(
 #[cfg(not(windows))]
 impl Child {
     pub(in crate::agy) fn try_wait(&mut self) -> Result<Option<i32>> {
-        Ok(self.0.try_wait()?.map(|s| s.code().unwrap_or(-1)))
+        Ok(self.child.try_wait()?.map(|s| s.code().unwrap_or(-1)))
     }
     pub(in crate::agy) fn kill(&mut self) -> Result<()> {
-        Ok(self.0.start_kill()?)
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-KILL", "--", &format!("-{pgid}")])
+                .status();
+        }
+        Ok(self.child.start_kill()?)
     }
     pub(in crate::agy) fn terminate_tree_now(&mut self) -> Result<bool> {
         self.terminate_tree_bounded(std::time::Duration::ZERO)
@@ -115,14 +127,30 @@ impl Child {
         &mut self,
         timeout: std::time::Duration,
     ) -> Result<bool> {
-        self.0.start_kill()?;
+        let _ = self.kill();
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            if self.try_wait()?.is_some() {
+            let main_exited = self.try_wait()?.is_some();
+            #[cfg(unix)]
+            let group_empty = self.pgid.is_none_or(|pgid| {
+                std::process::Command::new("/bin/kill")
+                    .args(["-0", "--", &format!("-{pgid}")])
+                    .output()
+                    .is_ok_and(|out| !out.status.success())
+            });
+            #[cfg(not(unix))]
+            let group_empty = true;
+            if main_exited && group_empty {
                 return Ok(true);
             }
             if std::time::Instant::now() >= deadline {
                 return Ok(false);
+            }
+            #[cfg(unix)]
+            if let Some(pgid) = self.pgid {
+                let _ = std::process::Command::new("/bin/kill")
+                    .args(["-KILL", "--", &format!("-{pgid}")])
+                    .status();
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }

@@ -272,3 +272,147 @@ async fn normal_off_draining_lets_already_accepted_job_complete() {
     shutdown.send(true).unwrap();
     worker.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn status_command_recovers_delivery_uncertain_failed_and_pending_without_self_querying() {
+    let support::Fixture {
+        service,
+        messages,
+        thread,
+        ..
+    } = fixture().await;
+    for (req_id, state, body, msg_id) in [
+        ("job-u", "delivery_uncertain", "미확인 답변 본문", 701_u64),
+        ("job-f", "delivery_failed", "전송 실패 본문", 702_u64),
+        ("job-p", "delivery_pending", "전송 대기 본문", 703_u64),
+    ] {
+        service.store.claim(req_id, thread).await.unwrap();
+        service.store.running(req_id, thread).await.unwrap();
+        service.store.finish(req_id, state, body).await.unwrap();
+        service
+            .handle_message(&message(msg_id, thread, "!status"), Some(50))
+            .await
+            .unwrap();
+        let sent = messages.0.lock().unwrap();
+        let reply = sent
+            .iter()
+            .rev()
+            .find(|(ch, _)| *ch == thread)
+            .map_or("", |(_, text)| text.as_str());
+        assert!(
+            reply.contains(&format!("마지막 상태: {state}")),
+            "expected state {state}, got: {reply}"
+        );
+        assert!(
+            reply.contains(body),
+            "expected recovered body `{body}`, got: {reply}"
+        );
+        assert!(
+            !reply.contains("마지막 상태: accepted"),
+            "!status must never self-query its own row: {reply}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancelled_reconcile_retry_preserves_uncertain_record_and_prevents_duplicate_fallback() {
+    use super::super::progress::{LiveStream, STREAM_START_DELAY, StreamOp};
+    use super::super::transport::{Messenger, ProgressFuture, SendFuture};
+    use serde_json::json;
+
+    struct HangingMessenger;
+    impl Messenger for HangingMessenger {
+        fn send<'a>(&'a self, _c: u64, _k: &'a str, _t: &'a str) -> SendFuture<'a> {
+            Box::pin(async { Ok(()) })
+        }
+        fn send_progress_idempotent<'a>(
+            &'a self,
+            _c: u64,
+            _k: &'a str,
+            _idx: usize,
+            _t: &'a str,
+        ) -> ProgressFuture<'a> {
+            Box::pin(std::future::pending())
+        }
+        fn edit_progress<'a>(&'a self, _c: u64, _m: u64, _t: &'a str) -> SendFuture<'a> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    let t0 = std::time::Instant::now();
+    let stream = std::sync::Mutex::new(LiveStream::new());
+    {
+        let mut guard = stream.lock().unwrap();
+        guard.apply(
+            &json!({"sessionUpdate":"agent_message_chunk","content":{"text":"중간 답변"}}),
+            t0,
+        );
+        let create = guard.next_op(t0 + STREAM_START_DELAY, false).unwrap();
+        guard.mark_create_inflight(&create, t0);
+        guard.record_failure();
+    }
+    // Simulate outer `select!` cancelling mid-retry while Discord request is still in-flight (R4-M2).
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(50),
+        worker::reconcile_uncertain_for_test(
+            &HangingMessenger,
+            42,
+            "req:t0",
+            &stream,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        ),
+    )
+    .await;
+    assert!(
+        timed_out.is_err(),
+        "reconcile should be cancelled mid-flight"
+    );
+    let guard = stream.lock().unwrap();
+    assert!(
+        guard.has_uncertain_delivery(),
+        "cancellation mid-retry MUST preserve uncertain_create record"
+    );
+    assert!(matches!(
+        guard.peek_uncertain_create(std::time::Instant::now()),
+        Some(StreamOp::Create { .. })
+    ));
+}
+
+#[tokio::test]
+async fn steer_during_conversation_persist_leaves_prompt_sent_false() {
+    use super::super::runner;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let support::Fixture { temp, service, .. } = fixture().await;
+    let mut cfg = service.config.read().unwrap().clone();
+    cfg.executable = stub(temp.path(), false);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let prompt_sent = AtomicBool::new(false);
+    let err = runner::execute_with_catalog_tracked(
+        &cfg,
+        "unsent first prompt",
+        None,
+        temp.path(),
+        stop_rx,
+        &service.processes,
+        None,
+        Some(&prompt_sent),
+        move |_id| {
+            let stop_tx = stop_tx.clone();
+            async move {
+                // Steer / stop arrives right while conversation id is being persisted (R4-M5).
+                let _ = stop_tx.send(true);
+                Ok(())
+            }
+        },
+        |_update| {},
+    )
+    .await
+    .expect_err("stop during persist must return Stopped");
+    assert!(matches!(err, super::super::AgyError::Stopped));
+    assert!(
+        !prompt_sent.load(Ordering::Acquire),
+        "prompt_sent MUST remain false when stopped before session/prompt wire send"
+    );
+    service.processes.cleanup_all().await.unwrap();
+}

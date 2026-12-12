@@ -85,6 +85,7 @@ impl Store {
         self.db()?.execute_batch("BEGIN IMMEDIATE;
             UPDATE sessions SET blocked=1 WHERE conversation IS NULL AND channel IN
                 (SELECT target FROM requests WHERE state='running');
+            UPDATE requests SET state='delivery_uncertain' WHERE state='delivery_pending';
             UPDATE requests SET state='interrupted', result='브릿지가 중단되어 실행 완료 여부를 확인할 수 없습니다. 자동 재실행하지 않았습니다.'
                 WHERE state IN ('accepted','running');
             COMMIT;")?;
@@ -250,8 +251,17 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn claim(&self, id: &str, origin: u64) -> Result<bool> {
         self.claim_generation(id, origin, 0)
+    }
+    /// Registers a control command (`!status`, `!stop`, etc.) directly as `'control'`
+    /// so it never collides with `last_result()` or unsettled-job checks (R4-M1).
+    pub fn claim_control(&self, id: &str, origin: u64) -> Result<bool> {
+        Ok(self.db()?.execute(
+            "INSERT OR IGNORE INTO requests(id,origin,state,generation) VALUES(?,?,'control',0)",
+            params![id, origin.to_string()],
+        )? == 1)
     }
     pub fn claim_generation(&self, id: &str, origin: u64, generation: u64) -> Result<bool> {
         Ok(self.db()?.execute(
@@ -316,7 +326,7 @@ impl Store {
     }
 
     pub fn last_result(&self, channel: u64) -> Result<Option<(String, String)>> {
-        Ok(self.db()?.query_row("SELECT state,COALESCE(result,'') FROM requests WHERE target=?1 OR (target IS NULL AND origin=?1 AND state!='control') ORDER BY rowid DESC LIMIT 1",[channel.to_string()],|row| Ok((row.get(0)?,row.get(1)?))).optional()?)
+        Ok(self.db()?.query_row("SELECT state,COALESCE(result,'') FROM requests WHERE state!='control' AND (target=?1 OR (target IS NULL AND origin=?1)) ORDER BY rowid DESC LIMIT 1",[channel.to_string()],|row| Ok((row.get(0)?,row.get(1)?))).optional()?)
     }
 
     pub fn request_counts(&self) -> Result<Vec<(String, i64)>> {

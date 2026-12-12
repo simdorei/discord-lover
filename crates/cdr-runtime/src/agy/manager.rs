@@ -859,13 +859,32 @@ impl Manager {
         }
         if self.cleaning.as_ref().is_some_and(JoinHandle::is_finished) {
             let result = self.cleaning.take().expect("finished cleanup").await;
-            if !matches!(result, Ok(Ok(()))) {
+            let unconfirmed_catalog = self
+                .handle
+                .service()
+                .is_some_and(|s| s.models.has_unconfirmed_cleanup());
+            if !matches!(result, Ok(Ok(()))) || unconfirmed_catalog {
                 self.cleanup_timed_out_from = None;
                 self.view.transition(
                     Phase::FaultedBlocked,
                     "AGY 소유 프로세스 종료 미확인. 다시 켜기를 보류합니다.",
                 );
             }
+            self.publish();
+        }
+        if self.worker.is_none()
+            && self.cleaning.is_none()
+            && matches!(self.view.phase, Phase::Draining | Phase::FaultedCleaning)
+            && self
+                .handle
+                .service()
+                .is_some_and(|s| s.models.has_unconfirmed_cleanup())
+        {
+            self.cleanup_timed_out_from = None;
+            self.view.transition(
+                Phase::FaultedBlocked,
+                "AGY 소유 프로세스 종료 미확인. 다시 켜기를 보류합니다.",
+            );
             self.publish();
         }
         if self.worker.is_none()

@@ -409,7 +409,7 @@ impl AgyRuntime {
                 });
         }
         let _permit = self.admission.try_enter_control()?;
-        if !self.store.claim(id, channel).await? {
+        if !self.store.claim_control(id, channel).await? {
             return Ok(String::new());
         }
         let response = match action {
@@ -685,7 +685,12 @@ impl AgyRuntime {
             let _ = write!(text, "\n마지막 상태: {state}");
             if matches!(
                 state.as_str(),
-                "failed" | "interrupted" | "delivery_failed" | "delivery_uncertain" | "stopped"
+                "failed"
+                    | "interrupted"
+                    | "delivery_pending"
+                    | "delivery_failed"
+                    | "delivery_uncertain"
+                    | "stopped"
             ) {
                 let _ = write!(text, "\n{result}");
             }

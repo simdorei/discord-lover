@@ -418,16 +418,18 @@ impl AgyRuntime {
         self.models.cancel_background();
         self.acceptance.lock().await.open = false;
     }
-    /// No job work remains; the shared ACP server may still be alive.
+    /// No active job or catalog work remains; the shared ACP server may still be alive.
+    /// Does not hang forever on latched `has_unconfirmed_cleanup()` so normal Off can stop
+    /// the worker and surface `FaultedBlocked` (R4-M4).
     pub(super) fn work_drained(&self) -> bool {
         self.active().is_ok_and(|a| a.is_empty())
             && self.processes.job_count() == 0
             && self.store.worker.idle()
             && self.handlers.load(std::sync::atomic::Ordering::Acquire) == 0
-            && self.models.background_idle()
+            && self.models.background_work_idle()
     }
     pub(super) fn quiescent(&self) -> bool {
-        self.work_drained() && self.processes.count() == 0
+        self.work_drained() && self.processes.count() == 0 && !self.models.has_unconfirmed_cleanup()
     }
     pub(super) fn stop_all(&self) -> Result<()> {
         for active in self.active()?.values_mut() {
