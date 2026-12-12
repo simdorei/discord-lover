@@ -127,7 +127,7 @@ impl Messenger for DiscordMessenger {
         Box::pin(async move {
             let channel = channel_id(channel)?;
             for (index, chunk) in split_preserving_indent(text, 1900).iter().enumerate() {
-                tokio::time::timeout(
+                let sent = tokio::time::timeout(
                     Duration::from_secs(15),
                     cdr_discord::idempotent_message::send_idempotent_message_receipt(
                         &self.0, channel, chunk, "agy", key, index,
@@ -135,11 +135,30 @@ impl Messenger for DiscordMessenger {
                 )
                 .await
                 .map_err(|_| {
-                    AgyError::Discord(
+                    AgyError::DiscordUncertain(
                         "AGY response delivery timed out; result remains in the AGY store".into(),
                     )
-                })?
-                .map_err(|e| AgyError::Discord(e.to_string()))?;
+                })?;
+                if let Err(err) = sent {
+                    let is_definite_client_failure = matches!(
+                        err,
+                        cdr_discord::idempotent_message::IdempotentMessageError::ContentEmpty
+                            | cdr_discord::idempotent_message::IdempotentMessageError::ContentTooLong { .. }
+                    ) || matches!(
+                        err,
+                        cdr_discord::idempotent_message::IdempotentMessageError::Request(ref http_err)
+                            if matches!(
+                                http_err.kind(),
+                                twilight_http::error::ErrorType::Response { status, .. }
+                                    if (400..500).contains(&status.get()) && status.get() != 408
+                            )
+                    );
+                    return Err(if is_definite_client_failure {
+                        AgyError::Discord(err.to_string())
+                    } else {
+                        AgyError::DiscordUncertain(err.to_string())
+                    });
+                }
             }
             Ok(())
         })

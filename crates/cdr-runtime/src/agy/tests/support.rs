@@ -101,15 +101,34 @@ impl MirrorTransport for Remote {
 }
 
 /// Sent messages; live progress card operations as `(channel, kind, text)`
-/// with kind `progress:start` or `progress:edit:<id>`; typing triggers.
+/// with kind `progress:start` or `progress:edit:<id>`; typing triggers;
+/// optional `:result` send fault mode (`0` = ok, `1` = definite failure, `2` = uncertain/timeout).
 #[derive(Default)]
 pub(in crate::agy) struct Messages(
     pub Mutex<Vec<(u64, String)>>,
     pub Mutex<Vec<(u64, String, String)>>,
     pub AtomicUsize,
+    pub AtomicUsize,
 );
 impl Messenger for Messages {
-    fn send<'a>(&'a self, channel: u64, _key: &'a str, text: &'a str) -> transport::SendFuture<'a> {
+    fn send<'a>(&'a self, channel: u64, key: &'a str, text: &'a str) -> transport::SendFuture<'a> {
+        if key.ends_with(":result") {
+            match self.3.load(Ordering::SeqCst) {
+                1 => {
+                    return Box::pin(async {
+                        Err(AgyError::Discord("fixture 403 delivery failure".into()))
+                    });
+                }
+                2 => {
+                    return Box::pin(async {
+                        Err(AgyError::DiscordUncertain(
+                            "fixture delivery timed out".into(),
+                        ))
+                    });
+                }
+                _ => {}
+            }
+        }
         self.0.lock().unwrap().push((channel, text.into()));
         Box::pin(async { Ok(()) })
     }

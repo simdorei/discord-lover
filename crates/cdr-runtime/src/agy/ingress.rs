@@ -692,7 +692,8 @@ impl AgyRuntime {
                     | "delivery_uncertain"
                     | "stopped"
             ) {
-                let _ = write!(text, "\n{result}");
+                let safe_result = super::progress::redact_sensitive_text(&result);
+                let _ = write!(text, "\n{safe_result}");
             }
         }
         Ok(text)

@@ -461,6 +461,34 @@ impl Drop for KillOnDrop {
     }
 }
 
+struct StderrStopOnDrop(tokio::sync::watch::Sender<bool>);
+impl Drop for StderrStopOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
+fn spawn_cancellable_stderr_drain<R>(
+    mut stderr: R,
+    active_cli_ops: &Arc<AtomicUsize>,
+) -> StderrStopOnDrop
+where
+    R: AsyncReadExt + Unpin + Send + 'static,
+{
+    let (stderr_stop_tx, mut stderr_stop_rx) = tokio::sync::watch::channel(false);
+    let stderr_op = ActiveCliGuard::enter(active_cli_ops);
+    tokio::spawn(async move {
+        let _stderr_op = stderr_op;
+        let mut sink = tokio::io::sink();
+        tokio::select! {
+            biased;
+            _ = stderr_stop_rx.changed() => {}
+            _ = tokio::io::copy(&mut stderr, &mut sink) => {}
+        }
+    });
+    StderrStopOnDrop(stderr_stop_tx)
+}
+
 async fn fetch_cli_output(
     executable: &Path,
     args: &[String],
@@ -523,18 +551,15 @@ async fn fetch_cli_output(
         }
         Ok((guard, stdin, stdout, stderr))
     });
-    let (mut guard, stdin, stdout, mut stderr) = tokio::time::timeout_at(deadline, launch_task)
+    let (mut guard, stdin, stdout, stderr) = tokio::time::timeout_at(deadline, launch_task)
         .await
         .map_err(|_| "AGY CLI 조회 시간이 초과되었습니다.".to_owned())?
         .map_err(|_| "AGY CLI 실행 작업이 비정상 종료되었습니다.".to_owned())??;
     abort_guard.armed = false;
     drop(stdin);
-    // Diagnostics may contain credentials: drain stderr unread and track its completion (M14).
-    let stderr_op = ActiveCliGuard::enter(active_cli_ops);
-    tokio::spawn(async move {
-        let _stderr_op = stderr_op;
-        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
-    });
+    // Diagnostics may contain credentials: drain stderr unread, and cancel draining on
+    // timeout/drop so an orphaned child holding stderr open can never stall normal Off (M14 / R4-M4).
+    let _stderr_stop = spawn_cancellable_stderr_drain(stderr, active_cli_ops);
     let mut bytes = Vec::new();
     tokio::time::timeout_at(deadline, async {
         stdout
@@ -1141,16 +1166,34 @@ exit 0
         assert!(coalesced.background_idle());
     }
 
-    #[test]
-    fn unconfirmed_cleanup_allows_work_drain_while_blocking_quiescence() {
+    #[tokio::test]
+    async fn unconfirmed_cleanup_and_open_stderr_pipe_still_drain_active_work_while_blocking_quiescence()
+     {
         let catalog = ModelCatalog::new();
         assert!(catalog.background_work_idle());
         assert!(catalog.background_idle());
+        // Simulate an orphan child holding the stderr pipe open indefinitely (M14 / R4-M4).
+        let (_orphan_writer, reader) = tokio::io::duplex(64);
+        let stop_guard = spawn_cancellable_stderr_drain(reader, &catalog.active_cli_ops);
+        assert!(
+            !catalog.background_work_idle(),
+            "active stderr drainer must be tracked while CLI call is running"
+        );
+        // Simulate timeout / drop + reaper setting `unconfirmed_cleanup = true` while `_orphan_writer`
+        // stays open!
+        drop(stop_guard);
         catalog.unconfirmed_cleanup.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !catalog.background_work_idle() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancelled stderr drainer must release ActiveCliGuard even while orphan pipe stays open");
         assert!(catalog.has_unconfirmed_cleanup());
         assert!(
             catalog.background_work_idle(),
-            "active background work must still report drained so normal Off reaches FaultedBlocked"
+            "active background work must report drained so normal Off reaches FaultedBlocked"
         );
         assert!(
             !catalog.background_idle(),

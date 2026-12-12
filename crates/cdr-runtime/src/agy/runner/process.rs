@@ -114,9 +114,7 @@ impl Child {
     pub(in crate::agy) fn kill(&mut self) -> Result<()> {
         #[cfg(unix)]
         if let Some(pgid) = self.pgid {
-            let _ = std::process::Command::new("/bin/kill")
-                .args(["-KILL", "--", &format!("-{pgid}")])
-                .status();
+            cdr_windows_native::kill_process_group(pgid);
         }
         Ok(self.child.start_kill()?)
     }
@@ -131,12 +129,12 @@ impl Child {
         let deadline = std::time::Instant::now() + timeout;
         loop {
             let main_exited = self.try_wait()?.is_some();
+            // M14: direct POSIX `kill(-pgid, 0)` distinguishes `ESRCH` (Empty) from `EPERM`
+            // (Unconfirmed) without spawning unbounded `/bin/kill` subprocesses.
             #[cfg(unix)]
             let group_empty = self.pgid.is_none_or(|pgid| {
-                std::process::Command::new("/bin/kill")
-                    .args(["-0", "--", &format!("-{pgid}")])
-                    .output()
-                    .is_ok_and(|out| !out.status.success())
+                cdr_windows_native::probe_process_group(pgid)
+                    == cdr_windows_native::ProcessGroupProbe::Empty
             });
             #[cfg(not(unix))]
             let group_empty = true;
@@ -148,9 +146,7 @@ impl Child {
             }
             #[cfg(unix)]
             if let Some(pgid) = self.pgid {
-                let _ = std::process::Command::new("/bin/kill")
-                    .args(["-KILL", "--", &format!("-{pgid}")])
-                    .status();
+                cdr_windows_native::kill_process_group(pgid);
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }

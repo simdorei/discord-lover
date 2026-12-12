@@ -258,9 +258,15 @@ impl Store {
     /// Registers a control command (`!status`, `!stop`, etc.) directly as `'control'`
     /// so it never collides with `last_result()` or unsettled-job checks (R4-M1).
     pub fn claim_control(&self, id: &str, origin: u64) -> Result<bool> {
+        self.claim_control_generation(id, origin, 0)
+    }
+    /// Registers a generation-scoped control command (such as in-turn steering) directly
+    /// as `'control'` from birth so it never shadows `last_result()` or becomes `interrupted`
+    /// on crash recovery (R4-M1).
+    pub fn claim_control_generation(&self, id: &str, origin: u64, generation: u64) -> Result<bool> {
         Ok(self.db()?.execute(
-            "INSERT OR IGNORE INTO requests(id,origin,state,generation) VALUES(?,?,'control',0)",
-            params![id, origin.to_string()],
+            "INSERT OR IGNORE INTO requests(id,origin,state,generation) VALUES(?,?,'control',?)",
+            params![id, origin.to_string(), generation.to_string()],
         )? == 1)
     }
     pub fn claim_generation(&self, id: &str, origin: u64, generation: u64) -> Result<bool> {

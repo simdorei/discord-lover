@@ -54,6 +54,8 @@ pub enum AgyError {
     Protocol(String),
     #[error("AGY Discord: {0}")]
     Discord(String),
+    #[error("AGY Discord delivery uncertain: {0}")]
+    DiscordUncertain(String),
     #[error("AGY Discord message missing: {0}")]
     MessageMissing(String),
     #[error("AGY 작업을 중단했습니다.")]

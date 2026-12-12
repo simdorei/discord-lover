@@ -1,5 +1,10 @@
 //! Narrow, reviewed Win32 boundary for the Windows-first Rust runtime.
 
+#[cfg(unix)]
+mod unix_process;
+#[cfg(unix)]
+pub use unix_process::{ProcessGroupProbe, kill_process_group, probe_process_group};
+
 #[cfg(windows)]
 pub mod local_control;
 

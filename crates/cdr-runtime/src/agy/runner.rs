@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
 };
 use std::{sync::Arc, time::Duration};
@@ -69,12 +69,57 @@ pub(super) fn acp_arguments(config: &AgyConfig) -> Vec<String> {
     args
 }
 
+/// Exact wire-delivery state of a turn's `session/prompt` request (R4-M5).
+/// Separates channel queueing from actual `stdin.write_all` + `stdin.flush` completion.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PromptDelivery {
+    /// Confirmed never written to ACP stdin (cancelled before `write_all` started).
+    NotSent = 0,
+    /// `stdin.write_all`/`flush` began but did not confirm completion before cancellation/error.
+    Unknown = 1,
+    /// Confirmed written AND flushed to ACP stdin.
+    Written = 2,
+}
+
+pub(super) struct PromptDeliveryState(AtomicU8);
+
+impl PromptDeliveryState {
+    pub(super) const fn new() -> Self {
+        Self(AtomicU8::new(PromptDelivery::NotSent as u8))
+    }
+
+    pub(super) fn mark_unknown(&self) {
+        self.0
+            .store(PromptDelivery::Unknown as u8, Ordering::Release);
+    }
+
+    pub(super) fn mark_written(&self) {
+        self.0
+            .store(PromptDelivery::Written as u8, Ordering::Release);
+    }
+
+    pub(super) fn load(&self) -> PromptDelivery {
+        match self.0.load(Ordering::Acquire) {
+            0 => PromptDelivery::NotSent,
+            2 => PromptDelivery::Written,
+            _ => PromptDelivery::Unknown,
+        }
+    }
+}
+
+struct WriterItem {
+    line: Vec<u8>,
+    delivery: Option<Arc<PromptDeliveryState>>,
+    ack: Option<oneshot::Sender<Result<()>>>,
+}
+
 /// One live ACP server connection: responses are routed by request id and
 /// `session/update` notifications by session id, so concurrent turns share it.
 pub(super) struct Acp {
     /// Whole JSON-RPC lines for the single stdin writer task: each line is
-    /// written atomically and no caller ever awaits pipe I/O directly.
-    writer: mpsc::Sender<Vec<u8>>,
+    /// written atomically and callers needing wire-flush confirmation await `ack`.
+    writer: mpsc::Sender<WriterItem>,
     next: AtomicU64,
     pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
     sessions: Mutex<HashMap<String, mpsc::Sender<Value>>>,
@@ -126,17 +171,44 @@ fn encode(message: &Value) -> Vec<u8> {
 
 impl Acp {
     async fn write(&self, message: &Value) -> Result<()> {
-        if self.writer.send(encode(message)).await.is_err() {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self
+            .writer
+            .send(WriterItem {
+                line: encode(message),
+                delivery: None,
+                ack: Some(ack_tx),
+            })
+            .await
+            .is_err()
+        {
             // Wake every waiter now instead of when the reader notices EOF.
             self.close();
             return Err(AgyError::Protocol(
                 "AGY ACP server stopped accepting input".into(),
             ));
         }
-        Ok(())
+        match ack_rx.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                self.close();
+                Err(error)
+            }
+            Err(_) => {
+                self.close();
+                Err(AgyError::Protocol(
+                    "AGY ACP server stopped accepting input".into(),
+                ))
+            }
+        }
     }
 
-    async fn send(&self, method: &str, params: Value) -> Result<Request<'_>> {
+    async fn send_tracked(
+        &self,
+        method: &str,
+        params: Value,
+        delivery: Option<Arc<PromptDeliveryState>>,
+    ) -> Result<Request<'_>> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (sender, response) = oneshot::channel();
         {
@@ -153,9 +225,40 @@ impl Acp {
             id,
             response,
         };
-        self.write(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
-            .await?;
-        Ok(request)
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let line = encode(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
+        if self
+            .writer
+            .send(WriterItem {
+                line,
+                delivery,
+                ack: Some(ack_tx),
+            })
+            .await
+            .is_err()
+        {
+            self.close();
+            return Err(AgyError::Protocol(
+                "AGY ACP server stopped accepting input".into(),
+            ));
+        }
+        match ack_rx.await {
+            Ok(Ok(())) => Ok(request),
+            Ok(Err(error)) => {
+                self.close();
+                Err(error)
+            }
+            Err(_) => {
+                self.close();
+                Err(AgyError::Protocol(
+                    "AGY ACP server stopped accepting input".into(),
+                ))
+            }
+        }
+    }
+
+    async fn send(&self, method: &str, params: Value) -> Result<Request<'_>> {
+        self.send_tracked(method, params, None).await
     }
 
     async fn call(&self, method: &str, params: Value) -> Result<Value> {
@@ -247,7 +350,15 @@ async fn read(acp: Arc<Acp>, stdout: process::Reader, auto_approve: bool) {
                 } else {
                     error_reply(id, -32601, "method not supported by this client")
                 };
-                if acp.writer.try_send(encode(&reply)).is_err() {
+                if acp
+                    .writer
+                    .try_send(WriterItem {
+                        line: encode(&reply),
+                        delivery: None,
+                        ack: None,
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -303,7 +414,7 @@ async fn connect(
         processes.launch_piped(ACP_KEY, &config.executable, &acp_arguments(config), cwd)?;
     // Diagnostics may contain credentials: drain them unread to avoid pipe deadlock.
     tokio::spawn(async move { tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await });
-    let (writer, mut lines) = mpsc::channel::<Vec<u8>>(64);
+    let (writer, lines) = mpsc::channel::<WriterItem>(64);
     let acp = Arc::new(Acp {
         writer,
         next: AtomicU64::new(1),
@@ -316,19 +427,7 @@ async fn connect(
         closed: AtomicBool::new(false),
         active_turns: AtomicUsize::new(0),
     });
-    // Weak: the task ends once the connection is dropped, never keeping it alive.
-    let owner = Arc::downgrade(&acp);
-    tokio::spawn(async move {
-        let mut stdin = stdin;
-        while let Some(line) = lines.recv().await {
-            if stdin.write_all(&line).await.is_err() || stdin.flush().await.is_err() {
-                if let Some(acp) = owner.upgrade() {
-                    acp.close();
-                }
-                break;
-            }
-        }
-    });
+    spawn_stdin_writer(Arc::downgrade(&acp), stdin, lines);
     tokio::spawn(read(Arc::clone(&acp), stdout, config.auto_approve));
     let initialized = tokio::select! {
         biased;
@@ -604,26 +703,67 @@ fn append(text: &mut String, update: &Value) -> Result<()> {
     clippy::too_many_arguments,
     reason = "prompt execution coordinates wire send confirmation, updates channel, and cancel teardown"
 )]
+fn spawn_stdin_writer<W>(
+    owner: std::sync::Weak<Acp>,
+    mut stdin: W,
+    mut lines: mpsc::Receiver<WriterItem>,
+) where
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        while let Some(item) = lines.recv().await {
+            // R4-M5: if the caller was already cancelled while this item sat queued behind
+            // a stalled earlier write, skip writing it completely so delivery stays `NotSent`.
+            if item.ack.as_ref().is_some_and(oneshot::Sender::is_closed) {
+                continue;
+            }
+            if let Some(delivery) = &item.delivery {
+                delivery.mark_unknown();
+            }
+            let write_res = match stdin.write_all(&item.line).await {
+                Ok(()) => stdin.flush().await.map_err(AgyError::Io),
+                Err(err) => Err(AgyError::Io(err)),
+            };
+            let failed = write_res.is_err();
+            if !failed && let Some(delivery) = &item.delivery {
+                delivery.mark_written();
+            }
+            if let Some(ack) = item.ack {
+                let _ = ack.send(write_res);
+            }
+            if failed {
+                if let Some(acp) = owner.upgrade() {
+                    acp.close();
+                }
+                break;
+            }
+        }
+    });
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "prompt execution coordinates wire-delivery tracking, updates channel, and cancel teardown"
+)]
 async fn prompt_turn(
     acp: &Acp,
     processes: &Processes,
     session: &str,
     prompt: &str,
-    prompt_sent: Option<&AtomicBool>,
+    prompt_delivery: Option<Arc<PromptDeliveryState>>,
     stop: &mut watch::Receiver<bool>,
     updates: &mut mpsc::Receiver<Value>,
     progress: &mut (dyn FnMut(&Value) + Send),
 ) -> Result<String> {
-    let mut request = acp
-        .send(
+    let mut request = tokio::select! {
+        biased;
+        _ = stop.changed() => return Err(AgyError::Stopped),
+        sent = acp.send_tracked(
             "session/prompt",
             json!({"sessionId":session,"prompt":[{"type":"text","text":prompt}]}),
-        )
-        .await?;
-    // R4-M5: mark prompt sent ONLY after `session/prompt` was actually written to ACP stdin.
-    if let Some(flag) = prompt_sent {
-        flag.store(true, Ordering::Release);
-    }
+            prompt_delivery,
+        ) => sent?,
+    };
     let mut text = String::new();
     let outcome = loop {
         tokio::select! {
@@ -773,7 +913,7 @@ pub(super) async fn execute_with_catalog_tracked<Fut: Future<Output = Result<()>
     mut stop: watch::Receiver<bool>,
     processes: &Processes,
     catalog: Option<&ModelCatalog>,
-    prompt_sent: Option<&AtomicBool>,
+    prompt_delivery: Option<Arc<PromptDeliveryState>>,
     mut persist: impl FnMut(String) -> Fut + Send,
     mut progress: impl FnMut(&Value) + Send,
 ) -> Result<String> {
@@ -805,7 +945,7 @@ pub(super) async fn execute_with_catalog_tracked<Fut: Future<Output = Result<()>
         processes,
         &session,
         prompt,
-        prompt_sent,
+        prompt_delivery,
         &mut stop,
         &mut updates,
         &mut progress,
@@ -850,3 +990,193 @@ pub(in crate::agy) async fn bounded_line(
 
 #[cfg(test)]
 pub(in crate::agy) mod tests;
+
+#[cfg(test)]
+mod writer_delivery_tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::AsyncWrite;
+
+    /// Custom `AsyncWrite` that lets tests stall writes/flushes deterministically to verify
+    /// all three `PromptDelivery` transitions (`NotSent` / `Unknown` / `Written`, R4-M5).
+    struct GatedWriter {
+        written: Arc<Mutex<Vec<u8>>>,
+        allow_write: Arc<AtomicBool>,
+        allow_flush: Arc<AtomicBool>,
+        entered_write: Arc<AtomicBool>,
+        wake: Arc<tokio::sync::Notify>,
+    }
+
+    impl AsyncWrite for GatedWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.entered_write.store(true, Ordering::Release);
+            if !self.allow_write.load(Ordering::Acquire) {
+                let waker = cx.waker().clone();
+                let wake = Arc::clone(&self.wake);
+                tokio::spawn(async move {
+                    wake.notified().await;
+                    waker.wake();
+                });
+                return Poll::Pending;
+            }
+            self.written.lock().unwrap().extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            if !self.allow_flush.load(Ordering::Acquire) {
+                let waker = cx.waker().clone();
+                let wake = Arc::clone(&self.wake);
+                tokio::spawn(async move {
+                    wake.notified().await;
+                    waker.wake();
+                });
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct TestAcpHarness {
+        acp: Arc<Acp>,
+        written: Arc<Mutex<Vec<u8>>>,
+        entered_write: Arc<AtomicBool>,
+        wake: Arc<tokio::sync::Notify>,
+    }
+
+    fn make_test_acp(allow_write: Arc<AtomicBool>, allow_flush: Arc<AtomicBool>) -> TestAcpHarness {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let entered_write = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let (writer, lines) = mpsc::channel::<WriterItem>(16);
+        let acp = Arc::new(Acp {
+            writer,
+            next: AtomicU64::new(1),
+            pending: Mutex::default(),
+            sessions: Mutex::default(),
+            loaded: Mutex::default(),
+            applied: Mutex::default(),
+            default_settings: Mutex::default(),
+            dirs: HashSet::new(),
+            closed: AtomicBool::new(false),
+            active_turns: AtomicUsize::new(0),
+        });
+        spawn_stdin_writer(
+            Arc::downgrade(&acp),
+            GatedWriter {
+                written: Arc::clone(&written),
+                allow_write,
+                allow_flush,
+                entered_write: Arc::clone(&entered_write),
+                wake: Arc::clone(&wake),
+            },
+            lines,
+        );
+        TestAcpHarness {
+            acp,
+            written,
+            entered_write,
+            wake,
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_writer_distinguishes_not_sent_unknown_and_written_states() {
+        // 1. NotSent: earlier write stalls stdin; prompt sits queued, caller cancels -> NEVER hits stdin!
+        let allow_write = Arc::new(AtomicBool::new(false));
+        let allow_flush = Arc::new(AtomicBool::new(true));
+        let harness = make_test_acp(Arc::clone(&allow_write), Arc::clone(&allow_flush));
+        let TestAcpHarness {
+            acp,
+            written,
+            entered_write,
+            wake,
+        } = harness;
+
+        let acp_blocker = Arc::clone(&acp);
+        let blocker = tokio::spawn(async move {
+            let _ = acp_blocker.write(&json!({"method":"blocker"})).await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !entered_write.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("blocker write should enter stdin");
+
+        let delivery_not_sent = Arc::new(PromptDeliveryState::new());
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(40),
+            acp.send_tracked(
+                "session/prompt",
+                json!({"prompt":"NEVER_WRITE_ME"}),
+                Some(Arc::clone(&delivery_not_sent)),
+            ),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "prompt send must wait behind stalled blocker"
+        );
+        assert_eq!(delivery_not_sent.load(), PromptDelivery::NotSent);
+
+        // Release blocker; cancelled queued prompt MUST be skipped cleanly without touching stdin!
+        allow_write.store(true, Ordering::Release);
+        wake.notify_waiters();
+        blocker.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let bytes = String::from_utf8_lossy(&written.lock().unwrap()).into_owned();
+        assert!(bytes.contains("blocker"), "{bytes}");
+        assert!(
+            !bytes.contains("NEVER_WRITE_ME"),
+            "cancelled queued prompt must never be written to stdin: {bytes}"
+        );
+        assert_eq!(delivery_not_sent.load(), PromptDelivery::NotSent);
+
+        // 2. Unknown: write_all succeeds but flush stalls when caller cancels -> `Unknown`!
+        let allow_write2 = Arc::new(AtomicBool::new(true));
+        let allow_flush2 = Arc::new(AtomicBool::new(false));
+        let TestAcpHarness {
+            acp: acp2,
+            written: _written2,
+            entered_write: _entered2,
+            wake: wake2,
+        } = make_test_acp(Arc::clone(&allow_write2), Arc::clone(&allow_flush2));
+        let delivery_unknown = Arc::new(PromptDeliveryState::new());
+        let cancelled2 = tokio::time::timeout(
+            Duration::from_millis(40),
+            acp2.send_tracked(
+                "session/prompt",
+                json!({"prompt":"PARTIAL_FLUSH"}),
+                Some(Arc::clone(&delivery_unknown)),
+            ),
+        )
+        .await;
+        assert!(cancelled2.is_err(), "flush stall must hold ack");
+        assert_eq!(delivery_unknown.load(), PromptDelivery::Unknown);
+        allow_flush2.store(true, Ordering::Release);
+        wake2.notify_waiters();
+
+        // 3. Written: write_all + flush both complete -> `Written`!
+        let delivery_written = Arc::new(PromptDeliveryState::new());
+        let _req = acp2
+            .send_tracked(
+                "session/prompt",
+                json!({"prompt":"DELIVERED_OK"}),
+                Some(Arc::clone(&delivery_written)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(delivery_written.load(), PromptDelivery::Written);
+    }
+}

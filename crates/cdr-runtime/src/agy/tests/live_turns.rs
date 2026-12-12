@@ -54,7 +54,16 @@ async fn live_card_shows_thoughts_and_tools_then_finalizes_before_the_answer() {
         .handle_message(&message(1, thread, "think"), Some(50))
         .await
         .unwrap();
-    until("the final answer", || answered(&messages, thread, "done")).await;
+    until("the final answer and completed card", || {
+        answered(&messages, thread, "done")
+            && messages
+                .1
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|(_, _, t)| t.starts_with("✅ AGY 작업 완료"))
+    })
+    .await;
 
     let cards = card_texts(&messages, thread);
     assert!(
@@ -69,6 +78,12 @@ async fn live_card_shows_thoughts_and_tools_then_finalizes_before_the_answer() {
                 && c.contains("🔧 도구 실행:\n- ⏳ read_file · README.md")),
         "a live edit shows the thought and the running tool: {cards:#?}"
     );
+    // R3-M3: card transitions through explicit sending state BEFORE Discord confirms answer delivery,
+    // and promotes to `✅ AGY 작업 완료` only AFTER delivery succeeds.
+    assert!(
+        cards.iter().any(|c| c.starts_with("📤 AGY 답변 전송 중…")),
+        "expected sending state before final confirmation: {cards:#?}"
+    );
     let last = cards.last().unwrap();
     assert!(
         last.starts_with("✅ AGY 작업 완료 (기본 모델 · ")
@@ -77,7 +92,6 @@ async fn live_card_shows_thoughts_and_tools_then_finalizes_before_the_answer() {
         "{last}"
     );
     assert!(messages.2.load(std::sync::atomic::Ordering::SeqCst) >= 1);
-    // The card is final before the answer is delivered.
     let answer_index = messages
         .0
         .lock()
@@ -281,10 +295,28 @@ async fn status_command_recovers_delivery_uncertain_failed_and_pending_without_s
         thread,
         ..
     } = fixture().await;
-    for (req_id, state, body, msg_id) in [
-        ("job-u", "delivery_uncertain", "미확인 답변 본문", 701_u64),
-        ("job-f", "delivery_failed", "전송 실패 본문", 702_u64),
-        ("job-p", "delivery_pending", "전송 대기 본문", 703_u64),
+    for (req_id, state, body, expected_visible, msg_id) in [
+        (
+            "job-u",
+            "delivery_uncertain",
+            "미확인 답변 본문 export PASSWORD=FAKEVALUE; echo ok",
+            "미확인 답변 본문 export PASSWORD=[REDACTED]; echo ok",
+            701_u64,
+        ),
+        (
+            "job-f",
+            "delivery_failed",
+            "전송 실패 본문",
+            "전송 실패 본문",
+            702_u64,
+        ),
+        (
+            "job-p",
+            "delivery_pending",
+            "전송 대기 본문",
+            "전송 대기 본문",
+            703_u64,
+        ),
     ] {
         service.store.claim(req_id, thread).await.unwrap();
         service.store.running(req_id, thread).await.unwrap();
@@ -304,8 +336,12 @@ async fn status_command_recovers_delivery_uncertain_failed_and_pending_without_s
             "expected state {state}, got: {reply}"
         );
         assert!(
-            reply.contains(body),
-            "expected recovered body `{body}`, got: {reply}"
+            reply.contains(expected_visible),
+            "expected recovered body `{expected_visible}`, got: {reply}"
+        );
+        assert!(
+            !reply.contains("FAKEVALUE"),
+            "!status must redact secrets from recovered body: {reply}"
         );
         assert!(
             !reply.contains("마지막 상태: accepted"),
@@ -315,30 +351,57 @@ async fn status_command_recovers_delivery_uncertain_failed_and_pending_without_s
 }
 
 #[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "mocks server-applied stalling Create and Edit with cancellation and fallback count assertions"
+)]
 async fn cancelled_reconcile_retry_preserves_uncertain_record_and_prevents_duplicate_fallback() {
-    use super::super::progress::{LiveStream, STREAM_START_DELAY, StreamOp};
+    use super::super::progress::{
+        LiveStream, STREAM_START_DELAY, StreamOp, UNCERTAIN_RETRY_WINDOW,
+    };
     use super::super::transport::{Messenger, ProgressFuture, SendFuture};
     use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct HangingMessenger;
-    impl Messenger for HangingMessenger {
+    // Mock a Discord server where Create/Edit ACTUALLY APPLIED on the server side BEFORE the
+    // response stalled, and track fallback `send()` count explicitly (R4-M2 / Section 6).
+    struct AppliedThenStallingMessenger {
+        applied_creates: std::sync::Mutex<Vec<(String, usize, String)>>,
+        applied_edits: std::sync::Mutex<Vec<(u64, String)>>,
+        fallback_sends: AtomicUsize,
+    }
+    impl Messenger for AppliedThenStallingMessenger {
         fn send<'a>(&'a self, _c: u64, _k: &'a str, _t: &'a str) -> SendFuture<'a> {
+            self.fallback_sends.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Ok(()) })
         }
         fn send_progress_idempotent<'a>(
             &'a self,
             _c: u64,
-            _k: &'a str,
-            _idx: usize,
-            _t: &'a str,
+            key: &'a str,
+            idx: usize,
+            text: &'a str,
         ) -> ProgressFuture<'a> {
+            self.applied_creates
+                .lock()
+                .unwrap()
+                .push((key.to_owned(), idx, text.to_owned()));
             Box::pin(std::future::pending())
         }
-        fn edit_progress<'a>(&'a self, _c: u64, _m: u64, _t: &'a str) -> SendFuture<'a> {
+        fn edit_progress<'a>(&'a self, _c: u64, m: u64, text: &'a str) -> SendFuture<'a> {
+            self.applied_edits
+                .lock()
+                .unwrap()
+                .push((m, text.to_owned()));
             Box::pin(std::future::pending())
         }
     }
 
+    let messenger = AppliedThenStallingMessenger {
+        applied_creates: std::sync::Mutex::new(Vec::new()),
+        applied_edits: std::sync::Mutex::new(Vec::new()),
+        fallback_sends: AtomicUsize::new(0),
+    };
     let t0 = std::time::Instant::now();
     let stream = std::sync::Mutex::new(LiveStream::new());
     {
@@ -351,11 +414,11 @@ async fn cancelled_reconcile_retry_preserves_uncertain_record_and_prevents_dupli
         guard.mark_create_inflight(&create, t0);
         guard.record_failure();
     }
-    // Simulate outer `select!` cancelling mid-retry while Discord request is still in-flight (R4-M2).
-    let timed_out = tokio::time::timeout(
+    // 1. Create reconcile applied on server then stalled -> cancelled mid-flight: record MUST survive.
+    let timed_out_create = tokio::time::timeout(
         Duration::from_millis(50),
         worker::reconcile_uncertain_for_test(
-            &HangingMessenger,
+            &messenger,
             42,
             "req:t0",
             &stream,
@@ -363,31 +426,79 @@ async fn cancelled_reconcile_retry_preserves_uncertain_record_and_prevents_dupli
         ),
     )
     .await;
-    assert!(
-        timed_out.is_err(),
-        "reconcile should be cancelled mid-flight"
+    assert!(timed_out_create.is_err());
+    assert_eq!(messenger.applied_creates.lock().unwrap().len(), 1);
+    {
+        let guard = stream.lock().unwrap();
+        assert!(guard.has_uncertain_delivery());
+        assert!(matches!(
+            guard.peek_uncertain_create(std::time::Instant::now()),
+            Some(StreamOp::Create { .. })
+        ));
+        // Even past retry window, uncertain delivery remains armed so fallback send() is NEVER called!
+        assert!(
+            guard
+                .peek_uncertain_create(t0 + UNCERTAIN_RETRY_WINDOW + Duration::from_secs(1))
+                .is_none()
+        );
+        assert!(guard.has_uncertain_delivery());
+    }
+
+    // 2. Edit reconcile applied on server then stalled -> cancelled mid-flight: record MUST survive.
+    let stream_edit = std::sync::Mutex::new(LiveStream::new());
+    {
+        let mut guard = stream_edit.lock().unwrap();
+        guard.apply(
+            &json!({"sessionUpdate":"agent_message_chunk","content":{"text":"초안"}}),
+            t0,
+        );
+        let c = guard.next_op(t0 + STREAM_START_DELAY, false).unwrap();
+        guard.record_success(&c, Some(9100), t0 + STREAM_START_DELAY);
+        guard.apply(
+            &json!({"sessionUpdate":"agent_message_chunk","content":{"text":" 수정본"}}),
+            t0 + Duration::from_secs(2),
+        );
+        let e = guard.next_op(t0 + Duration::from_secs(4), false).unwrap();
+        guard.mark_edit_inflight(&e, t0 + Duration::from_secs(4));
+        guard.record_failure();
+    }
+    let timed_out_edit = tokio::time::timeout(
+        Duration::from_millis(50),
+        worker::reconcile_uncertain_for_test(
+            &messenger,
+            42,
+            "req:t1",
+            &stream_edit,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        ),
+    )
+    .await;
+    assert!(timed_out_edit.is_err());
+    assert_eq!(messenger.applied_edits.lock().unwrap().len(), 1);
+    {
+        let guard = stream_edit.lock().unwrap();
+        assert!(guard.has_uncertain_delivery());
+        assert!(matches!(
+            guard.peek_uncertain_edit(std::time::Instant::now()),
+            Some(StreamOp::Edit { message: 9100, .. })
+        ));
+    }
+    assert_eq!(
+        messenger.fallback_sends.load(Ordering::SeqCst),
+        0,
+        "fallback send() must NEVER be invoked when Create/Edit delivery is uncertain"
     );
-    let guard = stream.lock().unwrap();
-    assert!(
-        guard.has_uncertain_delivery(),
-        "cancellation mid-retry MUST preserve uncertain_create record"
-    );
-    assert!(matches!(
-        guard.peek_uncertain_create(std::time::Instant::now()),
-        Some(StreamOp::Create { .. })
-    ));
 }
 
 #[tokio::test]
-async fn steer_during_conversation_persist_leaves_prompt_sent_false() {
-    use super::super::runner;
-    use std::sync::atomic::{AtomicBool, Ordering};
+async fn steer_during_conversation_persist_leaves_prompt_delivery_not_sent() {
+    use super::super::runner::{self, PromptDelivery, PromptDeliveryState};
 
     let support::Fixture { temp, service, .. } = fixture().await;
     let mut cfg = service.config.read().unwrap().clone();
     cfg.executable = stub(temp.path(), false);
     let (stop_tx, stop_rx) = watch::channel(false);
-    let prompt_sent = AtomicBool::new(false);
+    let prompt_delivery = Arc::new(PromptDeliveryState::new());
     let err = runner::execute_with_catalog_tracked(
         &cfg,
         "unsent first prompt",
@@ -396,7 +507,7 @@ async fn steer_during_conversation_persist_leaves_prompt_sent_false() {
         stop_rx,
         &service.processes,
         None,
-        Some(&prompt_sent),
+        Some(Arc::clone(&prompt_delivery)),
         move |_id| {
             let stop_tx = stop_tx.clone();
             async move {
@@ -410,9 +521,92 @@ async fn steer_during_conversation_persist_leaves_prompt_sent_false() {
     .await
     .expect_err("stop during persist must return Stopped");
     assert!(matches!(err, super::super::AgyError::Stopped));
-    assert!(
-        !prompt_sent.load(Ordering::Acquire),
-        "prompt_sent MUST remain false when stopped before session/prompt wire send"
+    assert_eq!(
+        prompt_delivery.load(),
+        PromptDelivery::NotSent,
+        "prompt_delivery MUST remain NotSent when stopped before session/prompt wire send"
     );
     service.processes.cleanup_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn steer_registration_never_shadows_last_result_or_turns_into_interrupted() {
+    let support::Fixture {
+        service, thread, ..
+    } = fixture().await;
+    service.store.claim("real-job", thread).await.unwrap();
+    service.store.running("real-job", thread).await.unwrap();
+    service
+        .store
+        .finish("real-job", "delivery_uncertain", "preserved answer")
+        .await
+        .unwrap();
+    // Steer registers directly as `'control'` with its generation (R4-M1).
+    let inserted = service
+        .store
+        .call(move |s| s.claim_control_generation("steer-1", thread, 7))
+        .await
+        .unwrap();
+    assert!(inserted);
+    let last = service.store.last_result(thread).await.unwrap().unwrap();
+    assert_eq!(last.0, "delivery_uncertain");
+    assert_eq!(last.1, "preserved answer");
+}
+
+#[tokio::test]
+async fn delivery_failure_and_timeout_update_card_and_store_without_claiming_success() {
+    for (fault_mode, expected_state, expected_headline) in [
+        (
+            1_usize,
+            "delivery_failed",
+            "⚠️ AGY 답변 전송 실패 (!status 확인)",
+        ),
+        (
+            2_usize,
+            "delivery_uncertain",
+            "⚠️ AGY 답변 전달 미확인 (!status 확인)",
+        ),
+    ] {
+        let support::Fixture {
+            temp,
+            service,
+            receiver,
+            messages,
+            thread,
+            ..
+        } = fixture().await;
+        service.config.write().unwrap().executable = stub(temp.path(), false);
+        messages
+            .3
+            .store(fault_mode, std::sync::atomic::Ordering::SeqCst);
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let worker = tokio::spawn(worker::run(Arc::clone(&service), receiver, shutdown_rx));
+        service
+            .handle_message(&message(10, thread, "think"), Some(50))
+            .await
+            .unwrap();
+        until("delivery failure/uncertain card update", || {
+            messages
+                .1
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|(_, _, t)| t.starts_with(expected_headline))
+        })
+        .await;
+        let cards = card_texts(&messages, thread);
+        assert!(
+            cards.iter().all(|c| !c.starts_with("✅ AGY 작업 완료")),
+            "failed/uncertain delivery must NEVER show success card: {cards:#?}"
+        );
+        assert!(
+            cards.iter().any(|c| c.starts_with("📤 AGY 답변 전송 중…")),
+            "expected pending sending headline before delivery attempt: {cards:#?}"
+        );
+        let saved = service.store.last_result(thread).await.unwrap().unwrap();
+        assert_eq!(saved.0, expected_state);
+        assert_eq!(saved.1, "done");
+        shutdown.send(true).unwrap();
+        worker.await.unwrap().unwrap();
+    }
 }

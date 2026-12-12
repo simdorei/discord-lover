@@ -23,7 +23,7 @@ fn is_sensitive_key_name(key: &str) -> bool {
     let lower = key
         .trim_matches(|c: char| matches!(c, '-' | '"' | '\'' | ' ' | '\t'))
         .to_ascii_lowercase();
-    if lower.is_empty() {
+    if lower.is_empty() || lower.ends_with("tokens") {
         return false;
     }
     [
@@ -119,10 +119,14 @@ fn normalized_command_name(token: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn is_shell_boundary(token: &str) -> bool {
+fn is_pure_shell_operator(token: &str) -> bool {
     matches!(token, "|" | "||" | ";" | "&&" | "&" | "(")
-        || token.ends_with(';')
-        || token.ends_with('|')
+}
+
+fn split_trailing_shell_ops(token: &str) -> (&str, &str) {
+    let core = token.trim_end_matches([';', '|']);
+    let trail = &token[core.len()..];
+    (core, trail)
 }
 
 fn is_password_short_p_command(cmd: &str) -> bool {
@@ -424,6 +428,7 @@ fn try_redact_quoted_span(input: &str, idx: usize, depth: u8, out: &mut String) 
     let inner = &input[idx + 1..inner_end];
     if let Some(colon) = inner.find(':')
         && !inner[colon..].starts_with("://")
+        && inner.find('=').is_none_or(|eq| colon < eq)
     {
         let header_name = inner[..colon].trim();
         if is_sensitive_key_name(header_name) {
@@ -530,7 +535,38 @@ fn redact_header_value_inline(input: &str, mut next: usize, key: &str, out: &mut
     next
 }
 
-fn redact_glued_kv_token(input: &str, idx: usize, tok: &str, out: &mut String) -> Option<usize> {
+/// Finds the next unquoted delimiter (`;`, `&`, `,`) starting at `rel` in `tok` (H5).
+fn find_unquoted_kv_delim(tok: &str, start: usize) -> usize {
+    let bytes = tok.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else if matches!(b, b'"' | b'\'') {
+            quote = Some(b);
+        } else if matches!(b, b';' | b'&' | b',' | b'|') {
+            return i;
+        }
+        i += 1;
+    }
+    tok.len()
+}
+
+fn redact_glued_kv_token(
+    input: &str,
+    idx: usize,
+    tok: &str,
+    cmd_name: Option<&str>,
+    out: &mut String,
+) -> Option<usize> {
     if !tok.contains('=') {
         return None;
     }
@@ -539,15 +575,16 @@ fn redact_glued_kv_token(input: &str, idx: usize, tok: &str, out: &mut String) -
     let mut rel = 0;
     let bytes = tok.as_bytes();
     while rel < bytes.len() {
-        let seg_end = tok[rel..]
-            .find([';', '&', ','])
-            .map_or(tok.len(), |offset| rel + offset);
+        let seg_end = find_unquoted_kv_delim(tok, rel);
         let seg = &tok[rel..seg_end];
         if let Some(eq_rel) = seg.find('=') {
             let before_eq = &seg[..eq_rel];
             let key_start = before_eq.rfind(['(', '{', '[']).map_or(0, |pos| pos + 1);
             let key = &before_eq[key_start..];
-            if is_sensitive_key_name(key) {
+            let val_part = &seg[eq_rel + 1..];
+            let is_user_eq_flag = matches!(key.to_ascii_lowercase().as_str(), "--user" | "-u")
+                && (cmd_name.is_some_and(is_http_user_flag_command) || val_part.contains(':'));
+            if is_sensitive_key_name(key) || is_user_eq_flag {
                 let val_abs = idx + rel + eq_rel + 1;
                 if val_abs < input.len()
                     && matches!(input.as_bytes()[val_abs], b'"' | b'\'')
@@ -561,7 +598,6 @@ fn redact_glued_kv_token(input: &str, idx: usize, tok: &str, out: &mut String) -
                         return Some(val_abs + val_len);
                     }
                 }
-                let val_part = &seg[eq_rel + 1..];
                 if val_part.is_empty() {
                     rendered.push_str(seg);
                 } else {
@@ -569,7 +605,7 @@ fn redact_glued_kv_token(input: &str, idx: usize, tok: &str, out: &mut String) -
                     rendered.push_str(before_eq);
                     rendered.push_str("=[REDACTED]");
                 }
-            } else if looks_like_standalone_secret(&seg[eq_rel + 1..]) {
+            } else if looks_like_standalone_secret(val_part) {
                 matched_any = true;
                 rendered.push_str(before_eq);
                 rendered.push_str("=[REDACTED]");
@@ -601,11 +637,14 @@ fn try_redact_unquoted_header_or_kv(
     input: &str,
     idx: usize,
     tok: &str,
+    cmd_name: Option<&str>,
     out: &mut String,
 ) -> Option<usize> {
     let tok_len = tok.len();
+    let eq_pos = tok.find('=');
     // Unquoted `Header:` followed by space + value (`Authorization: Bot ...`, `Cookie: a=1; sid=...`).
-    if let Some(key) = tok.strip_suffix(':')
+    if eq_pos.is_none()
+        && let Some(key) = tok.strip_suffix(':')
         && is_sensitive_key_name(key)
     {
         out.push_str(tok);
@@ -613,8 +652,10 @@ fn try_redact_unquoted_header_or_kv(
         return Some(next);
     }
     // `Header:Value` without space (`Authorization:Bearer FAKEVALUE`, `X-Api-Key:secret123`).
+    // Only match when `:` precedes any `=` so `PASSWORD=Alpha:Beta` stays a KV pair (H5).
     if let Some(colon_pos) = tok.find(':')
         && !tok[colon_pos..].starts_with("://")
+        && eq_pos.is_none_or(|eq| colon_pos < eq)
     {
         let key = &tok[..colon_pos];
         let val_start = idx + colon_pos + 1;
@@ -625,8 +666,8 @@ fn try_redact_unquoted_header_or_kv(
             return Some(next);
         }
     }
-    // Multi-segment `key=value` including glued delimiters (`a=1,PASSWORD=FAKEVALUE`, `x=1;token=abc`).
-    redact_glued_kv_token(input, idx, tok, out)
+    // Multi-segment `key=value` including glued delimiters (`a=1,PASSWORD=FAKEVALUE`, `PASSWORD="alpha,beta"`).
+    redact_glued_kv_token(input, idx, tok, cmd_name, out)
 }
 
 fn looks_like_bearer_secret(token: &str) -> bool {
@@ -648,7 +689,7 @@ fn looks_like_bearer_secret(token: &str) -> bool {
 
 #[allow(
     clippy::too_many_lines,
-    reason = "single-pass command/header/kv scanner preserves command context for -u/-p/-H/Bearer rules"
+    reason = "single-pass command/header/kv scanner preserves command context and shell separator boundaries"
 )]
 fn redact_headers_and_kv(input: &str, depth: u8) -> String {
     let mut out = String::with_capacity(input.len());
@@ -684,59 +725,85 @@ fn redact_headers_and_kv(input: &str, depth: u8) -> String {
         let tok_len = input[idx..]
             .find(char::is_whitespace)
             .unwrap_or(input.len() - idx);
-        let tok = &input[idx..idx + tok_len];
-        if is_shell_boundary(tok) {
+        let raw_tok = &input[idx..idx + tok_len];
+        if is_pure_shell_operator(raw_tok) {
             cmd_name = None;
             after_header_flag = false;
-            out.push_str(tok);
+            out.push_str(raw_tok);
             idx += tok_len;
             continue;
         }
+        // H5: NEVER bypass redaction on tokens ending with `;` or `|` (e.g. `PASSWORD=FAKEVALUE;`).
+        let (tok, trail) = split_trailing_shell_ops(raw_tok);
+        let core_len = tok.len();
         if cmd_name.is_none() && !tok.contains('=') && !tok.starts_with('-') {
             let normalized = normalized_command_name(tok);
-            if !matches!(normalized.as_str(), "sudo" | "env" | "command" | "nohup") {
+            if !matches!(
+                normalized.as_str(),
+                "sudo" | "env" | "command" | "nohup" | "export"
+            ) {
                 cmd_name = Some(normalized);
             }
         }
         let was_header_flag = after_header_flag;
-        after_header_flag = matches!(tok, "-H" | "--header");
-        let next_peek = input[idx + tok_len..]
-            .trim_start_matches([' ', '\t'])
-            .split_whitespace()
-            .next()
-            .unwrap_or("");
+        after_header_flag = matches!(tok, "-H" | "--header") && trail.is_empty();
+        let next_peek = if trail.is_empty() {
+            input[idx + tok_len..]
+                .trim_start_matches([' ', '\t'])
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+        } else {
+            ""
+        };
         let is_ctx_p = tok == "-p" && cmd_name.as_deref().is_some_and(is_password_short_p_command);
         let is_ctx_a = tok == "-a" && cmd_name.as_deref() == Some("redis-cli");
         let is_ctx_user = matches!(tok, "-u" | "--user")
             && (cmd_name.as_deref().is_some_and(is_http_user_flag_command)
                 || (next_peek.contains(':') && !next_peek.starts_with('-')));
-        if is_sensitive_flag(tok)
-            || is_ctx_p
-            || is_ctx_a
-            || is_ctx_user
-            || (was_header_flag && is_auth_scheme(tok))
+        if trail.is_empty()
+            && (is_sensitive_flag(tok)
+                || is_ctx_p
+                || is_ctx_a
+                || is_ctx_user
+                || (was_header_flag && is_auth_scheme(tok)))
         {
             out.push_str(tok);
             redact_next_arg = true;
             idx += tok_len;
             continue;
         }
-        // Only capitalized HTTP scheme `Bearer` / `BEARER` triggers standalone redaction
-        // so lowercase English queries (`bearer oauth2.0 guide`) are never false-positived (R3-L2).
-        if matches!(tok, "Bearer" | "BEARER") && looks_like_bearer_secret(next_peek) {
+        if trail.is_empty()
+            && tok.eq_ignore_ascii_case("bearer")
+            && looks_like_bearer_secret(next_peek)
+        {
             out.push_str(tok);
             redact_next_arg = true;
             idx += tok_len;
             continue;
         }
-        if let Some(next_idx) = try_redact_unquoted_header_or_kv(input, idx, tok, &mut out) {
-            idx = next_idx;
+        if let Some(next_idx) =
+            try_redact_unquoted_header_or_kv(input, idx, tok, cmd_name.as_deref(), &mut out)
+        {
+            if next_idx == idx + core_len && !trail.is_empty() {
+                out.push_str(trail);
+                cmd_name = None;
+                after_header_flag = false;
+                idx += tok_len;
+            } else {
+                idx = next_idx;
+            }
             continue;
         }
         if looks_like_standalone_secret(tok) {
             out.push_str("[REDACTED]");
         } else {
             out.push_str(tok);
+        }
+        if !trail.is_empty() {
+            out.push_str(trail);
+            cmd_name = None;
+            after_header_flag = false;
         }
         idx += tok_len;
     }
@@ -764,9 +831,7 @@ fn prev_non_ws_token(before: &str) -> &str {
 #[must_use]
 pub(crate) fn redact_streaming_text(raw: &str) -> String {
     let redacted = redact_sensitive_text(raw);
-    if raw.is_empty()
-        || raw.ends_with(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}'))
-    {
+    if raw.is_empty() || raw.ends_with(char::is_whitespace) {
         return redacted;
     }
     // R4-H1: advance past the FULL UTF-8 width of the whitespace char (handles U+3000, U+00A0, etc.).
@@ -781,7 +846,8 @@ pub(crate) fn redact_streaming_text(raw: &str) -> String {
     // Hold back partial URL authority `scheme://user:PASS` before `@` or `/` arrives.
     if let Some(scheme_pos) = tail_tok.find("://") {
         let after_scheme = &tail_tok[scheme_pos + 3..];
-        if !after_scheme.contains(['/', '?', '#', '@']) && after_scheme.contains(':') {
+        if !after_scheme.contains(['/', '?', '#', '@', ')', ']', '}']) && after_scheme.contains(':')
+        {
             let mut held = before.to_owned();
             held.push_str(&tail_tok[..scheme_pos + 3]);
             held.push_str("[…]");
@@ -789,13 +855,19 @@ pub(crate) fn redact_streaming_text(raw: &str) -> String {
         }
     }
 
-    // Hold back trailing partial value after capitalized `Bearer`/`BEARER` or `-u`/`--user`.
+    // Hold back trailing partial value after `Bearer`/`bearer` or `-u`/`--user`.
     let prev = prev_non_ws_token(before);
     if !tail_tok.contains("[REDACTED") {
-        if matches!(prev, "Bearer" | "BEARER") && !is_prose_bearer_word(tail_tok) {
-            let mut held = before.to_owned();
-            held.push_str("[…]");
-            return held;
+        if prev.eq_ignore_ascii_case("bearer") && !is_prose_bearer_word(tail_tok) {
+            let uppercase_scheme = matches!(prev, "Bearer" | "BEARER");
+            let cred_shaped = tail_tok.bytes().any(|b| {
+                b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.')
+            });
+            if uppercase_scheme || cred_shaped {
+                let mut held = before.to_owned();
+                held.push_str("[…]");
+                return held;
+            }
         }
         if matches!(prev, "-u" | "--user") {
             let mut held = before.to_owned();
@@ -822,42 +894,99 @@ pub(crate) fn format_elapsed(duration: Duration) -> String {
 }
 
 #[derive(Default)]
+enum ThoughtMode {
+    #[default]
+    Normal,
+    Pem,
+    UrlUserinfo,
+    SecretUntilWs,
+    SecretUntilEol,
+    SecretQuote(u8),
+}
+
+#[derive(Default)]
 struct ThoughtStream {
     buf: String,
-    in_pem: bool,
+    mode: ThoughtMode,
     pem_tail: String,
-    in_secret_until_ws: bool,
-    in_secret_until_eol: bool,
-    in_secret_quote: Option<u8>,
+    #[cfg(test)]
+    compactions: usize,
+}
+
+fn find_unclosed_quote(line: &str) -> Option<u8> {
+    let bytes = line.as_bytes();
+    let mut open_quote = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && open_quote.is_some() && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if let Some(q) = open_quote {
+            if bytes[i] == q {
+                open_quote = None;
+            }
+        } else if matches!(bytes[i], b'"' | b'\'') {
+            open_quote = Some(bytes[i]);
+        }
+        i += 1;
+    }
+    open_quote
+}
+
+fn active_tail_has_sensitive_context(buf: &str) -> bool {
+    let split_at = buf
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let before = &buf[..split_at];
+    let tail_tok = &buf[split_at..];
+    if looks_like_partial_secret_prefix(tail_tok) || looks_like_standalone_secret(tail_tok) {
+        return true;
+    }
+    if let Some(eq_pos) = tail_tok.find('=') {
+        let before_eq = &tail_tok[..eq_pos];
+        let key_start = before_eq
+            .rfind([';', '&', ',', '(', '{', '['])
+            .map_or(0, |pos| pos + 1);
+        let key = &before_eq[key_start..];
+        if is_sensitive_key_name(key)
+            || matches!(key.to_ascii_lowercase().as_str(), "--user" | "-u")
+        {
+            return true;
+        }
+    }
+    let prev = prev_non_ws_token(before);
+    is_sensitive_flag(prev)
+        || prev.eq_ignore_ascii_case("bearer")
+        || matches!(prev, "-u" | "--user")
+        || prev.strip_suffix(':').is_some_and(is_sensitive_key_name)
 }
 
 impl ThoughtStream {
     fn clear(&mut self) {
         self.buf.clear();
-        self.in_pem = false;
+        self.mode = ThoughtMode::Normal;
         self.pem_tail.clear();
-        self.in_secret_until_ws = false;
-        self.in_secret_until_eol = false;
-        self.in_secret_quote = None;
     }
 
     fn append(&mut self, mut chunk: &str) {
         while !chunk.is_empty() {
-            if self.in_pem {
+            if matches!(self.mode, ThoughtMode::Pem) {
                 self.pem_tail.push_str(chunk);
                 if let Some(end_pos) = self.pem_tail.find("-----END ")
                     && let Some(close_rel) = self.pem_tail[end_pos + 9..].find("-----")
                 {
                     let after_end = end_pos + 9 + close_rel + 5;
                     let remainder = self.pem_tail[after_end..].to_owned();
-                    self.in_pem = false;
+                    self.mode = ThoughtMode::Normal;
                     self.pem_tail.clear();
                     if !remainder.is_empty() {
                         self.append(&remainder);
                     }
                     return;
                 }
-                // Keep only a small tail window so split `-----END ...-----` markers are caught.
                 if self.pem_tail.len() > 128 {
                     let mut cut = self.pem_tail.len() - 64;
                     while !self.pem_tail.is_char_boundary(cut) {
@@ -867,15 +996,35 @@ impl ThoughtStream {
                 }
                 return;
             }
-            if self.in_secret_until_eol {
+            if matches!(self.mode, ThoughtMode::UrlUserinfo) {
+                if let Some(pos) = chunk.find(|c: char| {
+                    c.is_whitespace() || matches!(c, '@' | '/' | '?' | '#' | '"' | '\'' | ')')
+                }) {
+                    let ch = chunk[pos..].chars().next().expect("boundary char");
+                    self.mode = ThoughtMode::Normal;
+                    if ch == '@' {
+                        if let Some(stripped) = self.buf.strip_suffix("[…]") {
+                            self.buf = format!("{stripped}[REDACTED]@");
+                        } else {
+                            self.buf.push_str("[REDACTED]@");
+                        }
+                        chunk = &chunk[pos + 1..];
+                    } else {
+                        chunk = &chunk[pos..];
+                    }
+                    continue;
+                }
+                return;
+            }
+            if matches!(self.mode, ThoughtMode::SecretUntilEol) {
                 if let Some(nl) = chunk.find(['\n', '\r']) {
-                    self.in_secret_until_eol = false;
+                    self.mode = ThoughtMode::Normal;
                     chunk = &chunk[nl..];
                     continue;
                 }
                 return;
             }
-            if let Some(quote) = self.in_secret_quote {
+            if let ThoughtMode::SecretQuote(quote) = self.mode {
                 let bytes = chunk.as_bytes();
                 let mut i = 0;
                 let mut closed = None;
@@ -891,17 +1040,17 @@ impl ThoughtStream {
                     i += 1;
                 }
                 if let Some(next_i) = closed {
-                    self.in_secret_quote = None;
+                    self.mode = ThoughtMode::Normal;
                     chunk = &chunk[next_i..];
                     continue;
                 }
                 return;
             }
-            if self.in_secret_until_ws {
+            if matches!(self.mode, ThoughtMode::SecretUntilWs) {
                 if let Some(end) = chunk.find(|c: char| {
                     c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}' | '&')
                 }) {
-                    self.in_secret_until_ws = false;
+                    self.mode = ThoughtMode::Normal;
                     chunk = &chunk[end..];
                     continue;
                 }
@@ -913,75 +1062,84 @@ impl ThoughtStream {
         }
     }
 
-    /// Redacts BEFORE truncating so long `PASSWORD=...` or PEM values never lose their
-    /// leading sensitive context when the buffer trims old prefix text (H5).
+    /// Redacts BEFORE truncating using explicit syntactic state (PEM, URL userinfo,
+    /// Cookie/Auth line, quoted secret, unquoted secret) so arbitrarily long credentials
+    /// (>20KiB) never lose their sensitive context when the prefix trims (H5).
     fn compact_if_oversized(&mut self) {
         const MAX_RAW_BUF: usize = 4 * THOUGHT_TAIL * 4;
         const KEEP_BUF: usize = 2 * THOUGHT_TAIL * 4;
         if self.buf.len() <= MAX_RAW_BUF {
             return;
         }
-        // Check if currently inside an unclosed PEM block before truncating.
+        #[cfg(test)]
+        {
+            self.compactions = self.compactions.saturating_add(1);
+        }
+        // 1. Unclosed PEM block.
         if let Some(begin_pos) = self.buf.rfind("-----BEGIN ")
             && !self.buf[begin_pos..].contains("-----END ")
         {
             let prefix = redact_sensitive_text(&self.buf[..begin_pos]);
             self.buf = format!("{prefix}[REDACTED_KEY]");
-            self.in_pem = true;
+            self.mode = ThoughtMode::Pem;
             self.pem_tail.clear();
             self.trim_redacted_prefix(KEEP_BUF);
             return;
         }
-        // Check if currently inside a long secret value before truncating.
-        let ends_clean = self.buf.ends_with(|c: char| {
-            c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}' | '&')
-        });
-        let redacted = redact_streaming_text(&self.buf);
-        if !ends_clean
-            && (redacted.ends_with("[REDACTED]")
-                || redacted.ends_with("[REDACTED]\"")
-                || redacted.ends_with("[REDACTED]'"))
-        {
-            let tail_line = self.buf.rsplit(['\n', '\r']).next().unwrap_or(&self.buf);
-            let tail_line_lower = tail_line.to_ascii_lowercase();
-            if tail_line_lower.contains("cookie:") || tail_line_lower.contains("authorization:") {
-                self.in_secret_until_eol = true;
-            } else {
-                // Detect unclosed quoted value after `=` or `:`.
-                let mut open_quote = None;
-                let bytes = tail_line.as_bytes();
-                let mut i = 0;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' && open_quote.is_some() && i + 1 < bytes.len() {
-                        i += 2;
-                        continue;
-                    }
-                    if let Some(q) = open_quote {
-                        if bytes[i] == q {
-                            open_quote = None;
-                        }
-                    } else if matches!(bytes[i], b'"' | b'\'') {
-                        open_quote = Some(bytes[i]);
-                    }
-                    i += 1;
-                }
-                if let Some(q) = open_quote {
-                    self.in_secret_quote = Some(q);
-                } else {
-                    self.in_secret_until_ws = true;
-                }
-            }
-            self.buf = redacted;
-            self.trim_redacted_prefix(KEEP_BUF);
-            return;
-        }
-        // Otherwise preserve the redacted complete prefix plus the unredacted trailing active token.
         let split_at = self
             .buf
             .char_indices()
             .rev()
             .find(|(_, c)| c.is_whitespace())
             .map_or(0, |(i, c)| i + c.len_utf8());
+        let tail_tok = &self.buf[split_at..];
+        // 2. Unclosed URL authority containing `:` before `@`/`/`/`?`/`#`.
+        if let Some(scheme_pos) = tail_tok.find("://") {
+            let after_scheme = &tail_tok[scheme_pos + 3..];
+            if !after_scheme.contains(['/', '?', '#', '@']) && after_scheme.contains(':') {
+                let prefix = redact_sensitive_text(&self.buf[..split_at]);
+                self.buf = format!("{prefix}{}://[…]", &tail_tok[..scheme_pos]);
+                self.mode = ThoughtMode::UrlUserinfo;
+                self.trim_redacted_prefix(KEEP_BUF);
+                return;
+            }
+        }
+        let tail_line = self.buf.rsplit(['\n', '\r']).next().unwrap_or(&self.buf);
+        let tail_line_lower = tail_line.to_ascii_lowercase();
+        let ends_clean = self.buf.ends_with(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}' | '&')
+        });
+        // 3. Unclosed Cookie / Authorization header line.
+        if !self.buf.ends_with(['\n', '\r'])
+            && (tail_line_lower.contains("cookie:")
+                || tail_line_lower.contains("authorization:")
+                || tail_line_lower.contains("proxy-authorization:"))
+        {
+            self.buf = redact_streaming_text(&self.buf);
+            self.mode = ThoughtMode::SecretUntilEol;
+            self.trim_redacted_prefix(KEEP_BUF);
+            return;
+        }
+        // 4. Unclosed quoted secret value (even if chunk ends on whitespace/comma inside quotes).
+        if let Some(q) = find_unclosed_quote(tail_line)
+            && (active_tail_has_sensitive_context(&self.buf)
+                || tail_line_lower.contains("password")
+                || tail_line_lower.contains("secret")
+                || tail_line_lower.contains("token"))
+        {
+            self.buf = redact_streaming_text(&self.buf);
+            self.mode = ThoughtMode::SecretQuote(q);
+            self.trim_redacted_prefix(KEEP_BUF);
+            return;
+        }
+        // 5. Active unquoted secret token.
+        if !ends_clean && active_tail_has_sensitive_context(&self.buf) {
+            self.buf = redact_streaming_text(&self.buf);
+            self.mode = ThoughtMode::SecretUntilWs;
+            self.trim_redacted_prefix(KEEP_BUF);
+            return;
+        }
+        // 5. Ordinary text: redact complete prefix before the trailing token, then trim.
         if split_at > 0 {
             let mut next = redact_sensitive_text(&self.buf[..split_at]);
             next.push_str(&self.buf[split_at..]);
@@ -998,8 +1156,6 @@ impl ThoughtStream {
         while !self.buf.is_char_boundary(cut) {
             cut += 1;
         }
-        // Prefer cutting at a whitespace boundary when available within the first half so we
-        // don't sever a leading keyword or `[REDACTED]` token.
         if let Some(ws_rel) = self.buf[cut..].find(char::is_whitespace)
             && ws_rel < keep_bytes / 2
         {
@@ -1425,23 +1581,83 @@ fn split_prefix_end(slice: &str, limit: usize) -> usize {
         .char_indices()
         .nth(limit)
         .map_or(slice.len(), |(index, _)| index);
-    slice[..prefix_end]
+    if let Some(nl) = slice[..prefix_end]
         .rfind('\n')
         .filter(|&index| index >= prefix_end / 2 && !slice[..index].trim().is_empty())
-        .map_or(prefix_end, |nl| nl + 1)
+    {
+        return nl + 1;
+    }
+    if let Some((ws_idx, ws_ch)) = slice[..prefix_end]
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+        .filter(|&(index, _)| index >= prefix_end / 2 && !slice[..index].trim().is_empty())
+    {
+        return ws_idx + ws_ch.len_utf8();
+    }
+    prefix_end
 }
 
-fn render_stream_display(raw: &str, seal: bool) -> String {
-    let masked = if seal {
-        redact_sensitive_text(raw)
-    } else {
-        redact_streaming_text(raw)
-    };
-    if masked.chars().count() <= 1980 {
-        masked
-    } else {
-        masked.chars().take(1980).collect()
+/// Computes the full-document masked display string and the byte offset of its
+/// immutable stable prefix (strictly before any trailing mid-stream holdback `[…]`,
+/// unclosed PEM block, unclosed URL authority, or open secret token).
+/// Running redaction over the unbroken raw stream BEFORE paginating eliminates BOTH
+/// 1,850-char secret-context loss (H5) AND masked-expansion silent truncation (R3-M3).
+fn masked_stream_view(raw: &str, final_flush: bool) -> (String, usize, bool) {
+    if final_flush {
+        let masked = redact_sensitive_text(raw);
+        let len = masked.len();
+        return (masked, len, false);
     }
+    let masked = redact_streaming_text(raw);
+    let has_holdback = masked.ends_with("[…]");
+    let raw_ends_ws = raw.is_empty() || raw.ends_with(char::is_whitespace);
+    let unclosed_pem = raw
+        .rfind("-----BEGIN ")
+        .is_some_and(|pos| !raw[pos..].contains("-----END "));
+    let stable_end = if unclosed_pem {
+        let begin_pos = raw.rfind("-----BEGIN ").unwrap_or(0);
+        redact_sensitive_text(&raw[..begin_pos])
+            .len()
+            .min(masked.len())
+    } else if has_holdback || !raw_ends_ws {
+        let last_ws = masked
+            .char_indices()
+            .rev()
+            .find(|(_, c)| c.is_whitespace())
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        if has_holdback || active_tail_has_sensitive_context(raw) {
+            last_ws
+        } else if masked.len().saturating_sub(last_ws) > 128 {
+            // Long whitespace-free non-secret token: keep a 64-byte lookback window so
+            // over-limit messages paginate at STREAM_LIMIT instead of collapsing to an earlier heading.
+            let mut cut = masked.len() - 64;
+            while !masked.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            cut
+        } else {
+            last_ws
+        }
+    } else {
+        // Ends with whitespace: check if previous line still holds an unclosed Cookie/Auth/quote.
+        let tail_line = raw.rsplit(['\n', '\r']).next().unwrap_or(raw);
+        let lower = tail_line.to_ascii_lowercase();
+        if !raw.ends_with(['\n', '\r'])
+            && (lower.contains("cookie:")
+                || lower.contains("authorization:")
+                || lower.contains("proxy-authorization:")
+                || find_unclosed_quote(tail_line).is_some())
+        {
+            masked
+                .rfind(['\n', '\r'])
+                .map_or(0, |nl| nl + 1)
+                .min(masked.len())
+        } else {
+            masked.len()
+        }
+    };
+    (masked, stable_end, has_holdback)
 }
 
 impl LiveStream {
@@ -1520,27 +1736,46 @@ impl LiveStream {
                     return false;
                 }
                 self.all_received.push_str(chunk);
-                if self.segment_started.is_none()
-                    && !self.all_received[self.committed_end..].trim().is_empty()
-                {
-                    self.segment_started = Some(now);
+                if self.segment_started.is_none() {
+                    let (masked, _, _) = masked_stream_view(&self.all_received, false);
+                    let start = self.committed_end.min(masked.len());
+                    if !masked[start..].trim().is_empty() {
+                        self.segment_started = Some(now);
+                    }
                 }
                 !self.disabled
             }
             Some("tool_call" | "tool_call_update" | "agent_thought_chunk") => {
-                let start = self.sealed_end.max(self.committed_end);
-                if self.all_received.len() > start && !self.all_received[start..].trim().is_empty()
-                {
-                    if self.active_message.is_some()
-                        && render_stream_display(
-                            self.all_received[self.committed_end..].trim_end(),
-                            true,
-                        ) == self.active_text
+                // H5: NEVER force-seal across an active credential holdback (`[…]`) or
+                // unclosed secret context when a tool/thought event arrives mid-stream.
+                let (masked, stable_end, has_holdback) =
+                    masked_stream_view(&self.all_received, false);
+                if has_holdback || stable_end <= self.committed_end {
+                    return false;
+                }
+                let start = self.sealed_end.max(self.committed_end).min(masked.len());
+                if masked.len() > start && !masked[start..].trim().is_empty() {
+                    let seal_target = if stable_end == masked.len()
+                        || (!active_tail_has_sensitive_context(&self.all_received)
+                            && self
+                                .all_received
+                                .rfind("-----BEGIN ")
+                                .is_none_or(|p| self.all_received[p..].contains("-----END ")))
                     {
-                        self.seal_to(self.all_received.len(), now);
+                        masked.len()
+                    } else {
+                        stable_end
+                    };
+                    if seal_target <= self.committed_end {
                         return false;
                     }
-                    self.sealed_end = self.all_received.len();
+                    if self.active_message.is_some()
+                        && masked[self.committed_end..seal_target].trim_end() == self.active_text
+                    {
+                        self.seal_to(seal_target, now);
+                        return false;
+                    }
+                    self.sealed_end = seal_target;
                     return !self.disabled;
                 }
                 false
@@ -1550,30 +1785,33 @@ impl LiveStream {
     }
 
     /// Returns the next Discord create/edit operation to run, if ready.
-    /// Outbound Discord text is masked (`redact_streaming_text` / `redact_sensitive_text`) while
-    /// all byte offsets (`next_byte`, `committed_end`, `active_end`) stay exact on raw input (H5).
+    /// Paginates over the full-document masked stream so secrets never split across
+    /// 1,850-char boundaries (H5) and masked expansion never drops trailing text (R3-M3).
     pub fn next_op(&mut self, now: Instant, final_flush: bool) -> Option<StreamOp> {
         if self.disabled {
             return None;
         }
+        let (masked, stable_end, has_holdback) =
+            masked_stream_view(&self.all_received, final_flush);
         loop {
             if final_flush && self.active_message.is_none() {
                 return None;
             }
-            if self.committed_end >= self.all_received.len() {
+            if self.committed_end >= masked.len() {
                 return None;
             }
             let target_end = if self.sealed_end > self.committed_end {
-                self.sealed_end
+                self.sealed_end.min(masked.len())
             } else {
-                self.all_received.len()
+                masked.len()
             };
-            let segment_sealed = self.sealed_end > self.committed_end || final_flush;
+            let segment_sealed =
+                (self.sealed_end > self.committed_end && !has_holdback) || final_flush;
             if self.active_message.is_none() {
-                let raw = &self.all_received[self.committed_end..target_end];
+                let raw_slice = &masked[self.committed_end..target_end];
                 // Strip only blank separator newlines between rolled-over messages so
                 // leading spaces/tabs (e.g. Python/YAML indentation) are preserved (L5).
-                let lead = raw.len() - raw.trim_start_matches(['\r', '\n']).len();
+                let lead = raw_slice.len() - raw_slice.trim_start_matches(['\r', '\n']).len();
                 if lead > 0 {
                     self.committed_end += lead;
                     self.sealed_end = self.sealed_end.max(self.committed_end);
@@ -1581,7 +1819,7 @@ impl LiveStream {
                     continue;
                 }
             }
-            let slice = &self.all_received[self.committed_end..target_end];
+            let slice = &masked[self.committed_end..target_end];
             if slice.trim().is_empty() {
                 if segment_sealed {
                     self.seal_to(target_end, now);
@@ -1599,32 +1837,46 @@ impl LiveStream {
             if !ready {
                 return None;
             }
-            let (raw_segment, seal, next_byte) = if over_limit {
-                let split_at = split_prefix_end(slice, STREAM_LIMIT);
-                let head = slice[..split_at].trim_end();
+            let (text, seal, next_byte) = if over_limit {
+                // Split strictly within the immutable stable masked prefix so rollover
+                // NEVER truncates or splits an active secret token (H5 + R3-M3).
+                let safe_end = if final_flush {
+                    target_end
+                } else {
+                    target_end.min(stable_end.max(self.committed_end))
+                };
+                let split_source = if safe_end > self.committed_end {
+                    &masked[self.committed_end..safe_end]
+                } else {
+                    slice
+                };
+                let split_at = split_prefix_end(split_source, STREAM_LIMIT);
+                let head = split_source[..split_at].trim_end();
                 if head.trim().is_empty() {
                     debug_assert!(self.active_message.is_none());
                     self.seal_to(self.committed_end + split_at, now);
                     continue;
                 }
-                (head, true, self.committed_end + split_at)
+                (head.to_owned(), true, self.committed_end + split_at)
             } else {
                 let trimmed = slice.trim_end();
                 let next_byte = if segment_sealed {
                     target_end
+                } else if has_holdback {
+                    // Never advance confirmed offset past an unresolved `[…]` holdback.
+                    (self.committed_end + trimmed.len()).min(stable_end.max(self.committed_end))
                 } else {
                     self.committed_end + trimmed.len()
                 };
-                (trimmed, segment_sealed, next_byte)
+                (trimmed.to_owned(), segment_sealed, next_byte)
             };
-            let text = render_stream_display(raw_segment, seal);
             if let Some(message) = self.active_message {
                 if text == self.active_text {
                     if seal {
                         self.seal_to(next_byte, now);
                         continue;
                     }
-                    self.active_end = next_byte;
+                    self.active_end = self.active_end.max(next_byte);
                     return None;
                 }
                 return Some(StreamOp::Edit {
@@ -1702,24 +1954,24 @@ impl LiveStream {
         if self.has_retryable_uncertain_delivery(now) {
             return Some(throttle);
         }
-        if self.disabled || self.committed_end >= self.all_received.len() {
+        let (masked, _, has_holdback) = masked_stream_view(&self.all_received, false);
+        if self.disabled || self.committed_end >= masked.len() {
             return None;
         }
         let target_end = if self.sealed_end > self.committed_end {
-            self.sealed_end
+            self.sealed_end.min(masked.len())
         } else {
-            self.all_received.len()
+            masked.len()
         };
-        let segment_sealed = self.sealed_end > self.committed_end;
-        let slice = &self.all_received[self.committed_end..target_end];
+        let segment_sealed = self.sealed_end > self.committed_end && !has_holdback;
+        let slice = &masked[self.committed_end..target_end];
         if slice.trim().is_empty() && !segment_sealed {
             return None;
         }
         if self.active_message.is_some()
             && !segment_sealed
             && slice.chars().count() <= STREAM_LIMIT
-            && (self.active_end == target_end
-                || render_stream_display(slice.trim_end(), false) == self.active_text)
+            && slice.trim_end() == self.active_text
         {
             return None;
         }
@@ -1731,21 +1983,35 @@ impl LiveStream {
         }
     }
 
-    /// Suffix of `full_text` still needing idempotent delivery at turn end.
-    pub fn remaining_unsent<'a>(&self, full_text: &'a str) -> Option<&'a str> {
+    /// Redacted suffix of `full_text` still needing idempotent delivery at turn end.
+    /// Runs `redact_sensitive_text(full_text)` over the entire unbroken answer so
+    /// credential context across message boundaries is always preserved (H5 + R3-M3).
+    pub fn remaining_unsent(&self, full_text: &str) -> Option<String> {
+        let final_masked = redact_sensitive_text(full_text);
         if !full_text.starts_with(&self.all_received) {
-            return Some(full_text);
+            let trimmed = final_masked.trim_start_matches(['\r', '\n']).trim_end();
+            return (!trimmed.trim().is_empty()).then(|| trimmed.to_owned());
         }
-        // Always advance from the highest confirmed byte offset (active_end covers an
+        // Always advance from the highest confirmed masked offset (active_end covers an
         // already-created live message whose subsequent edit failed — M9).
         let confirmed_end = self.active_end.max(self.committed_end);
-        if confirmed_end >= full_text.len() {
+        if confirmed_end >= final_masked.len() {
             return None;
         }
-        let rest = full_text[confirmed_end..]
+        let safe_start = if final_masked.is_char_boundary(confirmed_end) {
+            confirmed_end
+        } else {
+            // Fall back safely to the last valid char boundary before confirmed_end.
+            let mut pos = confirmed_end;
+            while pos > 0 && !final_masked.is_char_boundary(pos) {
+                pos -= 1;
+            }
+            pos
+        };
+        let rest = final_masked[safe_start..]
             .trim_start_matches(['\r', '\n'])
             .trim_end();
-        (!rest.trim().is_empty()).then_some(rest)
+        (!rest.trim().is_empty()).then(|| rest.to_owned())
     }
 
     fn seal_to(&mut self, next_byte: usize, now: Instant) {
@@ -1754,8 +2020,9 @@ impl LiveStream {
         self.active_message = None;
         self.active_text.clear();
         self.active_end = next_byte;
-        self.segment_started =
-            (!self.all_received[self.committed_end..].trim().is_empty()).then_some(now);
+        let (masked, _, _) = masked_stream_view(&self.all_received, false);
+        let tail = masked.get(self.committed_end..).unwrap_or("");
+        self.segment_started = (!tail.trim().is_empty()).then_some(now);
     }
 }
 
@@ -1895,7 +2162,7 @@ mod tests {
             t0 + Duration::from_secs(3)
         ));
         assert_eq!(
-            stream.remaining_unsent("중간 보고최종 완료"),
+            stream.remaining_unsent("중간 보고최종 완료").as_deref(),
             Some("최종 완료")
         );
     }
@@ -1940,7 +2207,10 @@ mod tests {
         );
         stream.record_failure();
         assert_eq!(stream.next_op(t0 + Duration::from_secs(10), true), None);
-        assert_eq!(stream.remaining_unsent(&full), Some(line2.as_str()));
+        assert_eq!(
+            stream.remaining_unsent(&full).as_deref(),
+            Some(line2.as_str())
+        );
     }
 
     #[test]
@@ -2064,7 +2334,10 @@ mod tests {
         stream.record_failure();
 
         let full = "첫 문장\n    second_line()";
-        assert_eq!(stream.remaining_unsent(full), Some("    second_line()"));
+        assert_eq!(
+            stream.remaining_unsent(full).as_deref(),
+            Some("    second_line()")
+        );
     }
 
     #[test]
@@ -2094,7 +2367,10 @@ mod tests {
                 next_byte: full.len(),
             }
         );
-        assert_eq!(stream.remaining_unsent(&full), Some("    return True"));
+        assert_eq!(
+            stream.remaining_unsent(&full).as_deref(),
+            Some("    return True")
+        );
     }
 
     #[test]
@@ -2114,7 +2390,7 @@ mod tests {
         // Active message 9002 was deleted on Discord (404): resend full text from committed_end (M9).
         stream.record_active_deleted();
         assert_eq!(
-            stream.remaining_unsent("앞부분 뒷부분"),
+            stream.remaining_unsent("앞부분 뒷부분").as_deref(),
             Some("앞부분 뒷부분")
         );
     }
@@ -2197,13 +2473,15 @@ mod tests {
             assert!(!live.is_empty());
         }
 
-        // R3-L2: plain non-secret queries and shell commands MUST remain untouched.
+        // R3-L2 & H5: plain non-secret queries, flags, and shell commands MUST remain untouched.
         for clean in [
             "basic rust tutorial",
             "bearer token guide",
             "bearer oauth2.0 guide",
             "cargo test -p cdr-runtime",
             "mkdir -p foo/bar",
+            "--max-tokens=100",
+            "model --max-tokens=2048 --input-tokens=512",
         ] {
             assert_eq!(
                 redact_sensitive_text(clean),
@@ -2225,11 +2503,22 @@ mod tests {
             ),
             ("header Bearer DEMO12345 done", "DEMO12345"),
             ("header Bearer DEMO12345 done", "DEMO"),
+            ("header bearer DEMO12345 done", "DEMO12345"),
             ("Authorization: Bot FAKEVALUE\nnext", "FAKEVALUE"),
             ("Authorization: CustomScheme FAKEVALUE\nnext", "FAKEVALUE"),
             ("a=1,PASSWORD=FAKEVALUE ok", "FAKEVALUE"),
+            ("export PASSWORD=FAKEVALUE; echo ok", "FAKEVALUE"),
+            ("export PASSWORD=FAKEVALUE|cat", "FAKEVALUE"),
+            ("PASSWORD=\"alpha,beta\" ok", "alpha"),
+            ("PASSWORD=\"alpha,beta\" ok", "beta"),
+            ("PASSWORD=Alpha:Beta ok", "Alpha"),
+            ("PASSWORD=Alpha:Beta ok", "Beta"),
             (
                 "curl -u alice:FAKEVALUE https://example.invalid",
+                "FAKEVALUE",
+            ),
+            (
+                "curl --user=alice:FAKEVALUE https://example.invalid",
                 "FAKEVALUE",
             ),
             (
@@ -2252,6 +2541,23 @@ mod tests {
                 !full.contains(secret),
                 "full redact leaked `{secret}` in `{full}` from `{input}`"
             );
+            // Verify Card label & tool title never leak in either running() or finished().
+            let mut label_card = Card::new(input.into());
+            label_card.upsert_tool(
+                "t1",
+                Some("shell".into()),
+                Some(input.into()),
+                Some("completed".into()),
+                None,
+            );
+            assert!(
+                !label_card.running().contains(secret),
+                "card.running() leaked `{secret}` from `{input}`"
+            );
+            assert!(
+                !label_card.finished("✅ 완료").contains(secret),
+                "card.finished() leaked `{secret}` from `{input}`"
+            );
             let boundaries: Vec<usize> = input
                 .char_indices()
                 .map(|(i, _)| i)
@@ -2272,61 +2578,246 @@ mod tests {
                     "post-split({split}) leaked `{secret}` in `{end}` from `{input}`"
                 );
             }
+            // Multi-piece (3-delta) streaming check.
+            if boundaries.len() >= 4 {
+                let b1 = boundaries[boundaries.len() / 3];
+                let b2 = boundaries[(boundaries.len() * 2) / 3];
+                let mut card3 = Card::new("model".into());
+                for piece in [&input[..b1], &input[b1..b2], &input[b2..]] {
+                    card3.append_thought(piece);
+                    let view = card3.running();
+                    assert!(
+                        !view.contains(secret),
+                        "3-piece split leaked `{secret}` in `{view}` from `{input}`"
+                    );
+                }
+            }
         }
+    }
 
-        // Long PASSWORD=... and PEM values exceeding buffer cap MUST never leak after truncation (H5).
-        let mut long_card = Card::new("model".into());
-        long_card.append_thought("prefix PASSWORD=");
-        for _ in 0..40 {
-            long_card
+    #[test]
+    fn thought_stream_over_24kib_triggers_compaction_without_leaking_password_pem_url_or_cookie() {
+        // Real >24KiB streaming inputs (explicitly asserting `compactions > 0`, Round 5 H5 3.3).
+        let mut long_pwd = Card::new("model".into());
+        long_pwd.append_thought("prefix PASSWORD=");
+        for _ in 0..420 {
+            long_pwd
                 .append_thought("SECRETCHUNK1234567890SECRETCHUNK1234567890SECRETCHUNK1234567890");
-            let live = long_card.running();
-            assert!(
-                !live.contains("SECRETCHUNK"),
-                "long password leaked: {live}"
-            );
+            let live = long_pwd.running();
+            assert!(!live.contains("SECRETCHUNK"), "long pwd leaked: {live}");
         }
-        long_card.append_thought(" tail_ok");
-        assert!(long_card.running().contains("tail_ok"));
-        assert!(!long_card.running().contains("SECRETCHUNK"));
+        assert!(
+            long_pwd.thought.compactions > 0,
+            "PASSWORD test MUST trigger ThoughtStream compaction"
+        );
+        long_pwd.append_thought(" tail_ok");
+        let after_pwd = long_pwd.running();
+        assert!(after_pwd.contains("tail_ok"), "{after_pwd}");
+        assert!(!after_pwd.contains("SECRETCHUNK"), "{after_pwd}");
 
-        let mut pem_card = Card::new("model".into());
-        pem_card.append_thought("key -----BEGIN PRIVATE KEY-----\n");
-        for _ in 0..40 {
-            pem_card.append_thought("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ\n");
-            let live = pem_card.running();
+        let mut long_pem = Card::new("model".into());
+        long_pem.append_thought("key -----BEGIN PRIVATE KEY-----\n");
+        for _ in 0..520 {
+            long_pem.append_thought("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ\n");
+            let live = long_pem.running();
             assert!(!live.contains("MIIEvQIBADAN"), "long PEM leaked: {live}");
         }
-        pem_card.append_thought("-----END PRIVATE KEY-----\nafter_pem");
-        assert!(pem_card.running().contains("after_pem"));
-        assert!(!pem_card.running().contains("MIIEvQIBADAN"));
+        assert!(
+            long_pem.thought.compactions > 0,
+            "PEM test MUST trigger ThoughtStream compaction"
+        );
+        long_pem.append_thought("-----END PRIVATE KEY-----\nafter_pem");
+        let after_pem = long_pem.running();
+        assert!(after_pem.contains("after_pem"), "{after_pem}");
+        assert!(!after_pem.contains("MIIEvQIBADAN"), "{after_pem}");
 
-        // LiveStream redacts secrets in agent_message_chunk while keeping raw byte offsets intact.
-        let mut stream = LiveStream::new();
+        let mut long_url = Card::new("model".into());
+        long_url.append_thought("visit https://user:");
+        for _ in 0..420 {
+            long_url.append_thought("URLSECRET1234567890URLSECRET1234567890URLSECRET1234567890123");
+            let live = long_url.running();
+            assert!(
+                !live.contains("URLSECRET"),
+                "long URL userinfo leaked: {live}"
+            );
+        }
+        assert!(
+            long_url.thought.compactions > 0,
+            "URL test MUST trigger ThoughtStream compaction"
+        );
+        long_url.append_thought("FAKEVALUE");
+        assert!(!long_url.running().contains("FAKEVALUE"));
+        long_url.append_thought("@example.invalid/v1 done");
+        let after_url = long_url.running();
+        assert!(!after_url.contains("URLSECRET"), "{after_url}");
+        assert!(!after_url.contains("FAKEVALUE"), "{after_url}");
+        assert!(
+            after_url.contains("[REDACTED]@example.invalid/v1 done"),
+            "{after_url}"
+        );
+
+        let mut long_quoted = Card::new("model".into());
+        long_quoted.append_thought("export PASSWORD=\"");
+        for _ in 0..420 {
+            long_quoted.append_thought("QUOTEDSECRET1234567890, QUOTEDSECRET1234567890 ");
+            let live = long_quoted.running();
+            assert!(
+                !live.contains("QUOTEDSECRET"),
+                "long quoted secret leaked: {live}"
+            );
+        }
+        assert!(
+            long_quoted.thought.compactions > 0,
+            "quoted secret test MUST trigger ThoughtStream compaction"
+        );
+        long_quoted.append_thought("\" after_quote");
+        let after_quoted = long_quoted.running();
+        assert!(after_quoted.contains("after_quote"), "{after_quoted}");
+        assert!(!after_quoted.contains("QUOTEDSECRET"), "{after_quoted}");
+
+        let mut long_cookie = Card::new("model".into());
+        long_cookie.append_thought("Cookie: a=1; sid=");
+        for _ in 0..420 {
+            long_cookie.append_thought("COOKIESECRET1234567890; extra=COOKIESECRET1234567890 ");
+            let live = long_cookie.running();
+            assert!(!live.contains("COOKIESECRET"), "long Cookie leaked: {live}");
+        }
+        assert!(
+            long_cookie.thought.compactions > 0,
+            "Cookie test MUST trigger ThoughtStream compaction"
+        );
+        long_cookie.append_thought("\nafter_cookie");
+        let after_cookie = long_cookie.running();
+        assert!(after_cookie.contains("after_cookie"), "{after_cookie}");
+        assert!(!after_cookie.contains("COOKIESECRET"), "{after_cookie}");
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "tests 1850-char rollover, mid-URL tool holdback, and masked expansion pagination"
+    )]
+    fn live_stream_preserves_secret_context_across_1850_rollover_tool_seal_and_masked_expansion() {
         let t0 = Instant::now();
-        let raw_msg = "결과: https://user:FAKEVALUE@example.invalid/v1 완료";
-        stream.apply(
+
+        // 1. H5 3.2: 1,850-char rollover boundary splitting `PASSWORD=` from `FAKEVALUE`.
+        let mut s1 = LiveStream::new();
+        let prefix = format!("{} PASSWORD=", "x".repeat(1840));
+        let full1 = format!("{prefix}FAKEVALUE");
+        s1.apply(
+            &json!({"sessionUpdate":"agent_message_chunk","content":{"text": prefix}}),
+            t0,
+        );
+        let op1 = s1.next_op(t0 + STREAM_START_DELAY, false).unwrap();
+        s1.record_success(&op1, Some(101), t0 + STREAM_START_DELAY);
+        s1.apply(
+            &json!({"sessionUpdate":"agent_message_chunk","content":{"text":"FAKEVALUE"}}),
+            t0 + Duration::from_secs(2),
+        );
+        let mut delivered1 = String::new();
+        while let Some(op) = s1.next_op(t0 + Duration::from_secs(3), false) {
+            let text = match &op {
+                StreamOp::Create { text, .. } | StreamOp::Edit { text, .. } => text.clone(),
+            };
+            assert!(
+                !text.contains("FAKEVALUE"),
+                "rollover leaked FAKEVALUE in {op:?}"
+            );
+            delivered1.push_str(&text);
+            let created = matches!(op, StreamOp::Create { .. }).then_some(102);
+            s1.record_success(&op, created, t0 + Duration::from_secs(3));
+        }
+        if let Some(op) = s1.next_op(t0 + Duration::from_secs(4), true) {
+            let text = match &op {
+                StreamOp::Create { text, .. } | StreamOp::Edit { text, .. } => text.clone(),
+            };
+            assert!(!text.contains("FAKEVALUE"), "final flush leaked: {text}");
+            delivered1.push_str(&text);
+            s1.record_success(&op, None, t0 + Duration::from_secs(4));
+        }
+        if let Some(rem) = s1.remaining_unsent(&full1) {
+            assert!(!rem.contains("FAKEVALUE"), "fallback leaked: {rem}");
+            delivered1.push_str(&rem);
+        }
+        assert!(delivered1.contains("[REDACTED]"), "{delivered1}");
+        assert!(!delivered1.contains("FAKEVALUE"), "{delivered1}");
+
+        // 2. H5 3.2: tool_call arriving during mid-URL holdback MUST NOT release unredacted secret.
+        let mut s2 = LiveStream::new();
+        let raw_url = "결과: https://user:FAKEVALUE@example.invalid/v1 완료";
+        s2.apply(
             &json!({"sessionUpdate":"agent_message_chunk","content":{"text":"결과: https://user:FAKEVALUE"}}),
             t0,
         );
-        let op1 = stream.next_op(t0 + STREAM_START_DELAY, false).unwrap();
-        let StreamOp::Create { text: ref t1, .. } = op1 else {
+        // Tool call mid-URL must NOT seal away holdback context.
+        assert!(!s2.apply(
+            &tool("tool_call", "t1", Some("run"), "in_progress"),
+            t0 + Duration::from_millis(200)
+        ));
+        let u1 = s2.next_op(t0 + STREAM_START_DELAY, false).unwrap();
+        let StreamOp::Create { text: ref ut1, .. } = u1 else {
             panic!("expected create");
         };
-        assert!(!t1.contains("FAKEVALUE"), "live stream leaked: {t1}");
-        stream.record_success(&op1, Some(100), t0 + STREAM_START_DELAY);
-        stream.apply(
+        assert!(!ut1.contains("FAKEVALUE"), "live stream leaked: {ut1}");
+        assert!(ut1.contains("https://[…]"), "{ut1}");
+        s2.record_success(&u1, Some(201), t0 + STREAM_START_DELAY);
+        s2.apply(
             &json!({"sessionUpdate":"agent_message_chunk","content":{"text":"@example.invalid/v1 완료"}}),
             t0 + Duration::from_secs(2),
         );
-        let op2 = stream.next_op(t0 + Duration::from_secs(3), true).unwrap();
-        let StreamOp::Edit { text: ref t2, .. } = op2 else {
+        let u2 = s2.next_op(t0 + Duration::from_secs(3), true).unwrap();
+        let StreamOp::Edit { text: ref ut2, .. } = u2 else {
             panic!("expected edit");
         };
-        assert!(!t2.contains("FAKEVALUE"), "sealed live stream leaked: {t2}");
-        assert!(t2.contains("[REDACTED]@example.invalid/v1 완료"), "{t2}");
-        stream.record_success(&op2, None, t0 + Duration::from_secs(3));
-        assert_eq!(stream.remaining_unsent(raw_msg), None);
+        assert!(
+            !ut2.contains("FAKEVALUE"),
+            "sealed live stream leaked: {ut2}"
+        );
+        assert!(ut2.contains("[REDACTED]@example.invalid/v1 완료"), "{ut2}");
+        s2.record_success(&u2, None, t0 + Duration::from_secs(3));
+        assert_eq!(s2.remaining_unsent(raw_url), None);
+
+        // 3. R3-M3: masked expansion (`"token=x " * 130 + "TAIL_OK"`, 1047 raw -> 2217 masked)
+        // MUST paginate losslessly so `"TAIL_OK"` is never silently dropped!
+        let mut s3 = LiveStream::new();
+        let expanded_raw = format!("{}TAIL_OK", "token=x ".repeat(130));
+        s3.apply(
+            &json!({"sessionUpdate":"agent_message_chunk","content":{"text": expanded_raw}}),
+            t0,
+        );
+        let p1 = s3
+            .next_op(t0, false)
+            .expect("expanded masked stream > STREAM_LIMIT must paginate immediately");
+        let StreamOp::Create {
+            text: ref p1_text,
+            seal: p1_seal,
+            ..
+        } = p1
+        else {
+            panic!("expected page 1 create");
+        };
+        assert!(p1_seal, "page 1 must seal at STREAM_LIMIT");
+        assert!(p1_text.chars().count() <= STREAM_LIMIT);
+        assert!(!p1_text.contains("token=x"), "{p1_text}");
+        s3.record_success(&p1, Some(301), t0);
+        // Before page 2 is delivered, remaining_unsent MUST still contain `"TAIL_OK"`!
+        let rem_before_p2 = s3
+            .remaining_unsent(&expanded_raw)
+            .expect("TAIL_OK must remain unsent after page 1");
+        assert!(rem_before_p2.contains("TAIL_OK"), "{rem_before_p2}");
+        let p2 = s3
+            .next_op(t0 + STREAM_START_DELAY, false)
+            .expect("page 2 must emit the remaining redacted tokens + TAIL_OK");
+        let StreamOp::Create {
+            text: ref p2_text, ..
+        } = p2
+        else {
+            panic!("expected page 2 create");
+        };
+        assert!(p2_text.ends_with("TAIL_OK"), "{p2_text}");
+        assert!(p2_text.chars().count() <= STREAM_LIMIT);
+        s3.record_success(&p2, Some(302), t0 + STREAM_START_DELAY);
+        assert_eq!(s3.remaining_unsent(&expanded_raw), None);
     }
 
     #[test]

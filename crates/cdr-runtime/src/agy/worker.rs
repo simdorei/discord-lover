@@ -6,10 +6,7 @@ use super::{
 };
 use futures_util::FutureExt;
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 use tokio::{
@@ -219,9 +216,11 @@ impl AgyRuntime {
         prompt: String,
     ) -> Result<&'static str> {
         let owned = id.to_owned();
+        // R4-M1: register steer directly as `'control'` with its generation so it never
+        // shadows `last_result()` or becomes `'interrupted'` on crash recovery.
         if !self
             .store
-            .call(move |store| store.claim_generation(&owned, channel, generation))
+            .call(move |store| store.claim_control_generation(&owned, channel, generation))
             .await?
         {
             return Ok("");
@@ -283,10 +282,18 @@ const EDIT_INTERVAL: Duration = Duration::from_millis(1500);
 const TYPING_INTERVAL: Duration = Duration::from_secs(7);
 const PROGRESS_FINISH_BUDGET: Duration = Duration::from_millis(1500);
 
+struct CardDeliveryTexts {
+    message_id: u64,
+    completed: String,
+    failed: String,
+    uncertain: String,
+}
+
 struct TurnOutput {
     full_text: String,
     unsent: Option<String>,
     delivery_uncertain: bool,
+    card_delivery: Option<CardDeliveryTexts>,
 }
 
 async fn apply_stream_op(
@@ -599,55 +606,70 @@ async fn show_progress(
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "coordinates store persistence, process cleanup, idempotent delivery, and post-delivery card confirmation"
+)]
 async fn perform(service: Arc<AgyRuntime>, job: Job) -> Result<()> {
     let mut target = job.origin;
     let outcome = execute(&service, &job, &mut target).await;
-    let (pre_send_state, post_send_state, text, to_send, execution_error) = match outcome {
-        Ok(TurnOutput {
-            full_text,
-            unsent,
-            delivery_uncertain,
-        }) => {
-            if delivery_uncertain {
+    let (pre_send_state, post_send_state, text, to_send, card_delivery, execution_error) =
+        match outcome {
+            Ok(TurnOutput {
+                full_text,
+                unsent,
+                delivery_uncertain,
+                card_delivery,
+            }) => {
+                if delivery_uncertain {
+                    (
+                        "delivery_uncertain",
+                        "delivery_uncertain",
+                        full_text,
+                        None,
+                        None,
+                        None,
+                    )
+                } else if unsent.is_some() {
+                    // R3-M3: persist `delivery_pending` BEFORE Discord delivery and promote to
+                    // `completed` ONLY after Discord confirms delivery!
+                    (
+                        "delivery_pending",
+                        "completed",
+                        full_text,
+                        unsent,
+                        card_delivery,
+                        None,
+                    )
+                } else {
+                    ("completed", "completed", full_text, None, None, None)
+                }
+            }
+            Err(error) => {
+                if (target != job.origin || matches!(job.room, Room::Session(_)))
+                    && let Err(save) = service.store.block_unbound_session(target).await
+                {
+                    eprintln!(
+                        "agy_unbound_session_save_failed request={} error={save}",
+                        job.id
+                    );
+                }
+                let state = if matches!(error, AgyError::Stopped) {
+                    "stopped"
+                } else {
+                    "failed"
+                };
+                let formatted = format!("AGY: {error}");
                 (
-                    "delivery_uncertain",
-                    "delivery_uncertain",
-                    full_text,
+                    state,
+                    state,
+                    formatted.clone(),
+                    Some(formatted),
                     None,
-                    None,
+                    Some(error),
                 )
-            } else if unsent.is_some() {
-                // R3-M3: persist `delivery_pending` BEFORE Discord delivery and promote to
-                // `completed` ONLY after Discord confirms delivery!
-                ("delivery_pending", "completed", full_text, unsent, None)
-            } else {
-                ("completed", "completed", full_text, None, None)
             }
-        }
-        Err(error) => {
-            if (target != job.origin || matches!(job.room, Room::Session(_)))
-                && let Err(save) = service.store.block_unbound_session(target).await
-            {
-                eprintln!(
-                    "agy_unbound_session_save_failed request={} error={save}",
-                    job.id
-                );
-            }
-            let state = if matches!(error, AgyError::Stopped) {
-                "stopped"
-            } else {
-                "failed"
-            };
-            let formatted = format!("AGY: {error}");
-            (
-                state,
-                state,
-                formatted.clone(),
-                Some(formatted),
-                Some(error),
-            )
-        }
-    };
+        };
     let saved = service.store.finish(&job.id, pre_send_state, &text).await;
     let cleaned = service.processes.cleanup(&job.id).await;
     cleaned?;
@@ -666,16 +688,42 @@ async fn perform(service: Arc<AgyRuntime>, job: Job) -> Result<()> {
                         .finish(&job.id, post_send_state, &text)
                         .await?;
                 }
+                if let Some(card) = card_delivery {
+                    let _ = tokio::time::timeout(
+                        PROGRESS_FINISH_BUDGET,
+                        service
+                            .messenger
+                            .edit_progress(target, card.message_id, &card.completed),
+                    )
+                    .await;
+                }
             }
             Err(error) => {
-                let saved = service
-                    .store
-                    .finish(&job.id, "delivery_failed", &text)
-                    .await;
+                let is_uncertain = matches!(error, AgyError::DiscordUncertain(_));
+                let fail_state = if is_uncertain {
+                    "delivery_uncertain"
+                } else {
+                    "delivery_failed"
+                };
+                let saved = service.store.finish(&job.id, fail_state, &text).await;
                 eprintln!(
-                    "agy_response_delivery_failed request={} channel={target} error={error}",
+                    "agy_response_delivery_failed request={} channel={target} state={fail_state} error={error}",
                     job.id
                 );
+                if let Some(card) = card_delivery {
+                    let headline_text = if is_uncertain {
+                        &card.uncertain
+                    } else {
+                        &card.failed
+                    };
+                    let _ = tokio::time::timeout(
+                        PROGRESS_FINISH_BUDGET,
+                        service
+                            .messenger
+                            .edit_progress(target, card.message_id, headline_text),
+                    )
+                    .await;
+                }
                 saved?;
             }
         }
@@ -799,9 +847,12 @@ async fn with_card(
     // and track uncertain initial card creation so teardown can recover its ID instead of orphaning it.
     let card_key = format!("{}:card", job.id);
     let mut card_uncertain = false;
+    let mut card_started: Option<std::time::Instant> = None;
+    let mut stopped_during_card_init = false;
     let mut message = if service.draining.load(Ordering::Acquire) {
         None
     } else {
+        card_started = Some(std::time::Instant::now());
         let initial_deadline = Instant::now() + Duration::from_secs(3);
         let initial_post = tokio::select! {
             biased;
@@ -814,7 +865,13 @@ async fn with_card(
             ) => Some(res),
         };
         match initial_post {
-            None => return Err(AgyError::Stopped),
+            None => {
+                // M10: initial POST may already have been applied on Discord right when stop
+                // arrived; preserve `card_uncertain` so bounded teardown can recover and finalize it.
+                card_uncertain = true;
+                stopped_during_card_init = true;
+                None
+            }
             Some(Ok(Ok(Some(message)))) => Some(message),
             Some(Ok(Ok(None))) => {
                 // Messenger explicitly doesn't support live cards: send idempotent start notice
@@ -850,7 +907,11 @@ async fn with_card(
                         ) => Some(res),
                     };
                     match retry {
-                        None => return Err(AgyError::Stopped),
+                        None => {
+                            card_uncertain = true;
+                            stopped_during_card_init = true;
+                            None
+                        }
                         Some(Ok(Ok(Some(recovered)))) => Some(recovered),
                         Some(Ok(Ok(None))) => None,
                         Some(_) => {
@@ -865,11 +926,15 @@ async fn with_card(
             }
         }
     };
-    let outcome = turns(service, job, target, &card, message).await;
+    let outcome = if stopped_during_card_init {
+        Err(AgyError::Stopped)
+    } else {
+        turns(service, job, target, &card, message).await
+    };
     // Share ONE short teardown deadline across stream confirmation (FIRST, R3-M3) and
     // final card PATCH so slow Discord UI requests never push shutdown past 5s (M10).
     let ui_deadline = Instant::now() + PROGRESS_FINISH_BUDGET;
-    let final_outcome = match outcome {
+    let mut final_outcome = match outcome {
         Ok((full_text, stream, stream_key)) => {
             if let Err(error) = flush_stream_final(
                 service.messenger.as_ref(),
@@ -890,6 +955,7 @@ async fn with_card(
                     full_text,
                     unsent: None,
                     delivery_uncertain: true,
+                    card_delivery: None,
                 })
             } else {
                 let (unsent, delivery_uncertain) = stream.lock().ok().map_or_else(
@@ -898,7 +964,7 @@ async fn with_card(
                         if s.has_uncertain_delivery() {
                             (None, true)
                         } else {
-                            (s.remaining_unsent(&full_text).map(str::to_owned), false)
+                            (s.remaining_unsent(&full_text), false)
                         }
                     },
                 );
@@ -906,17 +972,27 @@ async fn with_card(
                     full_text,
                     unsent,
                     delivery_uncertain,
+                    card_delivery: None,
                 })
             }
         }
         Err(error) => Err(error),
     };
-    if (message.is_some() || card_uncertain) && Instant::now() < ui_deadline {
+    let can_retry_card_nonce =
+        card_started.is_some_and(|started| started.elapsed() < progress::UNCERTAIN_RETRY_WINDOW);
+    if (message.is_some() || (card_uncertain && can_retry_card_nonce))
+        && Instant::now() < ui_deadline
+    {
         let headline = match &final_outcome {
             Ok(TurnOutput {
                 delivery_uncertain: true,
                 ..
             }) => "⚠️ AGY 답변 전달 미확인 (!status 확인)",
+            // R3-M3: when fallback delivery is still pending, show sending state BEFORE `send()`
+            // and promote to `✅ AGY 작업 완료` ONLY after Discord confirms delivery in `perform()`.
+            Ok(TurnOutput {
+                unsent: Some(_), ..
+            }) => "📤 AGY 답변 전송 중…",
             Ok(_) => "✅ AGY 작업 완료",
             Err(AgyError::Stopped) => "⏹️ AGY 작업 중단됨",
             Err(_) => "⚠️ AGY 작업 실패",
@@ -925,11 +1001,11 @@ async fn with_card(
             .lock()
             .map(|c| c.finished(headline))
             .unwrap_or_default();
-        // M10: if the initial progress POST timed out with an unknown message ID, resolve the
-        // exact same deterministic nonce once within `ui_deadline` so an orphaned running card
-        // can be finalized cleanly.
+        // M10: if the initial progress POST timed out or raced stop, resolve the exact same
+        // deterministic nonce ONCE strictly inside Discord's 2-minute `enforce_nonce` window.
         if message.is_none()
             && card_uncertain
+            && can_retry_card_nonce
             && let Ok(Ok(Some(recovered))) = tokio::time::timeout_at(
                 ui_deadline,
                 service
@@ -940,12 +1016,12 @@ async fn with_card(
         {
             message = Some(recovered);
         }
-        if let Some(message) = message
+        if let Some(msg_id) = message
             && Instant::now() < ui_deadline
         {
             let edit_result = tokio::time::timeout_at(
                 ui_deadline,
-                service.messenger.edit_progress(target, message, &text),
+                service.messenger.edit_progress(target, msg_id, &text),
             )
             .await
             .unwrap_or_else(|_| {
@@ -960,6 +1036,18 @@ async fn with_card(
                 );
             }
         }
+    }
+    if let Ok(ref mut out) = final_outcome
+        && out.unsent.is_some()
+        && let Some(msg_id) = message
+        && let Ok(c) = card.lock()
+    {
+        out.card_delivery = Some(CardDeliveryTexts {
+            message_id: msg_id,
+            completed: c.finished("✅ AGY 작업 완료"),
+            failed: c.finished("⚠️ AGY 답변 전송 실패 (!status 확인)"),
+            uncertain: c.finished("⚠️ AGY 답변 전달 미확인 (!status 확인)"),
+        });
     }
     final_outcome
 }
@@ -998,9 +1086,10 @@ async fn turns(
         if let Ok(mut card) = card.lock() {
             card.label = progress::label(config.model.as_deref(), config.thought_level.as_deref());
         }
-        // R4-M5: separate conversation persistence from actual `session/prompt` wire send
-        // so a steer arriving during `save_conversation` still preserves the unsent prompt.
-        let prompt_sent = AtomicBool::new(false);
+        // R4-M5: track exact ACP stdin wire-delivery state (`NotSent` / `Unknown` / `Written`)
+        // via writer `oneshot` flush confirmation so queued vs partial vs written prompts are
+        // distinguished cleanly on steer/cancel.
+        let prompt_delivery = Arc::new(runner::PromptDeliveryState::new());
         let database = service.store.clone();
         let run = runner::execute_with_catalog_tracked(
             &config,
@@ -1010,7 +1099,7 @@ async fn turns(
             job.stop.clone(),
             &service.processes,
             Some(&service.models),
-            Some(&prompt_sent),
+            Some(Arc::clone(&prompt_delivery)),
             move |id| {
                 let database = database.clone();
                 async move { database.save_conversation(target, &id).await }
@@ -1074,11 +1163,19 @@ async fn turns(
                 c.running()
             },
         );
-        prompt = if prompt_sent.load(Ordering::Acquire) {
-            steer
-        } else {
-            // The cancelled turn never reached `session/prompt`: keep its prompt.
-            format!("{prompt}\n\n{steer}")
+        prompt = match prompt_delivery.load() {
+            runner::PromptDelivery::Written => steer,
+            runner::PromptDelivery::NotSent => {
+                // Confirmed never written to ACP stdin: safely combine with steer.
+                format!("{prompt}\n\n{steer}")
+            }
+            runner::PromptDelivery::Unknown => {
+                // Partial/unconfirmed stdin write: refuse silent drop AND silent duplication (R4-M5).
+                return Err(AgyError::Protocol(
+                    "이전 AGY 프롬프트의 송신 완료 여부를 확인할 수 없어 자동 방향 전환을 중단했습니다. 상태를 확인한 뒤 다시 지시해 주세요."
+                        .into(),
+                ));
+            }
         };
         if let Some(message) = message {
             let _ = tokio::time::timeout(

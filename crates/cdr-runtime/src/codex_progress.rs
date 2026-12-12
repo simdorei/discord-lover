@@ -45,6 +45,7 @@ const CLEANUP_RETRY_DELAY: Duration = Duration::from_secs(2);
 const CLEANUP_CONCURRENCY: usize = 4;
 const CLEANUP_BATCH_BUDGET: Duration = Duration::from_millis(2500);
 const MAX_CREATE_FAILURES: u8 = 3;
+const MAX_CREATE_RETRY_WINDOW: Duration = Duration::from_mins(2);
 const MAX_EDIT_FAILURES: u8 = 5;
 const MAX_BURST_DRAIN: usize = 64;
 const MAX_CLEANUP_PER_BATCH: usize = 8;
@@ -70,7 +71,7 @@ struct LifecycleState {
 }
 
 trait ProgressTransport: Send + Sync {
-    fn create<'a>(&'a self, channel: u64, text: &'a str) -> CreateFuture<'a>;
+    fn create<'a>(&'a self, channel: u64, key: &'a str, text: &'a str) -> CreateFuture<'a>;
     fn edit<'a>(&'a self, channel: u64, message: u64, text: &'a str) -> EditFuture<'a>;
 }
 
@@ -117,23 +118,33 @@ fn is_permanent_discord_error(error: &twilight_http::Error) -> bool {
 }
 
 impl ProgressTransport for DiscordProgressTransport {
-    fn create<'a>(&'a self, channel: u64, text: &'a str) -> CreateFuture<'a> {
+    fn create<'a>(&'a self, channel: u64, key: &'a str, text: &'a str) -> CreateFuture<'a> {
         Box::pin(async move {
             let channel = Id::new_checked(channel)?;
-            let no_mentions = AllowedMentions::default();
-            match tokio::time::timeout(HTTP_TIMEOUT, async {
-                let response = self
-                    .0
-                    .create_message(channel)
-                    .content(text)
-                    .allowed_mentions(Some(&no_mentions))
-                    .await
-                    .map_err(|e| e.to_string())?;
-                response.model().await.map_err(|e| e.to_string())
-            })
+            // M10: apply Discord deterministic `enforce_nonce` to Codex progress card creation so
+            // retries after response timeouts never spawn duplicate orphan cards.
+            match tokio::time::timeout(
+                HTTP_TIMEOUT,
+                cdr_discord::idempotent_message::send_idempotent_message_receipt(
+                    &self.0,
+                    channel,
+                    text,
+                    "codex-card",
+                    key,
+                    0,
+                ),
+            )
             .await
             {
-                Ok(Ok(message)) => Some(message.id.get()),
+                Ok(Ok(message_id)) => match message_id.parse::<u64>() {
+                    Ok(id) => Some(id),
+                    Err(error) => {
+                        eprintln!(
+                            "codex_progress_create_invalid_id channel_id={channel} id={message_id} error={error}"
+                        );
+                        None
+                    }
+                },
                 Ok(Err(error)) => {
                     eprintln!("codex_progress_create_error channel_id={channel} error={error}");
                     None
@@ -215,6 +226,7 @@ struct TrackedTurn {
     open_at: Instant,
     last_flush: Option<Instant>,
     last_event: Instant,
+    create_started: Option<Instant>,
     create_failures: u8,
     edit_failures: u8,
     edit_state: LiveEditState,
@@ -247,6 +259,7 @@ impl TrackedTurn {
             open_at: now + open_delay,
             last_flush: None,
             last_event: now,
+            create_started: None,
             create_failures: 0,
             edit_failures: 0,
             edit_state: LiveEditState::Active,
@@ -258,7 +271,11 @@ impl TrackedTurn {
             return None;
         }
         if self.message_id.is_none() {
-            if self.create_failures >= MAX_CREATE_FAILURES {
+            if self.create_failures >= MAX_CREATE_FAILURES
+                || self
+                    .create_started
+                    .is_some_and(|started| started.elapsed() >= MAX_CREATE_RETRY_WINDOW)
+            {
                 return None;
             }
             let retry_interval = if self.confirmed {
@@ -1254,8 +1271,20 @@ impl WorkerState {
             }
             match message_id {
                 None => {
+                    let now = Instant::now();
+                    if let Some(entry) = self.turns.get_mut(&key) {
+                        if let Some(started) = entry.create_started {
+                            if now.saturating_duration_since(started) >= MAX_CREATE_RETRY_WINDOW {
+                                entry.create_failures = MAX_CREATE_FAILURES;
+                                continue;
+                            }
+                        } else {
+                            entry.create_started = Some(now);
+                        }
+                    }
+                    let create_key = format!("codex-card:{}:{}", key.thread_id, key.turn_id);
                     let Some(created) =
-                        cancellable(shutdown, transport.create(channel, &text)).await
+                        cancellable(shutdown, transport.create(channel, &create_key, &text)).await
                     else {
                         return;
                     };
@@ -1527,6 +1556,7 @@ mod tests {
         fail_create: AtomicBool,
         edit_outcome: Mutex<EditOutcome>,
         failed_creates: AtomicU64,
+        create_keys: Mutex<Vec<(u64, String)>>,
         ops: Mutex<Vec<Op>>,
         changed: tokio::sync::Notify,
     }
@@ -1538,6 +1568,7 @@ mod tests {
                 fail_create: AtomicBool::new(false),
                 edit_outcome: Mutex::new(EditOutcome::Ok),
                 failed_creates: AtomicU64::new(0),
+                create_keys: Mutex::new(Vec::new()),
                 ops: Mutex::new(Vec::new()),
                 changed: tokio::sync::Notify::new(),
             }
@@ -1585,8 +1616,12 @@ mod tests {
     }
 
     impl ProgressTransport for FakeTransport {
-        fn create<'a>(&'a self, channel: u64, text: &'a str) -> CreateFuture<'a> {
+        fn create<'a>(&'a self, channel: u64, key: &'a str, text: &'a str) -> CreateFuture<'a> {
             Box::pin(async move {
+                self.create_keys
+                    .lock()
+                    .unwrap()
+                    .push((channel, key.to_owned()));
                 if self.fail_create.load(Ordering::SeqCst) {
                     self.failed_creates.fetch_add(1, Ordering::SeqCst);
                     self.changed.notify_waiters();
@@ -2397,6 +2432,26 @@ mod tests {
         ))
         .unwrap();
         transport.wait_failed_create().await;
+        // M10: retry after create failure MUST reuse the exact same deterministic nonce key!
+        transport.fail_create.store(false, Ordering::SeqCst);
+        let _ = transport
+            .wait_for(|ops| {
+                ops.iter()
+                    .any(|op| matches!(op, Op::Create { channel: 7002, .. }))
+            })
+            .await;
+        let gen2_keys: Vec<String> = transport
+            .create_keys
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(ch, _)| *ch == 7002)
+            .map(|(_, k)| k.clone())
+            .collect();
+        assert!(
+            gen2_keys.len() >= 2 && gen2_keys.iter().all(|k| k == "codex-card:th-gen2:t-gen2"),
+            "create retries must reuse deterministic nonce key: {gen2_keys:?}"
+        );
 
         assert!(!handle.is_finished());
         let _ = shutdown_tx.send(true);
@@ -2633,6 +2688,7 @@ mod tests {
             fn create<'a>(
                 &'a self,
                 _channel: u64,
+                _key: &'a str,
                 _text: &'a str,
             ) -> Pin<Box<dyn Future<Output = Option<u64>> + Send + 'a>> {
                 Box::pin(async { Some(1) })
