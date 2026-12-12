@@ -129,9 +129,10 @@ pub async fn run(
     let codex_progress_receiver = server.subscribe_notifications();
     let server_request_receiver = server.subscribe_server_requests();
     let remote_status = RemoteAgentStatus::default();
-    let autocomplete = Arc::new(std::sync::RwLock::new(Arc::new(
+    let autocomplete = crate::discord_dispatch::shared_autocomplete_catalog(
+        0,
         crate::discord_dispatch::AutocompleteCatalog::default(),
-    )));
+    );
     let codex_reload = crate::action_executor::CodexReloadContext::new(
         root.clone(),
         env_path.to_owned(),
@@ -159,9 +160,11 @@ pub async fn run(
     )
     .await?;
     let http = gateway.http();
+    let startup_generation = server.generation();
     let loaded_autocomplete = Arc::new(load_autocomplete(&server).await?);
     if let Ok(mut guard) = autocomplete.write() {
-        *guard = loaded_autocomplete;
+        guard.generation = startup_generation;
+        guard.catalog = loaded_autocomplete;
     }
     let attachment_client = Arc::new(reqwest::Client::new());
     let (completion_shutdown, completion_shutdown_rx) = watch::channel(false);
@@ -510,18 +513,105 @@ pub(crate) fn build_app_server_config(
     Ok(config)
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "autocomplete refresh loop keeps generation invalidation, bounded retry backoff, and receipt updates together"
+)]
 async fn run_autocomplete_refresh(
     server: Arc<ResidentAppServer>,
-    autocomplete: Arc<std::sync::RwLock<Arc<crate::discord_dispatch::AutocompleteCatalog>>>,
+    autocomplete: crate::discord_dispatch::SharedAutocompleteCatalog,
     executor: Arc<crate::action_executor::ActionExecutor<crate::app_backend::AppServerTurnBackend>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    const RETRY_DELAYS: [std::time::Duration; 5] = [
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(4),
+        std::time::Duration::from_secs(8),
+        std::time::Duration::from_secs(15),
+    ];
     let mut generation_rx = server.subscribe_generation();
-    let mut last_generation = *generation_rx.borrow_and_update();
+    let initial_gen = *generation_rx.borrow_and_update();
+    let mut synced_generation = autocomplete
+        .read()
+        .map_or(0, |guard| guard.generation);
+    let mut receipt_generation = if initial_gen > 1 { 0 } else { initial_gen };
+    let mut pending_target = if initial_gen > 0 && initial_gen > synced_generation {
+        Some(initial_gen)
+    } else {
+        None
+    };
+    let mut retry_index: usize = 0;
+
     loop {
         if *shutdown.borrow() {
             return;
         }
+        if let Some(target) = pending_target {
+            if let Ok(mut guard) = autocomplete.write()
+                && guard.generation < target
+            {
+                guard.generation = target;
+                guard.catalog = Arc::new(crate::discord_dispatch::AutocompleteCatalog::default());
+            }
+            #[cfg(windows)]
+            if receipt_generation < target {
+                tokio::select! {
+                    _ = shutdown.changed() => return,
+                    () = executor.refresh_codex_receipt_best_effort(&server) => {
+                        receipt_generation = target;
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = (&executor, &mut receipt_generation);
+
+            let fetched = tokio::select! {
+                _ = shutdown.changed() => return,
+                res = tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    load_autocomplete(&server),
+                ) => res,
+            };
+            let current_after = server.generation();
+            if current_after > target {
+                pending_target = Some(current_after);
+                retry_index = 0;
+                continue;
+            }
+            if let Ok(Ok(fresh)) = fetched {
+                if let Ok(mut guard) = autocomplete.write()
+                    && guard.generation <= target
+                {
+                    guard.generation = target;
+                    guard.catalog = Arc::new(fresh);
+                }
+                synced_generation = target;
+                pending_target = None;
+                retry_index = 0;
+                continue;
+            }
+            let Some(&delay) = RETRY_DELAYS.get(retry_index) else {
+                pending_target = None;
+                retry_index = 0;
+                continue;
+            };
+            retry_index += 1;
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                res = generation_rx.changed() => {
+                    if res.is_err() { return; }
+                    let observed = *generation_rx.borrow_and_update();
+                    if observed > target {
+                        pending_target = Some(observed);
+                        retry_index = 0;
+                    }
+                }
+                () = tokio::time::sleep(delay) => {}
+            }
+            continue;
+        }
+
         let changed = tokio::select! {
             _ = shutdown.changed() => return,
             res = generation_rx.changed() => res.is_ok(),
@@ -529,29 +619,14 @@ async fn run_autocomplete_refresh(
         if !changed {
             return;
         }
-        let current = *generation_rx.borrow_and_update();
-        if current == 0 || current <= last_generation {
+        let observed = *generation_rx.borrow_and_update();
+        if observed == 0 {
             continue;
         }
-        last_generation = current;
-        let fetched = tokio::select! {
-            _ = shutdown.changed() => return,
-            res = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                load_autocomplete(&server),
-            ) => res,
-        };
-        if let Ok(Ok(fresh)) = fetched
-            && let Ok(mut guard) = autocomplete.write()
-        {
-            *guard = Arc::new(fresh);
+        let cached_gen = autocomplete.read().map_or(0, |guard| guard.generation);
+        if observed > synced_generation.max(cached_gen) || observed > receipt_generation {
+            pending_target = Some(observed);
+            retry_index = 0;
         }
-        #[cfg(windows)]
-        tokio::select! {
-            _ = shutdown.changed() => return,
-            () = executor.refresh_codex_receipt_best_effort(&server) => {}
-        }
-        #[cfg(not(windows))]
-        let _ = &executor;
     }
 }

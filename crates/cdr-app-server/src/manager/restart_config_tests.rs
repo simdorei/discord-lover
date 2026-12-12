@@ -131,3 +131,45 @@ async fn failed_force_restart_with_config_falls_back_to_last_known_good_config()
     assert!(server.lifecycle_snapshot().await.healthy);
     server.close().await.expect("close resident");
 }
+
+#[tokio::test]
+async fn old_client_cleanup_failure_drops_pending_config_so_supervisor_keeps_active() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let copied_exe = dir.path().join(
+        std::env::current_exe()
+            .expect("test exe")
+            .file_name()
+            .expect("exe filename"),
+    );
+    std::fs::copy(std::env::current_exe().expect("test exe"), &copied_exe).expect("copy test exe");
+
+    let initial = helper_config();
+    let initial_exe = initial.executable.clone();
+    let server = ResidentAppServer::start(initial)
+        .await
+        .expect("start resident");
+
+    let mut candidate = helper_config();
+    candidate.executable = copied_exe;
+    let err = timeout(
+        TEST_TIMEOUT,
+        server.force_restart_with_config_cleanup(candidate, |_old| async {
+            Err(crate::AppServerError::Closed)
+        }),
+    )
+    .await
+    .expect("cleanup failure timed out")
+    .expect_err("cleanup failure must return Err");
+    assert!(matches!(err, crate::AppServerError::Closed));
+
+    // Supervisor retry after the failed request must restore the original active binary,
+    // NEVER silently apply the failed request's pending config (H3).
+    let recovered = timeout(TEST_TIMEOUT, server.restart_generation_if_quiescent(1))
+        .await
+        .expect("supervisor recovery timed out")
+        .expect("supervisor recovery failed");
+    assert!(recovered);
+    assert_eq!(server.generation(), 2);
+    assert_eq!(server.current_executable(), initial_exe);
+    server.close().await.expect("close resident");
+}

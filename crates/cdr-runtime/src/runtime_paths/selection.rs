@@ -57,7 +57,7 @@ pub(super) fn select(
         } else {
             inputs.root.join(configured)
         };
-        return match pinned(path, deadline) {
+        return match pinned(&path, deadline) {
             Ok(selection) => Ok(selection),
             Err(RuntimePathError::ConfiguredExecutableMissing(missing))
                 if official_store_executable(&missing) =>
@@ -110,7 +110,7 @@ pub(crate) fn official_store_executable(path: &Path) -> bool {
         && parts[n - 1] == "codex.exe"
 }
 
-fn pinned(path: PathBuf, deadline: Instant) -> Result<CodexSelection, RuntimePathError> {
+fn pinned(path: &Path, deadline: Instant) -> Result<CodexSelection, RuntimePathError> {
     if path
         .extension()
         .and_then(|value| value.to_str())
@@ -120,22 +120,14 @@ fn pinned(path: PathBuf, deadline: Instant) -> Result<CodexSelection, RuntimePat
             "script launcher cannot certify executable identity; set CODEX_EXE to the native codex.exe",
         ));
     }
-    match fs::metadata(&path) {
-        Ok(meta) if meta.is_file() => {}
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            return Err(failed(format!("pin not observable: {error}")));
-        }
-        _ => return Err(RuntimePathError::ConfiguredExecutableMissing(path)),
-    }
-    complete_bundle(&path)?;
-    let version_lease = super::artifact::open_locked_file(&path).map_err(|error| {
+    let version_lease = super::artifact::open_locked_file(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            RuntimePathError::ConfiguredExecutableMissing(path.clone())
+            RuntimePathError::ConfiguredExecutableMissing(path.to_path_buf())
         } else {
             failed(format!("artifact unavailable {}: {error}", path.display()))
         }
     })?;
-    let require_host = requires_host(&path);
+    let require_host = requires_host(path);
     let path = cdr_windows_native::resolved_file_path(&version_lease)
         .map_err(|e| failed(e.to_string()))?;
     if version_lease
@@ -147,7 +139,17 @@ fn pinned(path: PathBuf, deadline: Instant) -> Result<CodexSelection, RuntimePat
         return Err(failed(format!("empty_executable_stub: {}", path.display())));
     }
     let require_host = require_host || requires_host(&path);
-    complete_bundle_at(&path, require_host)?;
+    if let Err(error) = complete_bundle_at(&path, require_host) {
+        // If an official Store package vanished mid-check, convert CodeModeHostMissing
+        // into ConfiguredExecutableMissing so the caller can rebind to the new Store package.
+        if matches!(error, RuntimePathError::CodeModeHostMissing(_))
+            && official_store_executable(&path)
+            && matches!(fs::metadata(&path), Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(RuntimePathError::ConfiguredExecutableMissing(path));
+        }
+        return Err(error);
+    }
     let version = probe_version(&path, deadline)?;
     let artifacts = super::artifact::observe(&path, require_host, deadline)?;
     Ok(CodexSelection {
@@ -318,10 +320,6 @@ fn windows_alias(path: &Path) -> bool {
     is_windowsapps_execution_alias(path)
 }
 
-pub(super) fn complete_bundle(path: &Path) -> Result<(), RuntimePathError> {
-    complete_bundle_at(path, requires_host(path))
-}
-
 fn complete_bundle_at(path: &Path, require_host: bool) -> Result<(), RuntimePathError> {
     if require_host || requires_host(path) {
         let host = path.with_file_name("codex-code-mode-host.exe");
@@ -336,13 +334,63 @@ fn complete_bundle_at(path: &Path, require_host: bool) -> Result<(), RuntimePath
             _ => return Err(RuntimePathError::CodeModeHostMissing(host)),
         }
     }
+    if is_npm_vendor_codex(path) || npm_vendor_root(path).is_some() {
+        let vendor_root = npm_vendor_root(path)
+            .ok_or_else(|| failed(format!("npm bundle manifest missing for {}", path.display())))?;
+        let manifest = super::discovery::read_npm_vendor_manifest(&vendor_root)
+            .ok_or_else(|| failed(format!("invalid npm codex-package.json at {}", vendor_root.display())))?;
+        let resources_dir = vendor_root.join(&manifest.resources_dir);
+        for required in ["codex-command-runner.exe", "codex-windows-sandbox-setup.exe"] {
+            let file = resources_dir.join(required);
+            match fs::metadata(&file) {
+                Ok(meta) if meta.is_file() && meta.len() > 0 => {}
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(failed(format!(
+                        "cannot observe {}: {error}",
+                        file.display()
+                    )));
+                }
+                _ => {
+                    return Err(failed(format!(
+                        "npm Codex installation is incomplete: missing {}",
+                        file.display()
+                    )));
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+pub(super) fn is_npm_vendor_codex(path: &Path) -> bool {
+    let normalized = normalize(path);
+    (normalized.contains("/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe")
+        || normalized.contains("/node_modules/@openai/codex-win32-arm64/vendor/aarch64-pc-windows-msvc/bin/codex.exe"))
+        && !normalized.contains("/.cdr-codex-npm-cache/")
+}
+
+pub(super) fn npm_vendor_root(path: &Path) -> Option<PathBuf> {
+    let bin_dir = path.parent()?;
+    if !bin_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("bin"))
+    {
+        return None;
+    }
+    let vendor_root = bin_dir.parent()?;
+    vendor_root
+        .join("codex-package.json")
+        .is_file()
+        .then(|| vendor_root.to_owned())
 }
 
 pub(super) fn requires_host(path: &Path) -> bool {
     let normalized = normalize(path);
     normalized.contains("/openai/codex/bin/")
         || normalized.contains("/.sandbox-bin/")
+        || is_npm_vendor_codex(path)
+        || npm_vendor_root(path).is_some()
         || (!is_windowsapps_execution_alias(path)
             && normalized.contains("/windowsapps/openai.codex_"))
 }

@@ -17,6 +17,7 @@ use super::super::DiscordRuntimeError;
 use super::TypedIngressContext;
 use crate::discord_dispatch::{
     AutocompleteCatalog, InboundInteractionWork, InteractionClaimCache, InteractionDispatcher,
+    SharedAutocompleteCatalog,
 };
 use crate::restart_readiness::drain::AdmissionGate;
 
@@ -37,7 +38,7 @@ type InteractionFuture =
 pub(in crate::discord_runtime) struct InteractionResources {
     policy: Arc<InteractionAccessPolicy>,
     work: mpsc::Sender<InboundInteractionWork>,
-    autocomplete: Arc<std::sync::RwLock<Arc<AutocompleteCatalog>>>,
+    autocomplete: SharedAutocompleteCatalog,
     claims: InteractionClaimCache,
     admission: AdmissionGate,
     ingress_db: PathBuf,
@@ -47,7 +48,7 @@ impl InteractionResources {
     pub(in crate::discord_runtime) fn new(
         policy: Arc<InteractionAccessPolicy>,
         work: mpsc::Sender<InboundInteractionWork>,
-        autocomplete: Arc<std::sync::RwLock<Arc<AutocompleteCatalog>>>,
+        autocomplete: SharedAutocompleteCatalog,
         admission: AdmissionGate,
         ingress_db: PathBuf,
     ) -> Self {
@@ -166,7 +167,10 @@ impl InteractionHandler for DiscordInteractionHandler {
                 .resources
                 .autocomplete
                 .read()
-                .map_or_else(|_| Arc::new(AutocompleteCatalog::default()), |g| Arc::clone(&g));
+                .map_or_else(
+                    |_| Arc::new(AutocompleteCatalog::default()),
+                    |g| Arc::clone(&g.catalog),
+                );
             let dispatcher = InteractionDispatcher::new(
                 api,
                 Arc::new(policy),

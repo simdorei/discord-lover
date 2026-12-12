@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cdr_app_server::requests::{list_models, rate_limits};
+use sha2::{Digest, Sha256};
 
 use super::model_catalog::reserve;
 use super::{ActionError, ActionExecutor, ActionResult, immediate};
@@ -10,6 +11,36 @@ use crate::queue_runner::TurnBackend;
 #[cfg(test)]
 #[path = "diagnostic_connected_tests.rs"]
 mod connected_tests;
+
+#[cfg(windows)]
+#[derive(Default)]
+pub(super) struct CodexSelectionState {
+    pub(super) active_selection: Option<crate::runtime_paths::selection::CodexSelection>,
+    pub(super) active_paths: Option<crate::runtime_paths::RuntimePaths>,
+    pub(super) pending: Option<PendingCodexSelection>,
+}
+
+#[cfg(windows)]
+pub(super) struct PendingCodexSelection {
+    pub(super) staged_from_generation: u64,
+    pub(super) selection: Option<crate::runtime_paths::selection::CodexSelection>,
+    pub(super) paths: crate::runtime_paths::RuntimePaths,
+}
+
+#[cfg(windows)]
+impl CodexSelectionState {
+    fn sync_with_server(&mut self, server: &cdr_app_server::ResidentAppServer) {
+        let (generation, active_exe) = server.executable_snapshot();
+        if let Some(pending) = &self.pending
+            && generation > pending.staged_from_generation
+            && same_normalized_path(&pending.paths.codex_exe, &active_exe)
+        {
+            let committed = self.pending.take().expect("validated pending selection");
+            self.active_selection = committed.selection;
+            self.active_paths = Some(committed.paths);
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct CodexReloadContext {
@@ -48,6 +79,7 @@ impl CodexReloadContext {
     }
 
     pub(crate) fn reload_environment(&self) -> Result<BTreeMap<String, String>, ActionError> {
+        verify_armed_env_compatibility(&self.root, &self.env_path)?;
         let mut env = self.base_environment.clone();
         env.retain(|key, _| {
             !key.eq_ignore_ascii_case("CODEX_EXE") && !key.eq_ignore_ascii_case("CODEX_HOME")
@@ -69,6 +101,20 @@ impl CodexReloadContext {
             self.codex_home.to_string_lossy().into_owned(),
         );
         Ok(env)
+    }
+
+    fn discover_preview(&self) -> Result<crate::runtime_paths::RuntimePaths, ActionError> {
+        let environment = self.reload_environment()?;
+        let deadline = std::time::Instant::now() + cdr_app_server::APP_SERVER_STARTUP_TIMEOUT;
+        let mut paths = crate::runtime_paths::RuntimePaths::discover(
+            &environment,
+            &self.root,
+            deadline,
+            std::time::Duration::from_secs(8),
+        )
+        .map_err(|error| ActionError::Invalid(format!("Codex 재탐색 실패: {error}")))?;
+        paths.codex_home.clone_from(&self.codex_home);
+        Ok(paths)
     }
 
     fn discover_app_server_config(
@@ -95,6 +141,69 @@ impl CodexReloadContext {
         .map_err(|error| ActionError::Invalid(format!("Codex 설정 구성 실패: {error}")))?;
         Ok((config, paths))
     }
+}
+
+fn sha256_file_lower(path: &Path) -> Result<String, ActionError> {
+    let bytes = std::fs::read(path).map_err(|error| {
+        ActionError::Invalid(format!(
+            "compatibility 계약 검증 중 파일을 읽을 수 없습니다 ({}): {error}",
+            path.display()
+        ))
+    })?;
+    Ok(hex::encode(Sha256::digest(&bytes)))
+}
+
+fn verify_armed_env_compatibility(root: &Path, env_path: &Path) -> Result<(), ActionError> {
+    let required_path = root.join(".codex_discord_rust.compatibility.required");
+    let contract_path = root.join(".codex_discord_rust.compatibility.json");
+    let required_exists = required_path.exists();
+    let contract_exists = contract_path.exists();
+    if !required_exists && !contract_exists {
+        return Ok(());
+    }
+    if !required_exists || !contract_exists {
+        return Err(ActionError::Invalid(
+            "compatibility 계약 파일(.required/.json)이 불완전해 !restart_codex를 중단했습니다."
+                .into(),
+        ));
+    }
+    let expected_contract_sha = std::fs::read_to_string(&required_path)
+        .map_err(|error| {
+            ActionError::Invalid(format!(
+                "compatibility.required를 읽을 수 없습니다: {error}"
+            ))
+        })?
+        .trim()
+        .to_ascii_lowercase();
+    let actual_contract_sha = sha256_file_lower(&contract_path)?;
+    if actual_contract_sha != expected_contract_sha {
+        return Err(ActionError::Invalid(
+            "compatibility.json 해시가 .required와 일치하지 않아 !restart_codex를 중단했습니다."
+                .into(),
+        ));
+    }
+    let contract_bytes = std::fs::read(&contract_path).map_err(|error| {
+        ActionError::Invalid(format!("compatibility.json을 읽을 수 없습니다: {error}"))
+    })?;
+    let contract: serde_json::Value = serde_json::from_slice(&contract_bytes).map_err(|error| {
+        ActionError::Invalid(format!("compatibility.json 파싱 실패: {error}"))
+    })?;
+    let expected_env_sha = contract
+        .get("environment_sha256")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| {
+            ActionError::Invalid("compatibility.json에 environment_sha256이 없습니다.".into())
+        })?;
+    let actual_env_sha = sha256_file_lower(env_path)?;
+    if actual_env_sha != expected_env_sha {
+        return Err(ActionError::Invalid(
+            "라이브 .env가 armed launch compatibility 계약(environment_sha256)과 불일치합니다. \
+             .env를 직접 수정하면 다음 watchdog 재기동이 차단되므로 maintenance 절차로 계약을 갱신한 뒤 재시작하세요."
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -188,7 +297,7 @@ impl<B: TurnBackend> ActionExecutor<B> {
         let generation = server.generation();
         super::settings_action::ready(server, generation).await?;
         let mut catalog = server.execute(list_models(), Some(generation)).await?;
-        self.update_autocomplete_from_catalog(&catalog);
+        self.update_autocomplete_from_catalog(generation, &catalog);
         let mut reserve_listed = false;
         // Optional quota discovery must not turn an unavailable Reserve read into a normal-model outage.
         if matches!(field, None | Some("model"))
@@ -270,33 +379,69 @@ impl<B: TurnBackend> ActionExecutor<B> {
                     .to_owned()
             }));
         };
-        let reload = Arc::clone(reload);
-        let (config, paths) = tokio::task::spawn_blocking(move || reload.discover_app_server_config())
+        let preview_reload = Arc::clone(reload);
+        let preview_paths = tokio::task::spawn_blocking(move || preview_reload.discover_preview())
             .await
             .map_err(|error| ActionError::Invalid(format!("Codex 재탐색 작업 실패: {error}")))??;
-        let summary = format_codex_target(&paths);
+        let summary = format_codex_target(&preview_paths);
+        let generation_before = server.generation();
+        let factory_reload = Arc::clone(reload);
         #[cfg(windows)]
-        self.record_codex_reload_snapshot(server, &paths);
-        let restarted = server
-            .force_restart_with_config_if_quiescent(config)
-            .await?;
-        if restarted {
-            self.refresh_autocomplete_best_effort(server).await;
-            Ok(immediate(format!(
-                "Resident Codex app-server restarted.\n{summary}"
-            )))
-        } else {
-            Ok(immediate(format!(
+        let selection_state = Arc::clone(&self.codex_selection_state);
+        let factory: Arc<
+            dyn Fn() -> Result<cdr_app_server::AppServerConfig, cdr_app_server::AppServerError>
+                + Send
+                + Sync,
+        > = Arc::new(move || {
+            let (config, paths) = factory_reload
+                .discover_app_server_config()
+                .map_err(|error| cdr_app_server::AppServerError::StartupHeld(error.to_string()))?;
+            #[cfg(windows)]
+            if let Ok(mut guard) = selection_state.lock() {
+                guard.pending = Some(PendingCodexSelection {
+                    staged_from_generation: generation_before,
+                    selection: paths.codex_selection.clone(),
+                    paths,
+                });
+            }
+            #[cfg(not(windows))]
+            let _ = (generation_before, paths);
+            Ok(config)
+        });
+        let restart_result = server
+            .force_restart_with_factory_if_quiescent(factory)
+            .await;
+        match restart_result {
+            Ok(true) => {
+                #[cfg(windows)]
+                if let Ok(mut guard) = self.codex_selection_state.lock() {
+                    guard.sync_with_server(server);
+                }
+                self.refresh_autocomplete_best_effort(server).await;
+                Ok(immediate(format!(
+                    "Resident Codex app-server restarted.\n{summary}"
+                )))
+            }
+            Ok(false) => Ok(immediate(format!(
                 "Codex app-server restart is pending until active turns and approvals finish.\nstaged {summary}"
-            )))
+            ))),
+            Err(error) => {
+                #[cfg(windows)]
+                if let Ok(mut guard) = self.codex_selection_state.lock() {
+                    guard.pending = None;
+                }
+                Err(error.into())
+            }
         }
     }
 
-    fn update_autocomplete_from_catalog(&self, catalog: &serde_json::Value) {
+    fn update_autocomplete_from_catalog(&self, generation: u64, catalog: &serde_json::Value) {
         if let Some(autocomplete) = &self.autocomplete
             && let Ok(mut guard) = autocomplete.write()
+            && generation >= guard.generation
         {
-            *guard = Arc::new(
+            guard.generation = generation;
+            guard.catalog = Arc::new(
                 crate::discord_dispatch::AutocompleteCatalog::from_model_list(catalog),
             );
         }
@@ -308,12 +453,12 @@ impl<B: TurnBackend> ActionExecutor<B> {
         }
         let generation = server.generation();
         if let Ok(Ok(catalog)) = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(8),
             server.execute(list_models(), Some(generation)),
         )
         .await
         {
-            self.update_autocomplete_from_catalog(&catalog);
+            self.update_autocomplete_from_catalog(generation, &catalog);
         }
     }
 
@@ -322,35 +467,9 @@ impl<B: TurnBackend> ActionExecutor<B> {
         &self,
         server: &cdr_app_server::ResidentAppServer,
     ) -> Option<crate::runtime_paths::selection::CodexSelection> {
-        let active_exe = server.current_executable();
-        let guard = self.codex_selections.lock().ok()?;
-        guard
-            .iter()
-            .rev()
-            .find(|selection| same_normalized_path(&selection.path, &active_exe))
-            .cloned()
-            .or_else(|| (guard.len() == 1).then(|| guard[0].clone()))
-    }
-
-    #[cfg(windows)]
-    fn record_codex_reload_snapshot(
-        &self,
-        server: &cdr_app_server::ResidentAppServer,
-        paths: &crate::runtime_paths::RuntimePaths,
-    ) {
-        let active_exe = server.current_executable();
-        if let Some(selection) = &paths.codex_selection
-            && let Ok(mut guard) = self.codex_selections.lock()
-        {
-            guard.retain(|item| !same_normalized_path(&item.path, &selection.path));
-            guard.push(selection.clone());
-            trim_keeping_active(&mut guard, &active_exe, |item| &item.path);
-        }
-        if let Ok(mut guard) = self.runtime_paths_snapshots.lock() {
-            guard.retain(|item| !same_normalized_path(&item.codex_exe, &paths.codex_exe));
-            guard.push(paths.clone());
-            trim_keeping_active(&mut guard, &active_exe, |item| &item.codex_exe);
-        }
+        let mut guard = self.codex_selection_state.lock().ok()?;
+        guard.sync_with_server(server);
+        guard.active_selection.clone()
     }
 
     #[cfg(windows)]
@@ -358,13 +477,9 @@ impl<B: TurnBackend> ActionExecutor<B> {
         &self,
         server: &cdr_app_server::ResidentAppServer,
     ) {
-        let active_exe = server.current_executable();
-        let snapshot = self.runtime_paths_snapshots.lock().ok().and_then(|guard| {
-            guard
-                .iter()
-                .rev()
-                .find(|item| same_normalized_path(&item.codex_exe, &active_exe))
-                .cloned()
+        let snapshot = self.codex_selection_state.lock().ok().and_then(|mut guard| {
+            guard.sync_with_server(server);
+            guard.active_paths.clone()
         });
         let Some(paths) = snapshot else {
             return;
@@ -470,21 +585,6 @@ fn format_codex_target(paths: &crate::runtime_paths::RuntimePaths) -> String {
         paths.codex_exe_source,
         paths.codex_exe.display()
     )
-}
-
-#[cfg(windows)]
-fn trim_keeping_active<T>(items: &mut Vec<T>, active_exe: &Path, path_of: impl Fn(&T) -> &Path) {
-    const MAX_ENTRIES: usize = 4;
-    while items.len() > MAX_ENTRIES {
-        if let Some(index) = items
-            .iter()
-            .position(|item| !same_normalized_path(path_of(item), active_exe))
-        {
-            items.remove(index);
-        } else {
-            items.remove(0);
-        }
-    }
 }
 
 #[cfg(windows)]
@@ -624,5 +724,45 @@ mod reload_tests {
         let no_process = ctx.with_process_codex_exe(None);
         let absent = no_process.reload_environment().unwrap();
         assert!(!absent.contains_key("CODEX_EXE"));
+    }
+
+    #[test]
+    fn armed_env_compatibility_blocks_drifted_env_and_allows_matching_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let env_path = dir.path().join(".env");
+        let codex_home = dir.path().join("home");
+        std::fs::write(&env_path, "CODEX_EXE=\n").unwrap();
+        let env_sha = super::sha256_file_lower(&env_path).unwrap();
+
+        let contract_path = dir.path().join(".codex_discord_rust.compatibility.json");
+        let required_path = dir.path().join(".codex_discord_rust.compatibility.required");
+        let contract = serde_json::json!({
+            "protocol": "cdr-runtime-launch-v1",
+            "environment_sha256": env_sha,
+        })
+        .to_string();
+        std::fs::write(&contract_path, &contract).unwrap();
+        let contract_sha = super::sha256_file_lower(&contract_path).unwrap();
+        std::fs::write(&required_path, format!("{contract_sha}\n")).unwrap();
+
+        let ctx = CodexReloadContext::new(
+            dir.path().to_owned(),
+            env_path.clone(),
+            BTreeMap::new(),
+            codex_home,
+            false,
+        )
+        .with_process_codex_exe(None);
+
+        // Matching armed .env passes cleanly.
+        assert!(ctx.reload_environment().is_ok());
+
+        // Direct unverified edit to armed .env fails closed (H2).
+        std::fs::write(&env_path, "CODEX_EXE=C:\\other\\codex.exe\n").unwrap();
+        let err = ctx.reload_environment().unwrap_err();
+        assert!(
+            err.to_string().contains("environment_sha256"),
+            "unexpected error: {err}"
+        );
     }
 }

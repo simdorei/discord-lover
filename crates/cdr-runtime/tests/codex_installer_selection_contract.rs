@@ -81,6 +81,7 @@ fn explicit_empty_pin_uses_automatic_selection_before_saving_configuration() {
             )
             .env("USERPROFILE", root.path().join("home"))
             .env("LOCALAPPDATA", root.path().join("local"))
+            .env("APPDATA", root.path().join("roaming"))
             .env(
                 "PATH",
                 format!(

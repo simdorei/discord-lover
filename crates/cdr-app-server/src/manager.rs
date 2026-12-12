@@ -76,9 +76,23 @@ pub struct ResidentLifecycleSnapshot {
     pub process_id: Option<u32>,
 }
 
+pub(super) type ConfigFactory =
+    Arc<dyn Fn() -> Result<AppServerConfig, AppServerError> + Send + Sync>;
+
+pub(super) enum PendingConfigSource {
+    Direct(AppServerConfig),
+    Factory(ConfigFactory),
+}
+
+pub(super) struct PendingConfig {
+    pub(super) id: u64,
+    pub(super) source: PendingConfigSource,
+}
+
 pub(super) struct ResidentConfig {
     pub(super) active: AppServerConfig,
-    pub(super) pending: Option<AppServerConfig>,
+    pub(super) pending: Option<PendingConfig>,
+    pub(super) next_pending_id: u64,
 }
 
 impl ResidentConfig {
@@ -86,7 +100,16 @@ impl ResidentConfig {
         Self {
             active,
             pending: None,
+            next_pending_id: 1,
         }
+    }
+
+    pub(super) fn stage(&mut self, source: PendingConfigSource) -> u64 {
+        let id = self.next_pending_id;
+        self.next_pending_id = self.next_pending_id.wrapping_add(1).max(1);
+        let replaced = self.pending.replace(PendingConfig { id, source });
+        drop(replaced);
+        id
     }
 }
 
@@ -177,6 +200,18 @@ impl ResidentAppServer {
             .active
             .executable
             .clone()
+    }
+
+    #[must_use]
+    pub fn executable_snapshot(&self) -> (u64, std::path::PathBuf) {
+        loop {
+            let before = self.state.generation();
+            let exe = self.current_executable();
+            let after = self.state.generation();
+            if before == after {
+                return (before, exe);
+            }
+        }
     }
 
     #[allow(clippy::unused_async)] // Preserve the existing async resident API.

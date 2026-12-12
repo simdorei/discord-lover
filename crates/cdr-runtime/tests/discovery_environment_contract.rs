@@ -360,3 +360,64 @@ fn admin_discovery_still_rejects_missing_executable() {
         String::from_utf8_lossy(&output.stderr).contains("configured CODEX_EXE does not exist")
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_worker_discovers_and_stages_redirected_appdata_npm_bundle() {
+    let fixture = Fixture::new();
+    let redirected_appdata = fixture.root.path().join("redirected-roaming");
+    let target = if cfg!(target_arch = "aarch64") {
+        ("codex-win32-arm64", "aarch64-pc-windows-msvc")
+    } else {
+        ("codex-win32-x64", "x86_64-pc-windows-msvc")
+    };
+    let vendor = redirected_appdata
+        .join("npm/node_modules/@openai/codex/node_modules/@openai")
+        .join(target.0)
+        .join("vendor")
+        .join(target.1);
+    fs::create_dir_all(vendor.join("bin")).unwrap();
+    fs::create_dir_all(vendor.join("codex-resources")).unwrap();
+    fs::write(
+        vendor.join("codex-package.json"),
+        format!(
+            r#"{{"layoutVersion":1,"version":"0.177.3","target":"{}","variant":"codex","entrypoint":"bin/codex.exe","resourcesDir":"codex-resources"}}"#,
+            target.1
+        ),
+    )
+    .unwrap();
+    fs::copy(
+        env!("CARGO_BIN_EXE_cdr-offline-soak"),
+        vendor.join("bin/codex.exe"),
+    )
+    .unwrap();
+    fs::write(vendor.join("bin/codex-code-mode-host.exe"), b"host").unwrap();
+    fs::write(
+        vendor.join("codex-resources/codex-command-runner.exe"),
+        b"runner",
+    )
+    .unwrap();
+    fs::write(
+        vendor.join("codex-resources/codex-windows-sandbox-setup.exe"),
+        b"sandbox",
+    )
+    .unwrap();
+    let mut environment = fixture.environment();
+    environment.insert("PATH".into(), text(&fixture.root.path().join("empty-path")));
+    environment.insert("APPDATA".into(), text(&redirected_appdata));
+    environment.insert("CODEX_EXE".into(), String::new());
+    let output = fixture.admin(&environment);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let selected = String::from_utf8(output.stdout).unwrap();
+    let selected_path = Path::new(selected.trim());
+    assert!(
+        selected_path.starts_with(fixture.root.path().join(".cdr-codex-npm-cache")),
+        "expected staged npm cache path under root, got {}",
+        selected_path.display()
+    );
+    assert!(selected_path.is_file());
+}

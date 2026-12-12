@@ -2,9 +2,37 @@ use std::future::Future;
 
 use crate::{AppServerClient, AppServerConfig, AppServerError};
 
-use super::ResidentAppServer;
 use super::admission::{ReplacementCleanup, RestartCandidate};
 use super::events::{ResidentForwarders, prepare_forwarders};
+use super::{ConfigFactory, PendingConfigSource, ResidentAppServer};
+
+struct PendingConfigGuard<'a> {
+    server: &'a ResidentAppServer,
+    id: u64,
+    armed: bool,
+}
+
+impl<'a> PendingConfigGuard<'a> {
+    const fn new(server: &'a ResidentAppServer, id: u64) -> Self {
+        Self {
+            server,
+            id,
+            armed: true,
+        }
+    }
+
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingConfigGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.server.clear_pending_config_id(self.id);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RestartOutcome {
@@ -39,7 +67,7 @@ impl ResidentAppServer {
         &self,
         expected_generation: Option<u64>,
         forced_generation: Option<u64>,
-        override_config: Option<AppServerConfig>,
+        override_config: Option<PendingConfigSource>,
         observe: impl FnOnce(&AppServerClient),
         mut cleanup: F,
         before_install: BeforeInstall,
@@ -50,32 +78,37 @@ impl ResidentAppServer {
         BeforeInstall: FnOnce(&AppServerClient, &ResidentForwarders),
     {
         let _guard = self.restart_lock.lock().await;
-        let has_override = override_config.is_some();
-        if let Some(mut next_config) = override_config {
-            next_config.startup_deadline = None;
-            let replaced_pending = self
-                .config
-                .lock()
-                .expect("resident config lock")
-                .pending
-                .replace(next_config);
-            drop(replaced_pending);
+        let mut pending_guard = if let Some(source) = override_config {
+            let source = match source {
+                PendingConfigSource::Direct(mut config) => {
+                    config.startup_deadline = None;
+                    PendingConfigSource::Direct(config)
+                }
+                PendingConfigSource::Factory(factory) => PendingConfigSource::Factory(factory),
+            };
+            let id = self.config.lock().expect("resident config lock").stage(source);
             self.state.request_restart();
-        } else if let Some(outcome) = self.unneeded_restart(expected_generation, forced_generation)
-        {
-            return Ok(outcome);
-        }
+            Some(PendingConfigGuard::new(self, id))
+        } else {
+            if let Some(outcome) = self.unneeded_restart(expected_generation, forced_generation) {
+                return Ok(outcome);
+            }
+            None
+        };
         if !self.prepare_replacement_using(&mut cleanup).await? {
+            if let Some(guard) = pending_guard.as_mut() {
+                guard.disarm();
+            }
             return Ok(RestartOutcome::Deferred);
         }
         let old = match self.state.restart_candidate(expected_generation)? {
-            RestartCandidate::NotPending => {
-                if has_override {
-                    self.clear_pending_config();
+            RestartCandidate::NotPending => return Ok(RestartOutcome::Settled),
+            RestartCandidate::Busy => {
+                if let Some(guard) = pending_guard.as_mut() {
+                    guard.disarm();
                 }
-                return Ok(RestartOutcome::Settled);
+                return Ok(RestartOutcome::Deferred);
             }
-            RestartCandidate::Busy => return Ok(RestartOutcome::Deferred),
             RestartCandidate::Sealed(client) => client,
         };
         let new_generation = self.state.replacement_generation();
@@ -83,11 +116,16 @@ impl ResidentAppServer {
         let old_generation = self.state.generation();
         cleanup(old.clone()).await?;
         self.settle_exited_idle_owner(&old, old_generation)?;
-        let (launch_config, using_pending) = self.select_launch_config();
+        let (launch_config, pending_id) = self.resolve_launch_config().await?;
+        let mut active_pending_guard = match (pending_guard.take(), pending_id) {
+            (Some(guard), _) => Some(guard),
+            (None, Some(id)) => Some(PendingConfigGuard::new(self, id)),
+            (None, None) => None,
+        };
         let generation_rx = self.forwarder_generation.subscribe();
         let mut recorded_cleanup = None;
         let replacement_start =
-            AppServerClient::start_observed_fallible(launch_config, |client| {
+            AppServerClient::start_observed_fallible(launch_config.clone(), |client| {
                 self.state.record_replacement(client, new_generation)?;
                 recorded_cleanup = Some(ReplacementCleanup {
                     client: client.clone(),
@@ -106,16 +144,8 @@ impl ResidentAppServer {
             .await;
         let (replacement, forwarders) = match replacement_start {
             Ok(replacement) => replacement,
-            Err(error @ AppServerError::StartupCleanup { .. }) => {
-                if using_pending {
-                    self.clear_pending_config();
-                }
-                return Err(error);
-            }
+            Err(error @ AppServerError::StartupCleanup { .. }) => return Err(error),
             Err(primary) => {
-                if using_pending {
-                    self.clear_pending_config();
-                }
                 let Some(cleanup_debt) = recorded_cleanup else {
                     return Err(primary);
                 };
@@ -130,15 +160,20 @@ impl ResidentAppServer {
         };
         before_install(&replacement, &forwarders);
         let cleanup_debt = recorded_cleanup.expect("successful replacement was recorded");
-        self.install_replacement_client(
-            replacement,
-            forwarders,
-            cleanup_debt,
-            new_generation,
-            using_pending,
-            &mut cleanup,
-        )
-        .await
+        let outcome = self
+            .install_replacement_client(
+                replacement,
+                forwarders,
+                cleanup_debt,
+                new_generation,
+                pending_id.map(|id| (id, launch_config)),
+                &mut cleanup,
+            )
+            .await?;
+        if let Some(guard) = active_pending_guard.as_mut() {
+            guard.disarm();
+        }
+        Ok(outcome)
     }
 
     async fn install_replacement_client<F, Fut>(
@@ -147,7 +182,7 @@ impl ResidentAppServer {
         forwarders: ResidentForwarders,
         cleanup_debt: ReplacementCleanup,
         new_generation: u64,
-        using_pending: bool,
+        committed_pending: Option<(u64, AppServerConfig)>,
         cleanup: &mut F,
     ) -> Result<RestartOutcome, AppServerError>
     where
@@ -155,6 +190,7 @@ impl ResidentAppServer {
         Fut: Future<Output = Result<(), AppServerError>>,
     {
         let mut staged_forwarders = Some(forwarders);
+        let mut committed_slot = committed_pending;
         let mut replaced_config = None;
         let install = self
             .state
@@ -167,8 +203,9 @@ impl ResidentAppServer {
                     });
                 }
                 *forwarder_slot = staged_forwarders.take();
-                if using_pending {
-                    replaced_config = self.commit_pending_config();
+                if let Some((id, mut committed)) = committed_slot.take() {
+                    committed.startup_deadline = None;
+                    replaced_config = Some(self.commit_pending_config(id, committed));
                 }
                 self.forwarder_generation.send_replace(new_generation);
                 forwarder_slot
@@ -181,9 +218,6 @@ impl ResidentAppServer {
         match install {
             Ok(()) => Ok(RestartOutcome::Restarted),
             Err(primary) => {
-                if using_pending {
-                    self.clear_pending_config();
-                }
                 if let Some(forwarders) = staged_forwarders.take() {
                     forwarders.join().await;
                 }
@@ -204,29 +238,64 @@ impl ResidentAppServer {
         }
     }
 
-    fn select_launch_config(&self) -> (AppServerConfig, bool) {
-        let cfg = self.config.lock().expect("resident config lock");
-        match &cfg.pending {
-            Some(pending) => (pending.clone(), true),
-            None => (cfg.active.clone(), false),
+    async fn resolve_launch_config(
+        &self,
+    ) -> Result<(AppServerConfig, Option<u64>), AppServerError> {
+        enum Selected {
+            Active(AppServerConfig),
+            Direct(u64, AppServerConfig),
+            Factory(u64, ConfigFactory),
+        }
+        let selected = {
+            let cfg = self.config.lock().expect("resident config lock");
+            match &cfg.pending {
+                Some(pending) => match &pending.source {
+                    PendingConfigSource::Direct(config) => {
+                        Selected::Direct(pending.id, config.clone())
+                    }
+                    PendingConfigSource::Factory(factory) => {
+                        Selected::Factory(pending.id, std::sync::Arc::clone(factory))
+                    }
+                },
+                None => Selected::Active(cfg.active.clone()),
+            }
+        };
+        match selected {
+            Selected::Active(config) => Ok((config, None)),
+            Selected::Direct(id, config) => Ok((config, Some(id))),
+            Selected::Factory(id, factory) => {
+                let mut config = tokio::task::spawn_blocking(move || factory())
+                    .await
+                    .map_err(|error| {
+                        self.clear_pending_config_id(id);
+                        AppServerError::StartupHeld(format!("config reload join failed: {error}"))
+                    })?
+                    .inspect_err(|_| self.clear_pending_config_id(id))?;
+                config.startup_deadline = None;
+                Ok((config, Some(id)))
+            }
         }
     }
 
-    fn commit_pending_config(&self) -> Option<AppServerConfig> {
+    fn commit_pending_config(
+        &self,
+        expected_id: u64,
+        committed: AppServerConfig,
+    ) -> AppServerConfig {
         let mut cfg = self.config.lock().expect("resident config lock");
-        cfg.pending
-            .take()
-            .map(|committed| std::mem::replace(&mut cfg.active, committed))
+        if cfg.pending.as_ref().is_some_and(|p| p.id == expected_id) {
+            let dropped = cfg.pending.take();
+            drop(dropped);
+        }
+        std::mem::replace(&mut cfg.active, committed)
     }
 
-    fn clear_pending_config(&self) {
-        let dropped = self
-            .config
-            .lock()
-            .expect("resident config lock")
-            .pending
-            .take();
-        drop(dropped);
+    fn clear_pending_config_id(&self, expected_id: u64) {
+        let mut cfg = self.config.lock().expect("resident config lock");
+        if cfg.pending.as_ref().is_some_and(|p| p.id == expected_id) {
+            let dropped = cfg.pending.take();
+            drop(dropped);
+        }
     }
 
     fn unneeded_restart(
@@ -317,9 +386,51 @@ impl ResidentAppServer {
             .restart_if_quiescent_using(
                 None,
                 None,
-                Some(config),
+                Some(PendingConfigSource::Direct(config)),
                 |_| {},
                 |client| async move { client.close().await },
+                |_, _| {},
+            )
+            .await?;
+        Ok(outcome == RestartOutcome::Restarted)
+    }
+
+    pub async fn force_restart_with_factory_if_quiescent(
+        &self,
+        factory: std::sync::Arc<
+            dyn Fn() -> Result<AppServerConfig, AppServerError> + Send + Sync,
+        >,
+    ) -> Result<bool, AppServerError> {
+        let outcome = self
+            .restart_if_quiescent_using(
+                None,
+                None,
+                Some(PendingConfigSource::Factory(factory)),
+                |_| {},
+                |client| async move { client.close().await },
+                |_, _| {},
+            )
+            .await?;
+        Ok(outcome == RestartOutcome::Restarted)
+    }
+
+    #[cfg(test)]
+    pub(in crate::manager) async fn force_restart_with_config_cleanup<F, Fut>(
+        &self,
+        config: AppServerConfig,
+        cleanup: F,
+    ) -> Result<bool, AppServerError>
+    where
+        F: FnMut(AppServerClient) -> Fut,
+        Fut: Future<Output = Result<(), AppServerError>>,
+    {
+        let outcome = self
+            .restart_if_quiescent_using(
+                None,
+                None,
+                Some(PendingConfigSource::Direct(config)),
+                |_| {},
+                cleanup,
                 |_, _| {},
             )
             .await?;

@@ -64,11 +64,9 @@ pub struct ActionExecutor<B: TurnBackend> {
     prompt_preprocessor: Option<Arc<dyn PromptPreprocessor>>,
     mirror_sync: std::sync::OnceLock<crate::mirror_sync::MirrorSynchronizer>,
     codex_reload: Option<Arc<CodexReloadContext>>,
-    autocomplete: Option<Arc<std::sync::RwLock<Arc<crate::discord_dispatch::AutocompleteCatalog>>>>,
+    autocomplete: Option<crate::discord_dispatch::SharedAutocompleteCatalog>,
     #[cfg(windows)]
-    codex_selections: std::sync::Mutex<Vec<crate::runtime_paths::selection::CodexSelection>>,
-    #[cfg(windows)]
-    runtime_paths_snapshots: std::sync::Mutex<Vec<crate::runtime_paths::RuntimePaths>>,
+    codex_selection_state: Arc<std::sync::Mutex<service_actions::CodexSelectionState>>,
     #[cfg(test)]
     recovery_root: Option<PathBuf>,
 }
@@ -108,9 +106,9 @@ impl<B: TurnBackend> ActionExecutor<B> {
             codex_reload: None,
             autocomplete: None,
             #[cfg(windows)]
-            codex_selections: std::sync::Mutex::new(Vec::new()),
-            #[cfg(windows)]
-            runtime_paths_snapshots: std::sync::Mutex::new(Vec::new()),
+            codex_selection_state: Arc::new(std::sync::Mutex::new(
+                service_actions::CodexSelectionState::default(),
+            )),
             #[cfg(test)]
             recovery_root: None,
         }
@@ -131,9 +129,7 @@ impl<B: TurnBackend> ActionExecutor<B> {
     #[must_use]
     pub fn with_autocomplete(
         mut self,
-        autocomplete: Option<
-            Arc<std::sync::RwLock<Arc<crate::discord_dispatch::AutocompleteCatalog>>>,
-        >,
+        autocomplete: Option<crate::discord_dispatch::SharedAutocompleteCatalog>,
     ) -> Self {
         self.autocomplete = autocomplete;
         self
@@ -145,11 +141,8 @@ impl<B: TurnBackend> ActionExecutor<B> {
         self,
         selection: Option<crate::runtime_paths::selection::CodexSelection>,
     ) -> Self {
-        if let Some(selection) = selection
-            && let Ok(mut guard) = self.codex_selections.lock()
-        {
-            guard.clear();
-            guard.push(selection);
+        if let Ok(mut guard) = self.codex_selection_state.lock() {
+            guard.active_selection = selection;
         }
         self
     }
@@ -157,9 +150,8 @@ impl<B: TurnBackend> ActionExecutor<B> {
     #[cfg(windows)]
     #[must_use]
     pub fn with_runtime_paths_snapshot(self, paths: crate::runtime_paths::RuntimePaths) -> Self {
-        if let Ok(mut guard) = self.runtime_paths_snapshots.lock() {
-            guard.clear();
-            guard.push(paths);
+        if let Ok(mut guard) = self.codex_selection_state.lock() {
+            guard.active_paths = Some(paths);
         }
         self
     }

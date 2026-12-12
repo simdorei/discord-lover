@@ -1,6 +1,26 @@
 use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
 
 use twilight_model::application::command::{CommandOptionChoice, CommandOptionChoiceValue};
+
+#[derive(Clone, Debug, Default)]
+pub struct CachedAutocomplete {
+    pub generation: u64,
+    pub catalog: Arc<AutocompleteCatalog>,
+}
+
+pub type SharedAutocompleteCatalog = Arc<RwLock<CachedAutocomplete>>;
+
+#[must_use]
+pub fn shared_autocomplete_catalog(
+    generation: u64,
+    catalog: AutocompleteCatalog,
+) -> SharedAutocompleteCatalog {
+    Arc::new(RwLock::new(CachedAutocomplete {
+        generation,
+        catalog: Arc::new(catalog),
+    }))
+}
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AutocompleteCatalog {

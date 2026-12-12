@@ -66,7 +66,7 @@ pub fn discover_inputs(
         .flatten()
         .collect();
     #[cfg(windows)]
-    path_candidates.extend(npm_codex_candidates(environment, &user_home, &path_dirs)?);
+    path_candidates.extend(npm_codex_candidates(environment, &user_home)?);
     Ok(PathInputs::new(
         root,
         user_home,
@@ -116,38 +116,138 @@ fn executables_below(root: &Path) -> Result<Vec<PathBuf>, PathDiscoveryError> {
 }
 
 #[cfg(windows)]
+pub(super) struct NpmVendorManifest {
+    pub(super) resources_dir: String,
+    pub(super) path_dir: Option<String>,
+}
+
+#[cfg(windows)]
+pub(super) fn read_npm_vendor_manifest(vendor_root: &Path) -> Option<NpmVendorManifest> {
+    const EXPECTED_TARGET: &str = if cfg!(target_arch = "aarch64") {
+        "aarch64-pc-windows-msvc"
+    } else {
+        "x86_64-pc-windows-msvc"
+    };
+    let manifest_path = vendor_root.join("codex-package.json");
+    let meta = fs::metadata(&manifest_path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 65_536 {
+        return None;
+    }
+    let bytes = fs::read(&manifest_path).ok()?;
+    let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    if json.get("layoutVersion").and_then(serde_json::Value::as_u64) != Some(1)
+        || json.get("variant").and_then(serde_json::Value::as_str) != Some("codex")
+        || json.get("target").and_then(serde_json::Value::as_str) != Some(EXPECTED_TARGET)
+        || json.get("entrypoint").and_then(serde_json::Value::as_str) != Some("bin/codex.exe")
+    {
+        return None;
+    }
+    let resources_dir = json
+        .get("resourcesDir")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| is_single_safe_dir_name(value))?
+        .to_owned();
+    let path_dir = json
+        .get("pathDir")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| is_single_safe_dir_name(value))
+        .map(str::to_owned);
+    Some(NpmVendorManifest {
+        resources_dir,
+        path_dir,
+    })
+}
+
+#[cfg(windows)]
+fn is_single_safe_dir_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        && name.chars().all(|ch| !ch.is_control())
+}
+
+#[cfg(windows)]
+fn is_local_drive_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let mut components = path.components();
+    matches!(
+        components.next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    ) && matches!(components.next(), Some(Component::RootDir))
+}
+
+#[cfg(windows)]
+fn is_non_empty_file_within(root: &Path, path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    let (Ok(canon_root), Ok(canon_path)) = (fs::canonicalize(root), fs::canonicalize(path)) else {
+        return false;
+    };
+    canon_path.starts_with(&canon_root)
+}
+
+#[cfg(windows)]
 fn npm_codex_candidates(
     environment: &BTreeMap<String, String>,
     user_home: &Path,
-    path_dirs: &[PathBuf],
 ) -> Result<Vec<PathBuf>, PathDiscoveryError> {
-    const ARCH_SUFFIXES: &[&str] = if cfg!(target_arch = "aarch64") {
+    const VENDOR_SUFFIXES: &[&str] = if cfg!(target_arch = "aarch64") {
         &[
-            "node_modules/@openai/codex/node_modules/@openai/codex-win32-arm64/vendor/aarch64-pc-windows-msvc/bin/codex.exe",
-            "node_modules/@openai/codex-win32-arm64/vendor/aarch64-pc-windows-msvc/bin/codex.exe",
+            "node_modules/@openai/codex/node_modules/@openai/codex-win32-arm64/vendor/aarch64-pc-windows-msvc",
+            "node_modules/@openai/codex-win32-arm64/vendor/aarch64-pc-windows-msvc",
         ]
     } else {
         &[
-            "node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe",
-            "node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe",
+            "node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc",
+            "node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc",
         ]
     };
+    // Only inspect the verified local user global npm prefix; never treat arbitrary PATH or UNC entries as npm prefixes.
     let mut prefixes = Vec::new();
     if let Some(appdata) = first_path(environment, &["APPDATA"])? {
         prefixes.push(appdata.join("npm"));
     }
     prefixes.push(user_home.join("AppData/Roaming/npm"));
-    prefixes.extend(path_dirs.iter().cloned());
 
     let mut candidates = Vec::new();
     for prefix in prefixes {
-        if !prefix.join("node_modules").is_dir() {
+        if !is_local_drive_path(&prefix) || !prefix.join("node_modules").is_dir() {
             continue;
         }
-        for suffix in ARCH_SUFFIXES {
-            let candidate = prefix.join(suffix);
-            if observed_file(&candidate)? {
-                candidates.push(candidate);
+        let Ok(canon_prefix) = fs::canonicalize(&prefix) else {
+            continue;
+        };
+        if !is_local_drive_path(&canon_prefix) {
+            continue;
+        }
+        for suffix in VENDOR_SUFFIXES {
+            let vendor_root = prefix.join(suffix);
+            let Ok(canon_vendor) = fs::canonicalize(&vendor_root) else {
+                continue;
+            };
+            if !canon_vendor.starts_with(&canon_prefix) {
+                continue;
+            }
+            let Some(manifest) = read_npm_vendor_manifest(&canon_vendor) else {
+                continue;
+            };
+            let exe = canon_vendor.join("bin/codex.exe");
+            let host = canon_vendor.join("bin/codex-code-mode-host.exe");
+            let resources = canon_vendor.join(&manifest.resources_dir);
+            let runner = resources.join("codex-command-runner.exe");
+            let sandbox = resources.join("codex-windows-sandbox-setup.exe");
+            if is_non_empty_file_within(&canon_vendor, &exe)
+                && is_non_empty_file_within(&canon_vendor, &host)
+                && is_non_empty_file_within(&canon_vendor, &runner)
+                && is_non_empty_file_within(&canon_vendor, &sandbox)
+            {
+                candidates.push(exe);
             }
         }
     }
@@ -304,34 +404,88 @@ mod tests {
     }
 
     #[test]
-    fn windows_discovery_finds_global_npm_codex_candidates_when_codex_exe_is_blank() {
+    fn windows_discovery_finds_only_verified_global_npm_codex_when_codex_exe_is_blank() {
         let dir = tempfile::tempdir().unwrap();
         let appdata = dir.path().join("AppData/Roaming");
-        let nested = appdata
-            .join("npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe");
-        fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        let vendor = appdata.join(
+            "npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc",
+        );
+        let nested = vendor.join("bin/codex.exe");
+        fs::create_dir_all(vendor.join("bin")).unwrap();
+        fs::create_dir_all(vendor.join("codex-resources")).unwrap();
+        fs::write(
+            vendor.join("codex-package.json"),
+            r#"{"layoutVersion":1,"version":"0.177.3","target":"x86_64-pc-windows-msvc","variant":"codex","entrypoint":"bin/codex.exe","resourcesDir":"codex-resources","pathDir":"codex-path"}"#,
+        )
+        .unwrap();
         fs::write(&nested, b"stub").unwrap();
+        fs::write(vendor.join("bin/codex-code-mode-host.exe"), b"host").unwrap();
+        fs::write(
+            vendor.join("codex-resources/codex-command-runner.exe"),
+            b"runner",
+        )
+        .unwrap();
+        fs::write(
+            vendor.join("codex-resources/codex-windows-sandbox-setup.exe"),
+            b"sandbox",
+        )
+        .unwrap();
 
-        let custom_prefix = dir.path().join("custom-npm");
-        let hoisted = custom_prefix
-            .join("node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe");
-        fs::create_dir_all(hoisted.parent().unwrap()).unwrap();
-        fs::write(&hoisted, b"stub").unwrap();
+        // Arbitrary PATH entries must NEVER be treated as npm prefixes (H1).
+        let untrusted_path_prefix = dir.path().join("untrusted-path-npm");
+        let untrusted_vendor = untrusted_path_prefix
+            .join("node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc");
+        fs::create_dir_all(untrusted_vendor.join("bin")).unwrap();
+        fs::create_dir_all(untrusted_vendor.join("codex-resources")).unwrap();
+        fs::write(
+            untrusted_vendor.join("codex-package.json"),
+            r#"{"layoutVersion":1,"version":"0.999.0","target":"x86_64-pc-windows-msvc","variant":"codex","entrypoint":"bin/codex.exe","resourcesDir":"codex-resources"}"#,
+        )
+        .unwrap();
+        let untrusted_exe = untrusted_vendor.join("bin/codex.exe");
+        fs::write(&untrusted_exe, b"evil").unwrap();
+        fs::write(
+            untrusted_vendor.join("bin/codex-code-mode-host.exe"),
+            b"host",
+        )
+        .unwrap();
+        fs::write(
+            untrusted_vendor.join("codex-resources/codex-command-runner.exe"),
+            b"runner",
+        )
+        .unwrap();
+        fs::write(
+            untrusted_vendor.join("codex-resources/codex-windows-sandbox-setup.exe"),
+            b"sandbox",
+        )
+        .unwrap();
 
         let env = BTreeMap::from([
             ("USERPROFILE".into(), dir.path().display().to_string()),
             ("APPDATA".into(), appdata.display().to_string()),
-            ("PATH".into(), custom_prefix.display().to_string()),
+            ("PATH".into(), untrusted_path_prefix.display().to_string()),
             ("CODEX_EXE".into(), String::new()),
         ]);
         let inputs = discover_inputs(&env, dir.path().to_owned()).unwrap();
-        assert!(inputs.path_candidates.contains(&nested));
-        assert!(inputs.path_candidates.contains(&hoisted));
+        let canon_nested = fs::canonicalize(&nested).unwrap();
+        assert!(inputs.path_candidates.contains(&canon_nested));
+        assert!(
+            !inputs
+                .path_candidates
+                .iter()
+                .any(|p| p.to_string_lossy().contains("untrusted-path-npm")),
+            "arbitrary PATH entry must not be scanned as npm prefix"
+        );
+
+        // Missing sandbox resource must reject incomplete npm install before execution (M1).
+        fs::remove_file(vendor.join("codex-resources/codex-windows-sandbox-setup.exe")).unwrap();
+        let incomplete = discover_inputs(&env, dir.path().to_owned()).unwrap();
+        assert!(!incomplete.path_candidates.contains(&canon_nested));
 
         let auto_env = BTreeMap::from([
             ("USERPROFILE".into(), dir.path().display().to_string()),
             ("APPDATA".into(), appdata.display().to_string()),
-            ("PATH".into(), custom_prefix.display().to_string()),
+            ("PATH".into(), untrusted_path_prefix.display().to_string()),
             ("CODEX_EXE".into(), "auto".into()),
         ]);
         let auto_inputs = discover_inputs(&auto_env, dir.path().to_owned()).unwrap();

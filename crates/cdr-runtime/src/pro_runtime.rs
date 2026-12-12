@@ -26,7 +26,8 @@ use tokio::sync::Mutex;
 use crate::prompt_preprocessor::{BoxPromptFuture, PromptPreprocessError, PromptPreprocessor};
 use capture::{CapturedPlugins, capture_plugins};
 use diagnostics::{
-    connection_failure, external_connection_failure, not_configured, public_error, restart_failure,
+    connection_failure, external_connection_failure, not_configured, public_error,
+    resident_generation_changed, restart_failure,
 };
 
 struct ResidentPluginBaseline {
@@ -367,27 +368,36 @@ impl ProPromptRuntime {
     }
 
     async fn preflight_once(&self) -> Result<(), ProError> {
-        let server_exe = self.server.current_executable();
-        let codex_exe = if server_exe == self.initial_server_exe {
-            self.codex_exe.clone()
-        } else {
-            server_exe
-        };
-        let current = capture_plugins(&codex_exe)
-            .await
-            .map_err(ProError::Preflight)?;
         let expected = expected_remote_plugin_version(&self.manifest)?;
-        let lifecycle = self.server.lifecycle_snapshot().await;
-        let resident = self
-            .resident_snapshot(lifecycle.generation, lifecycle.healthy, &current)
-            .await;
-        verify_runtime(
-            &current.inventory,
-            &expected,
-            &resident,
-            &current.fingerprint,
-        )?;
-        Ok(())
+        for attempt in 0..2 {
+            let (gen_before, server_exe) = self.server.executable_snapshot();
+            let codex_exe = if server_exe == self.initial_server_exe {
+                self.codex_exe.clone()
+            } else {
+                server_exe
+            };
+            let current = capture_plugins(&codex_exe)
+                .await
+                .map_err(ProError::Preflight)?;
+            let lifecycle = self.server.lifecycle_snapshot().await;
+            if lifecycle.generation != gen_before {
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(resident_generation_changed());
+            }
+            let resident = self
+                .resident_snapshot(lifecycle.generation, lifecycle.healthy, &current)
+                .await;
+            verify_runtime(
+                &current.inventory,
+                &expected,
+                &resident,
+                &current.fingerprint,
+            )?;
+            return Ok(());
+        }
+        unreachable!("preflight loop always returns within two attempts")
     }
 
     async fn resident_snapshot(

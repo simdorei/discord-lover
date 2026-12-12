@@ -172,6 +172,7 @@ pub fn discover_using(
     let keys = [
         "USERPROFILE",
         "HOME",
+        "APPDATA",
         "LOCALAPPDATA",
         "PATH",
         "CODEX_EXE",
@@ -307,12 +308,12 @@ pub fn run(path: &Path) -> Result<String, String> {
         || configured.eq_ignore_ascii_case("auto")
         || super::selection::expired_official_store_pin(configured, &inputs)
     {
-        inputs
-            .local_app_candidates
-            .extend(store_packages(deadline)?);
+        let eligible_store = store_packages(deadline)?;
+        filter_ineligible_store_candidates(&mut inputs, &eligible_store);
+        inputs.local_app_candidates.extend(eligible_store);
         store_queried = true;
     }
-    let paths = match RuntimePaths::resolve_before(&request.environment, &inputs, deadline) {
+    let mut paths = match RuntimePaths::resolve_before(&request.environment, &inputs, deadline) {
         Ok(paths) => paths,
         Err(
             super::RuntimePathError::ExecutableNotFound
@@ -320,14 +321,22 @@ pub fn run(path: &Path) -> Result<String, String> {
         ) if !store_queried
             && super::selection::is_configured_official_store_pin(configured, &inputs) =>
         {
-            inputs
-                .local_app_candidates
-                .extend(store_packages(deadline)?);
+            let eligible_store = store_packages(deadline)?;
+            filter_ineligible_store_candidates(&mut inputs, &eligible_store);
+            inputs.local_app_candidates.extend(eligible_store);
             RuntimePaths::resolve_before(&request.environment, &inputs, deadline)
                 .map_err(|e| e.to_string())?
         }
         Err(error) => return Err(error.to_string()),
     };
+    if let Some(selection) = paths.codex_selection.as_ref()
+        && super::selection::is_npm_vendor_codex(&selection.path)
+    {
+        let staged = super::artifact::stage_npm_vendor_bundle(selection, &paths.root, deadline)
+            .map_err(|e| e.to_string())?;
+        paths.codex_exe.clone_from(&staged.path);
+        paths.codex_selection = Some(staged);
+    }
     serde_json::to_string(&paths).map_err(|e| e.to_string())
 }
 
@@ -417,6 +426,10 @@ fn appx_status_bits(status: &AppxStatus) -> Option<u32> {
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "Store Appx package parsing validates package identity, signature mode, and canonical root containment in one pass"
+)]
 fn parse_store_packages(stdout: &[u8]) -> Result<Vec<PathBuf>, String> {
     const HOLD_BITS: u32 = APPX_LICENSE_ISSUE | APPX_MODIFIED | APPX_TAMPERED;
     const INELIGIBLE_BITS: u32 = APPX_DISABLED
@@ -481,10 +494,25 @@ fn parse_store_packages(stdout: &[u8]) -> Result<Vec<PathBuf>, String> {
         let exe = root.join(r"app\resources\codex.exe");
         match std::fs::metadata(&exe) {
             Ok(meta) if meta.is_file() => {
-                let (Ok(canon_root), Ok(canon_exe)) =
-                    (std::fs::canonicalize(&root), std::fs::canonicalize(&exe))
-                else {
-                    continue;
+                let canon_root = match std::fs::canonicalize(&root) {
+                    Ok(path) => path,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        return Err(format!(
+                            "cannot canonicalize Store package root {}: {err}",
+                            root.display()
+                        ));
+                    }
+                };
+                let canon_exe = match std::fs::canonicalize(&exe) {
+                    Ok(path) => path,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        return Err(format!(
+                            "cannot canonicalize Store executable {}: {err}",
+                            exe.display()
+                        ));
+                    }
                 };
                 if !canon_exe.starts_with(&canon_root) {
                     return Err(format!(
@@ -504,6 +532,32 @@ fn parse_store_packages(stdout: &[u8]) -> Result<Vec<PathBuf>, String> {
         }
     }
     Ok(paths)
+}
+
+fn filter_ineligible_store_candidates(
+    inputs: &mut super::PathInputs,
+    eligible_store: &[PathBuf],
+) {
+    let eligible: std::collections::HashSet<String> = eligible_store
+        .iter()
+        .map(|path| {
+            let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            super::helpers::normalized_slash_lower(&resolved)
+        })
+        .collect();
+    let keep = |candidate: &PathBuf| {
+        let resolved = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.clone());
+        let norm = super::helpers::normalized_slash_lower(&resolved);
+        if !super::helpers::is_windowsapps_execution_alias(candidate)
+            && norm.contains("/windowsapps/openai.codex_")
+        {
+            eligible.contains(&norm)
+        } else {
+            true
+        }
+    };
+    inputs.path_candidates.retain(keep);
+    inputs.local_app_candidates.retain(keep);
 }
 
 fn store_packages(deadline: Instant) -> Result<Vec<PathBuf>, String> {

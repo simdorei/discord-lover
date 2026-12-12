@@ -13,7 +13,7 @@ use cdr_store::{
 use futures_util::FutureExt;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
@@ -25,22 +25,27 @@ use tokio::{
     time::{Instant, MissedTickBehavior},
 };
 use twilight_http::{Client, error::ErrorType};
-use twilight_model::id::Id;
+use twilight_model::{channel::message::AllowedMentions, id::Id};
 
 const CODEX_FOOTER: &str = "\n(중단: !stop)";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
+const SHUTDOWN_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
 const OPEN_DELAY: Duration = Duration::from_millis(1500);
 const EDIT_INTERVAL: Duration = Duration::from_millis(1500);
 const TICK_INTERVAL: Duration = Duration::from_secs(7);
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
 const PENDING_RETRY_TTL: Duration = Duration::from_millis(250);
+const STARTING_CONFIRM_RETRY: Duration = Duration::from_millis(250);
 const STALE_RECONCILE_AGE: Duration = Duration::from_mins(1);
 const MAX_TRACKED_TURNS: usize = 64;
 const MAX_IGNORED_TURNS: usize = 128;
+const MAX_CLEANUP_QUEUE: usize = 128;
+const MAX_CLEANUP_ATTEMPTS: u8 = 3;
+const CLEANUP_RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_CREATE_FAILURES: u8 = 3;
 const MAX_EDIT_FAILURES: u8 = 5;
 const MAX_BURST_DRAIN: usize = 64;
-const MAX_RESTART_CLEANUP_EDITS: usize = 8;
+const MAX_CLEANUP_PER_BATCH: usize = 8;
 
 type CreateFuture<'a> = Pin<Box<dyn Future<Output = Option<u64>> + Send + 'a>>;
 type EditFuture<'a> = Pin<Box<dyn Future<Output = EditOutcome> + Send + 'a>>;
@@ -113,11 +118,13 @@ impl ProgressTransport for DiscordProgressTransport {
     fn create<'a>(&'a self, channel: u64, text: &'a str) -> CreateFuture<'a> {
         Box::pin(async move {
             let channel = Id::new_checked(channel)?;
+            let no_mentions = AllowedMentions::default();
             match tokio::time::timeout(HTTP_TIMEOUT, async {
                 let response = self
                     .0
                     .create_message(channel)
                     .content(text)
+                    .allowed_mentions(Some(&no_mentions))
                     .await
                     .map_err(|e| e.to_string())?;
                 response.model().await.map_err(|e| e.to_string())
@@ -144,7 +151,12 @@ impl ProgressTransport for DiscordProgressTransport {
             else {
                 return EditOutcome::Permanent;
             };
-            let request = self.0.update_message(channel, message).content(Some(text));
+            let no_mentions = AllowedMentions::default();
+            let request = self
+                .0
+                .update_message(channel, message)
+                .content(Some(text))
+                .allowed_mentions(Some(&no_mentions));
             match tokio::time::timeout(HTTP_TIMEOUT, request).await {
                 Ok(Ok(_)) => EditOutcome::Ok,
                 Ok(Err(error)) => {
@@ -176,7 +188,8 @@ struct TurnKey {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TurnLookup {
-    Discord(u64),
+    ConfirmedDiscord(u64),
+    TentativeStarting(u64),
     PendingThreadActivity,
     Unmapped,
     Error,
@@ -184,6 +197,8 @@ enum TurnLookup {
 
 struct TrackedTurn {
     channel: u64,
+    generation: u64,
+    confirmed: bool,
     card: Card,
     message_id: Option<u64>,
     last_rendered: String,
@@ -196,10 +211,26 @@ struct TrackedTurn {
     edit_disabled: bool,
 }
 
+struct CleanupItem {
+    channel: u64,
+    message_id: u64,
+    text: String,
+    attempts: u8,
+    next_attempt: Instant,
+}
+
 impl TrackedTurn {
-    fn new(channel: u64, now: Instant, open_delay: Duration) -> Self {
+    fn new(
+        channel: u64,
+        generation: u64,
+        confirmed: bool,
+        now: Instant,
+        open_delay: Duration,
+    ) -> Self {
         Self {
             channel,
+            generation,
+            confirmed,
             card: new_codex_card(),
             message_id: None,
             last_rendered: String::new(),
@@ -221,9 +252,14 @@ impl TrackedTurn {
             if self.create_failures >= MAX_CREATE_FAILURES {
                 return None;
             }
+            let retry_interval = if self.confirmed {
+                tick_interval
+            } else {
+                STARTING_CONFIRM_RETRY
+            };
             return Some(
                 self.last_flush
-                    .map_or(self.open_at, |last| last + tick_interval),
+                    .map_or(self.open_at, |last| last + retry_interval),
             );
         }
         if !self.dirty {
@@ -260,6 +296,75 @@ fn path_basename(raw: &str) -> Option<String> {
         .next()
         .filter(|segment| !segment.is_empty())
         .map(str::to_owned)
+}
+
+fn redact_sensitive_text(raw: &str) -> String {
+    let mut out = Vec::new();
+    let mut redact_next = false;
+    for token in raw.split_whitespace() {
+        if redact_next {
+            out.push("[REDACTED]".to_owned());
+            redact_next = false;
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "bearer"
+                | "--token"
+                | "--api-key"
+                | "--apikey"
+                | "--password"
+                | "--passwd"
+                | "--secret"
+                | "--auth"
+                | "-p"
+        ) {
+            out.push(token.to_owned());
+            redact_next = true;
+            continue;
+        }
+        if let Some((key, val)) = token.split_once('=') {
+            let key_lower = key.trim_start_matches('-').to_ascii_lowercase();
+            if !val.is_empty()
+                && (key_lower.contains("token")
+                    || key_lower.contains("secret")
+                    || key_lower.contains("password")
+                    || key_lower.contains("passwd")
+                    || key_lower.contains("apikey")
+                    || key_lower.contains("api_key")
+                    || key_lower.contains("api-key")
+                    || key_lower == "auth"
+                    || key_lower == "authorization")
+            {
+                out.push(format!("{key}=[REDACTED]"));
+                continue;
+            }
+        }
+        if let Some(scheme_pos) = token.find("://")
+            && let Some(at_rel) = token[scheme_pos + 3..].find('@')
+        {
+            let rest = &token[scheme_pos + 3 + at_rel + 1..];
+            out.push(format!("{}://[REDACTED]@{rest}", &token[..scheme_pos]));
+            continue;
+        }
+        let cleaned = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';'));
+        if (cleaned.starts_with("sk-") && cleaned.len() >= 16)
+            || (cleaned.starts_with("ghp_") && cleaned.len() >= 16)
+            || (cleaned.starts_with("github_pat_") && cleaned.len() >= 16)
+            || (cleaned.starts_with("AIza") && cleaned.len() >= 20)
+            || (cleaned.starts_with("xox") && cleaned.len() >= 16)
+        {
+            out.push("[REDACTED]".to_owned());
+            continue;
+        }
+        out.push(token.to_owned());
+    }
+    out.join(" ")
+}
+
+fn opt_redacted_str(value: &Value, key: &str) -> Option<String> {
+    opt_str(value, key).map(|raw| redact_sensitive_text(&raw))
 }
 
 fn file_change_summary(item: &Value) -> Option<String> {
@@ -341,7 +446,7 @@ fn apply_codex_notification(card: &mut Card, method: &str, params: &Value) -> bo
             let (name, title, extra_failed) = match item_type {
                 "commandExecution" => (
                     "shell".to_owned(),
-                    opt_str(item, "command"),
+                    opt_redacted_str(item, "command"),
                     item.get("exitCode")
                         .and_then(Value::as_i64)
                         .is_some_and(|code| code != 0),
@@ -362,7 +467,7 @@ fn apply_codex_notification(card: &mut Card, method: &str, params: &Value) -> bo
                     opt_str(item, "model"),
                     false,
                 ),
-                "webSearch" => ("web_search".to_owned(), opt_str(item, "query"), false),
+                "webSearch" => ("web_search".to_owned(), opt_redacted_str(item, "query"), false),
                 "imageView" => (
                     "image_view".to_owned(),
                     opt_str(item, "path").and_then(|path| path_basename(&path)),
@@ -372,7 +477,7 @@ fn apply_codex_notification(card: &mut Card, method: &str, params: &Value) -> bo
                     "image_gen".to_owned(),
                     opt_str(item, "savedPath")
                         .and_then(|path| path_basename(&path))
-                        .or_else(|| opt_str(item, "revisedPrompt")),
+                        .or_else(|| opt_redacted_str(item, "revisedPrompt")),
                     item.get("failure").is_some_and(|err| !err.is_null()),
                 ),
                 "sleep" => ("sleep".to_owned(), None, false),
@@ -403,15 +508,16 @@ fn generation_matches(job: &StoredQueueJob, generation: u64) -> bool {
         == expected
 }
 
-fn resolve_channel(
+fn resolve_channel_match(
     jobs: &[StoredQueueJob],
     thread_id: &str,
     turn_id: &str,
     generation: u64,
-) -> Option<u64> {
+) -> Option<(u64, bool)> {
     let channel_for =
         |job: &StoredQueueJob| u64::try_from(job.channel_id).ok().filter(|&id| id != 0);
-    jobs.iter()
+    if let Some(channel) = jobs
+        .iter()
         .find(|job| {
             job.target_thread_id == thread_id
                 && job.state == QueueJobState::Running
@@ -419,18 +525,32 @@ fn resolve_channel(
                 && job.turn_id.as_deref() == Some(turn_id)
                 && generation_matches(job, generation)
         })
-        .or_else(|| {
-            jobs.iter().find(|job| {
-                job.target_thread_id == thread_id
-                    && job.state == QueueJobState::Starting
-                    && !job.goal_waiting
-                    && job.turn_id.is_none()
-                    && job.last_error.is_empty()
-                    && !job.baseline_turn_ids.iter().any(|id| id == turn_id)
-                    && generation_matches(job, generation)
-            })
+        .and_then(channel_for)
+    {
+        return Some((channel, true));
+    }
+    jobs.iter()
+        .find(|job| {
+            job.target_thread_id == thread_id
+                && job.state == QueueJobState::Starting
+                && !job.goal_waiting
+                && job.turn_id.is_none()
+                && job.last_error.is_empty()
+                && !job.baseline_turn_ids.iter().any(|id| id == turn_id)
+                && generation_matches(job, generation)
         })
         .and_then(channel_for)
+        .map(|channel| (channel, false))
+}
+
+#[cfg(test)]
+fn resolve_channel(
+    jobs: &[StoredQueueJob],
+    thread_id: &str,
+    turn_id: &str,
+    generation: u64,
+) -> Option<u64> {
+    resolve_channel_match(jobs, thread_id, turn_id, generation).map(|(channel, _)| channel)
 }
 
 fn classify_lookup(
@@ -443,8 +563,10 @@ fn classify_lookup(
     if target_held {
         return TurnLookup::Unmapped;
     }
-    if let Some(channel) = resolve_channel(jobs, thread_id, turn_id, generation) {
-        return TurnLookup::Discord(channel);
+    match resolve_channel_match(jobs, thread_id, turn_id, generation) {
+        Some((channel, true)) => return TurnLookup::ConfirmedDiscord(channel),
+        Some((channel, false)) => return TurnLookup::TentativeStarting(channel),
+        None => {}
     }
     if jobs.iter().any(|job| {
         job.target_thread_id == thread_id
@@ -566,6 +688,7 @@ struct WorkerState {
     reconcile_needed: bool,
     turns: HashMap<TurnKey, TrackedTurn>,
     ignored: HashMap<TurnKey, Instant>,
+    cleanup_queue: VecDeque<CleanupItem>,
 }
 
 impl WorkerState {
@@ -585,14 +708,105 @@ impl WorkerState {
             reconcile_needed: false,
             turns: HashMap::new(),
             ignored: HashMap::new(),
+            cleanup_queue: VecDeque::new(),
         }
     }
 
     fn next_flush_deadline(&self) -> Option<Instant> {
-        self.turns
+        let turn_due = self
+            .turns
             .values()
             .filter_map(|turn| turn.next_flush(self.edit_interval, self.tick_interval))
-            .min()
+            .min();
+        let cleanup_due = self.cleanup_queue.iter().map(|item| item.next_attempt).min();
+        match (turn_due, cleanup_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn enqueue_cleanup(&mut self, channel: u64, message_id: u64, text: String) {
+        if self
+            .cleanup_queue
+            .iter()
+            .any(|item| item.channel == channel && item.message_id == message_id)
+        {
+            return;
+        }
+        while self.cleanup_queue.len() >= MAX_CLEANUP_QUEUE {
+            self.cleanup_queue.pop_front();
+        }
+        self.cleanup_queue.push_back(CleanupItem {
+            channel,
+            message_id,
+            text,
+            attempts: 0,
+            next_attempt: Instant::now(),
+        });
+    }
+
+    async fn drain_cleanup_batch(
+        &mut self,
+        transport: &dyn ProgressTransport,
+        shutdown: &mut watch::Receiver<bool>,
+        limit: usize,
+    ) {
+        let now = Instant::now();
+        let mut processed = 0;
+        let queue_len = self.cleanup_queue.len();
+        for _ in 0..queue_len {
+            if processed >= limit || *shutdown.borrow() {
+                break;
+            }
+            let Some(mut item) = self.cleanup_queue.pop_front() else {
+                break;
+            };
+            if item.next_attempt > now {
+                self.cleanup_queue.push_back(item);
+                continue;
+            }
+            processed += 1;
+            let Some(outcome) = cancellable(
+                shutdown,
+                transport.edit(item.channel, item.message_id, &item.text),
+            )
+            .await
+            else {
+                self.cleanup_queue.push_front(item);
+                return;
+            };
+            if outcome == EditOutcome::Transient && item.attempts + 1 < MAX_CLEANUP_ATTEMPTS {
+                item.attempts += 1;
+                item.next_attempt = Instant::now() + CLEANUP_RETRY_DELAY;
+                self.cleanup_queue.push_back(item);
+            }
+        }
+    }
+
+    async fn drain_cleanup_on_shutdown(&mut self, transport: &dyn ProgressTransport) {
+        let remaining = std::mem::take(&mut self.turns);
+        for (_, turn) in remaining {
+            if let Some(message_id) = turn.can_edit_open_card() {
+                let text = turn.card.finished("⚠️ 봇 종료로 진행 표시 종료");
+                self.enqueue_cleanup(turn.channel, message_id, text);
+            }
+        }
+        let deadline = Instant::now() + SHUTDOWN_CLEANUP_TIMEOUT;
+        while let Some(item) = self.cleanup_queue.pop_front() {
+            let Some(remaining_budget) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining_budget.is_zero() {
+                break;
+            }
+            let _ = tokio::time::timeout(
+                remaining_budget,
+                transport.edit(item.channel, item.message_id, &item.text),
+            )
+            .await;
+        }
     }
 
     async fn clear_for_restart(
@@ -605,20 +819,17 @@ impl WorkerState {
         self.ignored.clear();
         self.reconcile_needed = false;
         self.active_generation = Some(next_generation);
-        // ponytail: cap restart cleanup edits so a slow Discord PATCH cannot starve new-gen drain.
-        for (_, turn) in previous.into_iter().take(MAX_RESTART_CLEANUP_EDITS) {
+        // Filter open cards first and preserve every open card in the bounded cleanup queue (M17).
+        for (_, turn) in previous {
             if let Some(message_id) = turn.can_edit_open_card() {
                 let text = turn
                     .card
                     .finished("⚠️ Codex 연결 재시작으로 진행 표시 종료");
-                if cancellable(shutdown, transport.edit(turn.channel, message_id, &text))
-                    .await
-                    .is_none()
-                {
-                    return;
-                }
+                self.enqueue_cleanup(turn.channel, message_id, text);
             }
         }
+        self.drain_cleanup_batch(transport, shutdown, MAX_CLEANUP_PER_BATCH)
+            .await;
     }
 
     async fn reconcile_lifecycle(
@@ -700,6 +911,10 @@ impl WorkerState {
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "notification dispatch keeps turn verification, buffering, and completion cleanup in one flow"
+    )]
     async fn handle_notification(
         &mut self,
         generation: u64,
@@ -716,8 +931,12 @@ impl WorkerState {
                 && let Some(message_id) = turn.can_edit_open_card()
             {
                 let text = turn.card.finished(headline);
-                let _ =
-                    cancellable(shutdown, transport.edit(turn.channel, message_id, &text)).await;
+                match cancellable(shutdown, transport.edit(turn.channel, message_id, &text)).await {
+                    Some(EditOutcome::Ok | EditOutcome::Permanent) => {}
+                    Some(EditOutcome::Transient) | None => {
+                        self.enqueue_cleanup(turn.channel, message_id, text);
+                    }
+                }
             }
             return;
         }
@@ -765,11 +984,18 @@ impl WorkerState {
             .await;
             let after_lookup = Instant::now();
             match lookup {
-                TurnLookup::Discord(channel) => {
+                TurnLookup::ConfirmedDiscord(channel) => {
                     self.ignored.remove(&key);
                     self.insert_turn(
                         key.clone(),
-                        TrackedTurn::new(channel, after_lookup, self.open_delay),
+                        TrackedTurn::new(channel, generation, true, after_lookup, self.open_delay),
+                    );
+                }
+                TurnLookup::TentativeStarting(channel) => {
+                    self.ignored.remove(&key);
+                    self.insert_turn(
+                        key.clone(),
+                        TrackedTurn::new(channel, generation, false, after_lookup, self.open_delay),
                     );
                 }
                 TurnLookup::Unmapped => {
@@ -805,8 +1031,11 @@ impl WorkerState {
                 .iter()
                 .min_by_key(|(_, entry)| entry.last_event)
                 .map(|(k, _)| k.clone())
+            && let Some(evicted) = self.turns.remove(&oldest)
+            && let Some(message_id) = evicted.can_edit_open_card()
         {
-            self.turns.remove(&oldest);
+            let text = evicted.card.finished("ℹ️ Codex 진행 카드 정리");
+            self.enqueue_cleanup(evicted.channel, message_id, text);
         }
         self.turns.insert(key, turn);
     }
@@ -825,6 +1054,10 @@ impl WorkerState {
         self.ignored.insert(key, expires_at);
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "flush_due coordinates turn verification, card creation/update, and bounded cleanup retries"
+    )]
     async fn flush_due(
         &mut self,
         transport: &dyn ProgressTransport,
@@ -850,9 +1083,45 @@ impl WorkerState {
             if turn.edit_disabled {
                 continue;
             }
+            let message_id = turn.message_id;
+            if message_id.is_none() && !turn.confirmed {
+                let generation = turn.generation;
+                match lookup_turn_channel(
+                    &self.db_path,
+                    &key.thread_id,
+                    &key.turn_id,
+                    generation,
+                    shutdown,
+                )
+                .await
+                {
+                    TurnLookup::ConfirmedDiscord(confirmed_channel) => {
+                        if let Some(entry) = self.turns.get_mut(&key) {
+                            entry.confirmed = true;
+                            entry.channel = confirmed_channel;
+                        }
+                    }
+                    TurnLookup::TentativeStarting(_)
+                    | TurnLookup::PendingThreadActivity
+                    | TurnLookup::Error => {
+                        if let Some(entry) = self.turns.get_mut(&key) {
+                            entry.last_flush = Some(Instant::now());
+                        }
+                        continue;
+                    }
+                    TurnLookup::Unmapped => {
+                        self.turns.remove(&key);
+                        let now = Instant::now();
+                        self.record_ignored(key, now, now + NEGATIVE_CACHE_TTL);
+                        continue;
+                    }
+                }
+            }
+            let Some(turn) = self.turns.get(&key) else {
+                continue;
+            };
             let text = turn.card.running();
             let channel = turn.channel;
-            let message_id = turn.message_id;
             if message_id.is_some() && text == turn.last_rendered {
                 if let Some(entry) = self.turns.get_mut(&key) {
                     entry.dirty = false;
@@ -906,6 +1175,59 @@ impl WorkerState {
                 }
             }
         }
+        self.drain_cleanup_batch(transport, shutdown, MAX_CLEANUP_PER_BATCH)
+            .await;
+    }
+
+    async fn reconcile_turns_if_needed(
+        &mut self,
+        server: &dyn ServerProbe,
+        transport: &dyn ProgressTransport,
+        shutdown: &mut watch::Receiver<bool>,
+    ) {
+        if self.turns.is_empty() {
+            self.reconcile_needed = false;
+            return;
+        }
+        let now = Instant::now();
+        let has_stale = self
+            .turns
+            .values()
+            .any(|turn| now.saturating_duration_since(turn.last_event) >= STALE_RECONCILE_AGE);
+        if !self.reconcile_needed && !has_stale {
+            return;
+        }
+        let keys: Vec<TurnKey> = self.turns.keys().cloned().collect();
+        let mut finished_keys: Vec<(TurnKey, &'static str)> = Vec::new();
+        for key in keys {
+            let Some(probe) =
+                cancellable(shutdown, server.active_turn_id(&key.thread_id)).await
+            else {
+                return;
+            };
+            match probe {
+                Ok(active) if active.as_deref() == Some(key.turn_id.as_str()) => {}
+                Ok(_) => finished_keys.push((key, "ℹ️ Codex 작업 종료 (상태 동기화)")),
+                Err(()) => finished_keys.push((key, "⚠️ Codex 연결 재시작으로 진행 표시 종료")),
+            }
+        }
+        for (key, headline) in finished_keys {
+            if let Some(turn) = self.turns.remove(&key)
+                && let Some(message_id) = turn.can_edit_open_card()
+            {
+                let text = turn.card.finished(headline);
+                match cancellable(shutdown, transport.edit(turn.channel, message_id, &text)).await {
+                    Some(EditOutcome::Ok | EditOutcome::Permanent) => {}
+                    Some(EditOutcome::Transient) | None => {
+                        self.enqueue_cleanup(turn.channel, message_id, text);
+                        if *shutdown.borrow() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        self.reconcile_needed = false;
     }
 
     async fn handle_tick(
@@ -915,46 +1237,15 @@ impl WorkerState {
         shutdown: &mut watch::Receiver<bool>,
     ) {
         if self.turns.is_empty() {
+            self.drain_cleanup_batch(transport, shutdown, MAX_CLEANUP_PER_BATCH)
+                .await;
             return;
         }
         if !self.reconcile_lifecycle(server, transport, shutdown).await {
             return;
         }
-        let now = Instant::now();
-        let has_stale = self
-            .turns
-            .values()
-            .any(|turn| now.saturating_duration_since(turn.last_event) >= STALE_RECONCILE_AGE);
-        if self.reconcile_needed || has_stale {
-            let keys: Vec<TurnKey> = self.turns.keys().cloned().collect();
-            let mut finished_keys: Vec<(TurnKey, &'static str)> = Vec::new();
-            for key in keys {
-                let Some(probe) =
-                    cancellable(shutdown, server.active_turn_id(&key.thread_id)).await
-                else {
-                    return;
-                };
-                match probe {
-                    Ok(active) if active.as_deref() == Some(key.turn_id.as_str()) => {}
-                    Ok(_) => finished_keys.push((key, "ℹ️ Codex 작업 종료 (상태 동기화)")),
-                    Err(()) => finished_keys.push((key, "⚠️ Codex 연결 재시작으로 진행 표시 종료")),
-                }
-            }
-            for (key, headline) in finished_keys {
-                if let Some(turn) = self.turns.remove(&key)
-                    && let Some(message_id) = turn.can_edit_open_card()
-                {
-                    let text = turn.card.finished(headline);
-                    if cancellable(shutdown, transport.edit(turn.channel, message_id, &text))
-                        .await
-                        .is_none()
-                    {
-                        return;
-                    }
-                }
-            }
-            self.reconcile_needed = false;
-        }
+        self.reconcile_turns_if_needed(server, transport, shutdown)
+            .await;
         for turn in self.turns.values_mut() {
             if turn.can_edit_open_card().is_some() {
                 turn.dirty = true;
@@ -1017,12 +1308,16 @@ async fn run_with_transport(
 
     loop {
         if *shutdown.borrow() {
+            state.drain_cleanup_on_shutdown(transport).await;
             return;
         }
         let next_flush = state.next_flush_deadline();
         tokio::select! {
             biased;
-            () = wait_shutdown(&mut shutdown) => return,
+            () = wait_shutdown(&mut shutdown) => {
+                state.drain_cleanup_on_shutdown(transport).await;
+                return;
+            }
             changed = lifecycle.changed(), if lifecycle_open => {
                 match changed {
                     Ok(()) => {
@@ -1037,6 +1332,7 @@ async fn run_with_transport(
                         state.handle_event(event, transport, &mut shutdown).await;
                         for _ in 0..MAX_BURST_DRAIN {
                             if *shutdown.borrow() {
+                                state.drain_cleanup_on_shutdown(transport).await;
                                 return;
                             }
                             match receiver.try_recv() {
@@ -1045,15 +1341,25 @@ async fn run_with_transport(
                                     state.reconcile_needed = true;
                                 }
                                 Err(broadcast::error::TryRecvError::Empty) => break,
-                                Err(broadcast::error::TryRecvError::Closed) => return,
+                                Err(broadcast::error::TryRecvError::Closed) => {
+                                    state.drain_cleanup_on_shutdown(transport).await;
+                                    return;
+                                }
                             }
+                        }
+                        if state.reconcile_needed {
+                            state.reconcile_turns_if_needed(server, transport, &mut shutdown).await;
                         }
                         state.flush_due(transport, &mut shutdown).await;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         state.reconcile_needed = true;
+                        state.reconcile_turns_if_needed(server, transport, &mut shutdown).await;
                     }
-                    Err(broadcast::error::RecvError::Closed) => return,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        state.drain_cleanup_on_shutdown(transport).await;
+                        return;
+                    }
                 }
             }
             () = tokio::time::sleep_until(next_flush.unwrap_or_else(Instant::now)), if next_flush.is_some() => {
@@ -1625,6 +1931,7 @@ mod tests {
         let handle = tokio::spawn({
             let server = Arc::clone(&server);
             let transport = Arc::clone(&transport);
+            let db = db.clone();
             async move {
                 run_with_transport(
                     rx,
@@ -1688,6 +1995,7 @@ mod tests {
         let handle = tokio::spawn({
             let server = Arc::clone(&server);
             let transport = Arc::clone(&transport);
+            let db = db.clone();
             async move {
                 run_with_transport(
                     rx,
@@ -1995,6 +2303,7 @@ mod tests {
         let handle = tokio::spawn({
             let server = Arc::clone(&server);
             let transport = Arc::clone(&transport);
+            let db = db.clone();
             async move {
                 run_with_transport(
                     rx,
@@ -2023,13 +2332,31 @@ mod tests {
             json!({"threadId": "th-fast", "turn": {"id": "t-fast", "status": "completed"}}),
         ))
         .unwrap();
-        // Quiet Starting turn waits open_delay and opens default thinking card on channel 8001.
+        // Quiet Starting turn buffers events without posting until Running confirms exact turn_id (H4).
+        tx.send(notif(
+            1,
+            "turn/started",
+            json!({"threadId": "th-start", "turn": {"id": "t-foreign"}}),
+        ))
+        .unwrap();
+        tx.send(notif(
+            1,
+            "item/reasoning/summaryTextDelta",
+            json!({"threadId": "th-start", "turnId": "t-foreign", "delta": "foreign secret"}),
+        ))
+        .unwrap();
         tx.send(notif(
             1,
             "turn/started",
             json!({"threadId": "th-start", "turn": {"id": "t-early"}}),
         ))
         .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            transport.ops().is_empty(),
+            "unconfirmed Starting turns must not post to Discord before Running.turn_id is confirmed"
+        );
+        mark_running(&db, "j-start", "t-early", 1).unwrap();
         let ops = transport
             .wait_for(|ops| {
                 ops.iter().any(|op| {
@@ -2040,14 +2367,37 @@ mod tests {
 
         assert!(
             ops.iter()
-                .all(|op| matches!(op, Op::Create { channel: 8001, .. })),
-            "fast turn must not create a card: {ops:?}"
+                .all(|op| matches!(op, Op::Create { channel: 8001, text, .. } if !text.contains("foreign secret"))),
+            "fast or foreign turn must not create a card: {ops:?}"
         );
         let _ = shutdown_tx.send(true);
         tokio::time::timeout(Duration::from_secs(2), handle)
             .await
             .unwrap()
             .unwrap();
+        // Shutdown must close any open progress card cleanly (M17).
+        assert!(
+            transport
+                .ops()
+                .iter()
+                .any(|op| matches!(op, Op::Edit { channel: 8001, text, .. } if text.contains("종료"))),
+            "open card must be finalized on graceful shutdown"
+        );
+    }
+
+    #[test]
+    fn redact_sensitive_text_keeps_command_ux_while_masking_secrets() {
+        let cmd = "curl -H Bearer eyJhbGciOiJIUzI1NiJ9 --token abc123 https://user:pass@api.example.com/v1 API_KEY=secret999 sk-1234567890abcdef";
+        let redacted = redact_sensitive_text(cmd);
+        assert!(redacted.contains("curl -H Bearer [REDACTED]"));
+        assert!(redacted.contains("--token [REDACTED]"));
+        assert!(redacted.contains("https://[REDACTED]@api.example.com/v1"));
+        assert!(redacted.contains("API_KEY=[REDACTED]"));
+        assert!(!redacted.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!redacted.contains("abc123"));
+        assert!(!redacted.contains("user:pass"));
+        assert!(!redacted.contains("secret999"));
+        assert!(!redacted.contains("sk-1234567890abcdef"));
     }
 
     #[tokio::test]
@@ -2066,6 +2416,7 @@ mod tests {
         let handle = tokio::spawn({
             let server = Arc::clone(&server);
             let transport = Arc::clone(&transport);
+            let db = db.clone();
             async move {
                 run_with_transport(
                     rx,

@@ -16,13 +16,17 @@ use crate::app_backend::AppServerTurnBackend;
 use crate::archive_delete::ArchiveDeletePaths;
 use crate::bridge_state::BridgeState;
 use crate::config::RuntimeConfig;
-use crate::discord_dispatch::AutocompleteCatalog;
+use crate::discord_dispatch::{AutocompleteCatalog, SharedAutocompleteCatalog};
 use crate::pro_runtime::ProPromptRuntime;
 use crate::queue_recovery_transport::stabilize_after_queue_recovery;
 use crate::queue_runner::QueueCoordinator;
 use crate::restart_readiness::drain::AdmissionGate;
 use crate::runtime_paths::RuntimePaths;
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "executor bootstrap initializes resident state, recovery stabilization, and selection receipt atomically"
+)]
 pub(super) async fn build_executor(
     paths: &RuntimePaths,
     config: &RuntimeConfig,
@@ -30,7 +34,7 @@ pub(super) async fn build_executor(
     remote_status: RemoteAgentStatus,
     admission: AdmissionGate,
     codex_reload: Option<crate::action_executor::CodexReloadContext>,
-    autocomplete: Option<Arc<std::sync::RwLock<Arc<AutocompleteCatalog>>>>,
+    autocomplete: Option<SharedAutocompleteCatalog>,
 ) -> Result<
     (
         Arc<QueueCoordinator<AppServerTurnBackend>>,
@@ -90,6 +94,16 @@ pub(super) async fn build_executor(
             "rust_queue_recovery_app_server_restarted generation={}",
             server.generation()
         );
+        #[cfg(windows)]
+        {
+            let deadline = std::time::Instant::now() + cdr_app_server::APP_SERVER_STARTUP_TIMEOUT;
+            if let Err(error) =
+                crate::runtime_paths::receipt::write_best_effort(paths, server.as_ref(), deadline)
+                    .await
+            {
+                eprintln!("rust_queue_recovery_receipt_refresh_failed: {error}");
+            }
+        }
     }
     let pro = Arc::new(
         ProPromptRuntime::capture(
