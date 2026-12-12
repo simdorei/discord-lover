@@ -258,6 +258,9 @@ pub(super) fn trusted_npm_vendor_info(exe_path: &Path) -> Option<(PathBuf, PathB
 pub(super) fn path_within_root(root: &Path, candidate: &Path) -> bool {
     let normalize = |p: &Path| {
         let s = p.to_string_lossy().replace('\\', "/");
+        if let Some(unc) = s.strip_prefix("//?/UNC/") {
+            return format!("//{}", unc.trim_end_matches('/').to_ascii_lowercase());
+        }
         let stripped = s
             .strip_prefix("//?/")
             .or_else(|| s.strip_prefix("//./"))

@@ -138,6 +138,24 @@ fn check_store_eligibility(path: &Path, inputs: &PathInputs) -> Result<(), Runti
     Ok(())
 }
 
+fn probe_cached_bundle(
+    path: &Path,
+    inputs: &PathInputs,
+    deadline: Instant,
+) -> Result<(String, Vec<super::artifact::ArtifactFile>, Vec<fs::File>), RuntimePathError> {
+    let (artifacts, npm_leases, bundle_dir, marker_key) =
+        super::artifact::observe_and_verify_pinned_staged_bundle(path, &inputs.root, deadline)?;
+    let version = probe_version(path, deadline)?;
+    let probed_key =
+        super::artifact::bundle_cache_key_for_selection(&bundle_dir, &version, &artifacts)?;
+    if probed_key != marker_key {
+        return Err(failed(
+            "pinned staged npm bundle probed version does not match ownership key",
+        ));
+    }
+    Ok((version, artifacts, npm_leases))
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "enforces cache-first verification, npm prefix trust, Store eligibility, and bundle integrity before probing"
@@ -185,20 +203,7 @@ fn pinned(
         // H1 + NEW-M3: ANY explicit pin inside `.cdr-codex-npm-cache` (even if `codex-package.json`
         // was removed or replaced by a directory) MUST complete full cache-locked marker, inventory,
         // manifest, and artifact-hash verification BEFORE `probe_version()` is ever executed.
-        let (artifacts, _npm_leases, bundle_dir, marker_key) =
-            super::artifact::observe_and_verify_pinned_staged_bundle(
-                &path,
-                &inputs.root,
-                deadline,
-            )?;
-        let version = probe_version(&path, deadline)?;
-        let probed_key =
-            super::artifact::bundle_cache_key_for_selection(&bundle_dir, &version, &artifacts)?;
-        if probed_key != marker_key {
-            return Err(failed(
-                "pinned staged npm bundle probed version does not match ownership key",
-            ));
-        }
+        let (version, artifacts, _leases) = probe_cached_bundle(&path, inputs, deadline)?;
         return Ok(CodexSelection {
             schema_version: 1,
             path,
@@ -401,6 +406,7 @@ fn automatic(
                 )));
             }
         };
+        let original_in_cache = super::artifact::is_path_inside_npm_cache(&path, &inputs.root);
         let file_id = cdr_windows_native::file_object_id(&version_lease)
             .map_err(|e| failed(e.to_string()))?;
         let path = cdr_windows_native::resolved_file_path(&version_lease)
@@ -432,10 +438,37 @@ fn automatic(
         {
             return Err(failed(format!("empty_executable_stub: {}", path.display())));
         }
+        let in_cache =
+            original_in_cache || super::artifact::is_path_inside_npm_cache(&path, &inputs.root);
         let is_npm =
             original_is_npm || is_npm_vendor_codex(&path) || npm_vendor_root(&path).is_some();
         let require_host = require_host || requires_host(&path);
         version_leases.push(version_lease);
+        if in_cache {
+            let (version, artifacts, leases) = probe_cached_bundle(&path, inputs, deadline)?;
+            version_leases.extend(leases);
+            let parsed =
+                Version::parse(&version).ok_or_else(|| failed("invalid semantic version"))?;
+            let obs_index = observations.len();
+            observations.push(CandidateObservation {
+                path: path.clone(),
+                source,
+                version: Some(version.clone()),
+                rejection: None,
+            });
+            ranked.push(RankedCandidate {
+                parsed,
+                path,
+                source,
+                version,
+                rejection: None,
+                require_host: true,
+                is_npm: true,
+                pre_observed_artifacts: Some(artifacts),
+                obs_index,
+            });
+            continue;
+        }
         if is_npm {
             // H1: EVERY npm candidate (including PATH duplicates) MUST have a verified trusted
             // user prefix & vendor root, and ALL artifacts locked & verified BEFORE probe_version.

@@ -32,6 +32,54 @@ pub struct LiveProcessMetadata {
     pub executable_path: PathBuf,
 }
 
+/// Drain a synchronous anonymous pipe with a single reader. Never enter a
+/// blocking read while an idle descendant still owns the write handle.
+pub fn drain_stderr_pipe(
+    mut pipe: File,
+    stop: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Read};
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    let mut buf = [0_u8; 8192];
+    while !stop.load(Ordering::Acquire) {
+        let mut available = 0;
+        // SAFETY: pipe owns the handle for the entire call. Only the byte count
+        // is requested and its output pointer is valid.
+        let ok = unsafe {
+            PeekNamedPipe(
+                pipe.as_raw_handle(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &raw mut available,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            let err = Error::last_os_error();
+            if err.kind() == ErrorKind::BrokenPipe {
+                break;
+            }
+            return Err(err);
+        }
+        if available == 0 {
+            std::thread::sleep(Duration::from_millis(15));
+            continue;
+        }
+        let count = buf.len().min(available as usize);
+        match pipe.read(&mut buf[..count]) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::BrokenPipe => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 /// Same PID + UTC .NET creation ticks used by the Windows restart controller.
 pub fn current_process_identity() -> Result<String, NativeError> {
     let mut creation = FILETIME::default();

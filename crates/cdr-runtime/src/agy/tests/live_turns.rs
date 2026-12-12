@@ -300,21 +300,21 @@ async fn status_command_recovers_delivery_uncertain_failed_and_pending_without_s
             "job-u",
             "delivery_uncertain",
             "미확인 답변 본문 export PASSWORD=FAKEVALUE; echo ok",
-            "미확인 답변 본문 export PASSWORD=[REDACTED]; echo ok",
+            &["미확인 답변 본문 export PASSWORD=[REDACTED]; echo ok"][..],
             701_u64,
         ),
         (
             "job-f",
             "delivery_failed",
-            "전송 실패 본문",
-            "전송 실패 본문",
+            "전송 실패 본문 $env:PASSWORD = \"FAKEVALUE\"; PASSWORD = 'FAKEVALUE' API_TOKENS=FAKEVALUE curl -ualice:FAKEVALUE --max-tokens=100",
+            &["전송 실패 본문", "--max-tokens=100"][..],
             702_u64,
         ),
         (
             "job-p",
             "delivery_pending",
             "전송 대기 본문",
-            "전송 대기 본문",
+            &["전송 대기 본문"][..],
             703_u64,
         ),
     ] {
@@ -335,10 +335,12 @@ async fn status_command_recovers_delivery_uncertain_failed_and_pending_without_s
             reply.contains(&format!("마지막 상태: {state}")),
             "expected state {state}, got: {reply}"
         );
-        assert!(
-            reply.contains(expected_visible),
-            "expected recovered body `{expected_visible}`, got: {reply}"
-        );
+        for visible in expected_visible {
+            assert!(
+                reply.contains(visible),
+                "expected recovered body `{visible}`, got: {reply}"
+            );
+        }
         assert!(
             !reply.contains("FAKEVALUE"),
             "!status must redact secrets from recovered body: {reply}"

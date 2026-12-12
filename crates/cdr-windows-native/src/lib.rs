@@ -57,7 +57,7 @@ pub use error::NativeError;
 #[cfg(windows)]
 pub use process::{
     CapturedWindowProcess, LiveProcessMetadata, WindowProcess, current_process_identity,
-    query_live_process_metadata,
+    drain_stderr_pipe, query_live_process_metadata,
 };
 #[cfg(windows)]
 pub use single_instance::SingleInstance;

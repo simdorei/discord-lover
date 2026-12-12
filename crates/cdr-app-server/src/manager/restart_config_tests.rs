@@ -456,5 +456,50 @@ async fn failing_deferred_factory_b_restores_prior_deferred_request_a() {
     assert_eq!(server.generation(), 2);
     assert_eq!(server.current_executable(), copied_exe);
     assert!(server.active_pending_config_ids().is_empty());
+    let (committed, ids) = server.config_commit_snapshot();
+    assert_ne!(committed, 0);
+    assert_eq!(committed, server.committed_config_id());
+    assert!(ids.is_empty());
     server.close().await.expect("close resident");
+}
+
+#[tokio::test]
+async fn deferred_overrides_are_cleared_on_launch_failure_and_close() {
+    for launch in [true, false] {
+        let server = ResidentAppServer::start(helper_config()).await.unwrap();
+        let admitted = server.state.admit_request(None).unwrap();
+        assert!(
+            !server
+                .force_restart_with_config_if_quiescent(helper_config())
+                .await
+                .unwrap()
+        );
+        let factory = std::sync::Arc::new(|_| {
+            let mut config = helper_config();
+            config.executable = config
+                .executable
+                .with_file_name("missing-replacement-binary");
+            Ok(config)
+        });
+        assert!(
+            !server
+                .force_restart_with_factory_if_quiescent(factory)
+                .await
+                .unwrap()
+        );
+        assert_eq!(server.active_pending_config_ids().len(), 2);
+        let (committed, ids) = server.config_commit_snapshot();
+        assert_eq!(committed, server.committed_config_id());
+        assert_eq!(ids, server.active_pending_config_ids());
+        drop(admitted);
+        if launch {
+            server
+                .restart_if_quiescent()
+                .await
+                .expect_err("replacement launch must fail");
+            assert!(server.active_pending_config_ids().is_empty());
+        }
+        server.close().await.unwrap();
+        assert!(server.active_pending_config_ids().is_empty());
+    }
 }

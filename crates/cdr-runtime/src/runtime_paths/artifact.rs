@@ -290,6 +290,10 @@ fn acquire_cache_lock(cache_root: &Path, deadline: Instant) -> Result<File, Runt
 /// Safely reads ONLY the declared version from a locked, non-escaping `codex-package.json`
 /// inside `trusted_vendor_root` (used when an incomplete npm install blocks downgrade, NEW-M2).
 pub(super) fn read_locked_npm_declared_version(trusted_vendor_root: &Path) -> Option<String> {
+    read_locked_manifest(trusted_vendor_root)?.version
+}
+
+fn read_locked_manifest(trusted_vendor_root: &Path) -> Option<super::discovery::NpmVendorManifest> {
     let manifest_path = trusted_vendor_root.join("codex-package.json");
     if is_reparse_point(trusted_vendor_root) || is_reparse_point(&manifest_path) {
         return None;
@@ -307,8 +311,7 @@ pub(super) fn read_locked_npm_declared_version(trusted_vendor_root: &Path) -> Op
     }
     let mut bytes = Vec::with_capacity(usize::try_from(len).ok()?);
     file.read_to_end(&mut bytes).ok()?;
-    let manifest = super::discovery::parse_npm_vendor_manifest_bytes(&bytes).ok()?;
-    manifest.version
+    super::discovery::parse_npm_vendor_manifest_bytes(&bytes).ok()
 }
 
 /// Atomically locks, verifies vendor containment, parses the single locked manifest snapshot,
@@ -519,9 +522,15 @@ fn rel_artifacts_for_bundle<'a>(
     artifacts
         .iter()
         .map(|artifact| {
+            // Handle paths omit the verbatim drive/UNC prefix returned by canonicalize.
+            let root = artifact
+                .path
+                .ancestors()
+                .find(|parent| cdr_windows_native::same_resolved_path(parent, bundle_dir))
+                .ok_or_else(|| failed("staged npm artifact outside bundle root"))?;
             let rel = artifact
                 .path
-                .strip_prefix(bundle_dir)
+                .strip_prefix(root)
                 .map_err(|_| failed("staged npm artifact outside bundle root"))?;
             Ok((rel.to_owned(), artifact))
         })
@@ -710,17 +719,7 @@ pub(super) fn stage_npm_vendor_bundle(
     }
     let vendor_root = super::selection::npm_vendor_root(&selection.path)
         .ok_or_else(|| failed("npm vendor root missing for selected executable"))?;
-    let expected_rel: Vec<(PathBuf, &ArtifactFile)> = selection
-        .artifacts
-        .iter()
-        .map(|artifact| {
-            let rel = artifact
-                .path
-                .strip_prefix(&vendor_root)
-                .map_err(|_| failed("npm artifact path outside vendor root"))?;
-            Ok((rel.to_owned(), artifact))
-        })
-        .collect::<Result<_, RuntimePathError>>()?;
+    let expected_rel = rel_artifacts_for_bundle(&vendor_root, &selection.artifacts)?;
 
     let _cache_lock = acquire_cache_lock(&canon_cache_root, deadline)?;
 
@@ -1154,6 +1153,29 @@ fn is_safe_prunable_temp_dir(dir: &Path, kind: &str) -> bool {
     if !verify_cache_owner_marker(dir, kind, None) || is_bundle_in_use(dir) {
         return false;
     }
+    let (resources, path_dir) = match std::fs::symlink_metadata(dir.join("codex-package.json")) {
+        Ok(meta) if meta.is_file() => {
+            let Some(manifest) = read_locked_manifest(dir) else {
+                return false;
+            };
+            (manifest.resources_dir, manifest.path_dir)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            ("codex-resources".into(), Some("codex-path".into()))
+        }
+        _ => return false,
+    };
+    let mut allowed = vec![
+        dir.join(NPM_CACHE_MARKER),
+        dir.join("codex-package.json"),
+        dir.join("bin/codex.exe"),
+        dir.join("bin/codex-code-mode-host.exe"),
+        dir.join(&resources).join("codex-command-runner.exe"),
+        dir.join(&resources).join("codex-windows-sandbox-setup.exe"),
+    ];
+    if let Some(path_dir) = path_dir {
+        allowed.push(dir.join(path_dir).join("rg.exe"));
+    }
     let mut stack = vec![dir.to_owned()];
     while let Some(current) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&current) else {
@@ -1170,27 +1192,9 @@ fn is_safe_prunable_temp_dir(dir: &Path, kind: &str) -> bool {
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 return false;
             };
-            if meta.is_dir() {
+            if meta.is_dir() && allowed.iter().any(|file| file.parent() == Some(&path)) {
                 stack.push(path);
-            } else if meta.is_file() {
-                let Ok(rel) = path.strip_prefix(dir) else {
-                    return false;
-                };
-                let norm = rel
-                    .to_string_lossy()
-                    .replace('\\', "/")
-                    .to_ascii_lowercase();
-                let recognized = norm == NPM_CACHE_MARKER.to_ascii_lowercase()
-                    || norm == "codex-package.json"
-                    || norm == "bin/codex.exe"
-                    || norm == "bin/codex-code-mode-host.exe"
-                    || norm.ends_with("/codex-command-runner.exe")
-                    || norm.ends_with("/codex-windows-sandbox-setup.exe")
-                    || norm.ends_with("/rg.exe");
-                if !recognized {
-                    return false;
-                }
-            } else {
+            } else if !meta.is_file() || !allowed.contains(&path) {
                 return false;
             }
         }
@@ -1483,7 +1487,12 @@ mod tests {
         std::fs::write(bundle_with_user_file.join("diary.txt"), b"keep").unwrap();
 
         let _lease = open_locked_file(&in_use.join("bin/codex.exe")).unwrap();
-        prune_old_npm_cache(&cache, &keep);
+        let canonical = std::fs::canonicalize(&cache).unwrap();
+        let canonical_keep = std::fs::canonicalize(&keep).unwrap();
+        assert!(verify_prunable_owned_bundle(
+            &std::fs::canonicalize(&b3).unwrap()
+        ));
+        prune_old_npm_cache(&canonical, &canonical_keep);
 
         let surviving_deletables = [&b1, &b2, &b3].iter().filter(|d| d.exists()).count();
         assert_eq!(
@@ -1507,6 +1516,36 @@ mod tests {
             in_use.join("bin/codex.exe").is_file(),
             "in-use bundle must never be deleted"
         );
+    }
+
+    #[test]
+    fn staging_never_owns_nested_personal_tools() {
+        let root = tempfile::tempdir().unwrap();
+        let name = format!(".staging-{}", uuid::Uuid::new_v4());
+        let dir = root.path().join(&name);
+        std::fs::create_dir_all(dir.join("codex-path")).unwrap();
+        write_cache_owner_marker(&dir, &name, "0.177.0-0123456789abcdef", "staging").unwrap();
+        std::fs::write(dir.join("codex-path/rg.exe"), b"expected").unwrap();
+        assert!(is_safe_prunable_temp_dir(&dir, "staging"));
+        std::fs::create_dir_all(dir.join("personal/tools")).unwrap();
+        let personal = dir.join("personal/tools/rg.exe");
+        std::fs::write(&personal, b"personal").unwrap();
+        assert!(!is_safe_prunable_temp_dir(&dir, "staging"));
+        let handle = OpenOptions::new()
+            .write(true)
+            .custom_flags(0x0200_0000)
+            .open(&dir)
+            .unwrap();
+        handle
+            .set_modified(
+                std::time::SystemTime::now()
+                    - STALE_STAGING_AGE
+                    - std::time::Duration::from_secs(1),
+            )
+            .unwrap();
+        drop(handle);
+        prune_old_npm_cache(root.path(), &root.path().join("keep"));
+        assert_eq!(std::fs::read(personal).unwrap(), b"personal");
     }
 
     #[test]
@@ -1685,5 +1724,26 @@ mod tests {
             "leased bundle must survive serialized prune"
         );
         drop(active_leases);
+
+        // Reverse order: prune owns the lock while a new lease waits for the old bundle.
+        let held =
+            acquire_cache_lock(&cache, Instant::now() + std::time::Duration::from_secs(5)).unwrap();
+        let (ready, started) = std::sync::mpsc::channel();
+        let waiting = std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            lease(
+                &target_arts,
+                Instant::now() + std::time::Duration::from_secs(5),
+            )
+        });
+        started.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(!waiting.is_finished());
+        prune_old_npm_cache(&cache, &keep);
+        assert!(!target.exists());
+        assert!(!waiting.is_finished());
+        drop(held);
+        let err = waiting.join().unwrap().unwrap_err();
+        assert!(err.to_string().contains("ownership verification"), "{err}");
     }
 }

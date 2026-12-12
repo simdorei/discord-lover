@@ -199,6 +199,12 @@ struct TurnKey {
     turn_id: String,
 }
 
+impl TurnKey {
+    fn create_key(&self) -> String {
+        format!("codex-card:{}:{}", self.thread_id, self.turn_id)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TurnLookup {
     ConfirmedDiscord(u64),
@@ -227,6 +233,7 @@ struct TrackedTurn {
     last_flush: Option<Instant>,
     last_event: Instant,
     create_started: Option<Instant>,
+    create_uncertain: bool,
     create_failures: u8,
     edit_failures: u8,
     edit_state: LiveEditState,
@@ -260,6 +267,7 @@ impl TrackedTurn {
             last_flush: None,
             last_event: now,
             create_started: None,
+            create_uncertain: false,
             create_failures: 0,
             edit_failures: 0,
             edit_state: LiveEditState::Active,
@@ -301,6 +309,34 @@ impl TrackedTurn {
         (self.edit_state == LiveEditState::Active)
             .then_some(self.message_id)
             .flatten()
+    }
+
+    async fn terminal_message(
+        &self,
+        key: &TurnKey,
+        text: &str,
+        transport: &dyn ProgressTransport,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Option<u64> {
+        if self.message_id.is_some() || !self.create_uncertain {
+            return self.can_finalize_open_card();
+        }
+        // The original POST may have been applied. Recover its ID once, with the
+        // original nonce, then PATCH even if Discord returned the old running card.
+        let remaining = MAX_CREATE_RETRY_WINDOW.checked_sub(self.create_started?.elapsed())?;
+        if remaining.is_zero() {
+            return None;
+        }
+        let nonce = key.create_key();
+        cancellable(
+            shutdown,
+            tokio::time::timeout(
+                remaining.min(HTTP_TIMEOUT),
+                transport.create(self.channel, &nonce, text),
+            ),
+        )
+        .await?
+        .ok()?
     }
 
     /// Even when repeated transient errors pause live progress updates, terminal
@@ -1068,10 +1104,14 @@ impl WorkerState {
                 return;
             };
             self.ignored.remove(&key);
-            if let Some(turn) = self.turns.remove(&key)
-                && let Some(message_id) = turn.can_finalize_open_card()
-            {
+            if let Some(turn) = self.turns.remove(&key) {
                 let text = turn.card.finished(headline);
+                let Some(message_id) = turn
+                    .terminal_message(&key, &text, transport, shutdown)
+                    .await
+                else {
+                    return;
+                };
                 match cancellable(shutdown, transport.edit(turn.channel, message_id, &text)).await {
                     Some(EditOutcome::Ok | EditOutcome::Permanent) => {}
                     Some(EditOutcome::Transient) | None => {
@@ -1282,7 +1322,7 @@ impl WorkerState {
                             entry.create_started = Some(now);
                         }
                     }
-                    let create_key = format!("codex-card:{}:{}", key.thread_id, key.turn_id);
+                    let create_key = key.create_key();
                     let Some(created) =
                         cancellable(shutdown, transport.create(channel, &create_key, &text)).await
                     else {
@@ -1290,6 +1330,7 @@ impl WorkerState {
                     };
                     if let Some(entry) = self.turns.get_mut(&key) {
                         entry.last_flush = Some(Instant::now());
+                        entry.create_uncertain = created.is_none();
                         if let Some(id) = created {
                             entry.message_id = Some(id);
                             entry.last_rendered = text;
@@ -1335,6 +1376,7 @@ impl WorkerState {
     async fn reconcile_turns_if_needed(
         &mut self,
         server: &dyn ServerProbe,
+        transport: &dyn ProgressTransport,
         shutdown: &mut watch::Receiver<bool>,
     ) {
         if self.turns.is_empty() {
@@ -1364,11 +1406,14 @@ impl WorkerState {
         }
         // M18 / R3-L1: reconcile only enqueues finalized turns; outer loop drains cleanup ONCE.
         for (key, headline) in finished_keys {
-            if let Some(turn) = self.turns.remove(&key)
-                && let Some(message_id) = turn.can_finalize_open_card()
-            {
+            if let Some(turn) = self.turns.remove(&key) {
                 let text = turn.card.finished(headline);
-                self.enqueue_cleanup(turn.channel, message_id, text);
+                if let Some(message_id) = turn
+                    .terminal_message(&key, &text, transport, shutdown)
+                    .await
+                {
+                    self.enqueue_cleanup(turn.channel, message_id, text);
+                }
             }
         }
         self.reconcile_needed = false;
@@ -1390,7 +1435,8 @@ impl WorkerState {
                 .await;
             return;
         }
-        self.reconcile_turns_if_needed(server, shutdown).await;
+        self.reconcile_turns_if_needed(server, transport, shutdown)
+            .await;
         for turn in self.turns.values_mut() {
             if turn.can_live_edit_open_card().is_some() {
                 turn.dirty = true;
@@ -1496,13 +1542,13 @@ async fn run_with_transport(
                             }
                         }
                         if state.reconcile_needed {
-                            state.reconcile_turns_if_needed(server, &mut shutdown).await;
+                            state.reconcile_turns_if_needed(server, transport, &mut shutdown).await;
                         }
                         state.flush_due(transport, &mut shutdown).await;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         state.reconcile_needed = true;
-                        state.reconcile_turns_if_needed(server, &mut shutdown).await;
+                        state.reconcile_turns_if_needed(server, transport, &mut shutdown).await;
                         state
                             .drain_cleanup_batch(transport, &mut shutdown, MAX_CLEANUP_PER_BATCH)
                             .await;
@@ -1613,6 +1659,49 @@ mod tests {
             .await
             .expect("timed out waiting for failed create");
         }
+    }
+
+    #[tokio::test]
+    async fn immediate_completion_recovers_uncertain_create_with_same_nonce() {
+        let transport = FakeTransport::new();
+        let (_tx, mut shutdown) = watch::channel(false);
+        let key = TurnKey {
+            thread_id: "thread".into(),
+            turn_id: "turn".into(),
+        };
+        let mut state = WorkerState::new(
+            PathBuf::new(),
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_mins(1),
+        );
+        state.insert_turn(
+            key,
+            TrackedTurn::new(42, 1, true, Instant::now(), Duration::ZERO),
+        );
+        transport.fail_create.store(true, Ordering::SeqCst);
+        state.flush_due(&transport, &mut shutdown).await;
+        assert_eq!(transport.failed_creates.load(Ordering::SeqCst), 1);
+        transport.fail_create.store(false, Ordering::SeqCst);
+        state
+            .handle_notification(
+                1,
+                Notification {
+                    method: "turn/completed".into(),
+                    params: json!({"threadId":"thread","turn":{"id":"turn","status":"completed"}}),
+                },
+                &transport,
+                &mut shutdown,
+            )
+            .await;
+        assert!(state.turns.is_empty());
+        assert_eq!(
+            *transport.create_keys.lock().unwrap(),
+            vec![(42, "codex-card:thread:turn".to_owned()); 2]
+        );
+        assert!(matches!(transport.ops().as_slice(), [
+            Op::Create { message, .. }, Op::Edit {message: id, text, ..}
+        ] if message == id && text.contains("✅ Codex 작업 완료")));
     }
 
     impl ProgressTransport for FakeTransport {

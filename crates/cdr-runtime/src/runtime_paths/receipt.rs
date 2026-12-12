@@ -162,6 +162,22 @@ pub fn persist(root: &Path, record: &str) -> Result<String, AppServerError> {
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| AppServerError::StartupHeld("receipt_incoming_missing_identity".into()))?;
+    // Windows-only receipt. Match format_process_identity exactly: decimal PID and FILETIME ticks.
+    if incoming_runtime != incoming_runtime.trim()
+        || !incoming_runtime
+            .split_once('|')
+            .is_some_and(|(pid, ticks)| {
+                pid.parse::<std::num::NonZeroU32>()
+                    .is_ok_and(|v| v.to_string() == pid)
+                    && ticks
+                        .parse::<std::num::NonZeroU64>()
+                        .is_ok_and(|v| v.to_string() == ticks)
+            })
+    {
+        return Err(AppServerError::StartupHeld(
+            "receipt_incoming_invalid_identity".into(),
+        ));
+    }
     let incoming_gen = record
         .get("generation")
         .and_then(serde_json::Value::as_u64)
@@ -236,17 +252,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_identity_fails_before_lock_creation() {
+        let root = tempfile::tempdir().unwrap();
+        for identity in [
+            " 42|1000 ",
+            "bad-identity",
+            "0|1",
+            "1|0",
+            "01|1",
+            "+1|2",
+            "4294967296|1",
+            "1|18446744073709551616",
+        ] {
+            let record = serde_json::json!({"schema_version":1,"runtime_process_identity":identity,"generation":1});
+            let error = persist(root.path(), &record.to_string()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("receipt_incoming_invalid_identity")
+            );
+            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
     fn stale_lower_generation_receipt_cannot_overwrite_newer_generation() {
         let root = tempfile::tempdir().unwrap();
         let gen11 = json!({
             "schema_version": 1,
-            "runtime_process_identity": "pid:42:start:100",
+            "runtime_process_identity": "42|100",
             "generation": 11
         })
         .to_string();
         let gen10 = json!({
             "schema_version": 1,
-            "runtime_process_identity": "pid:42:start:100",
+            "runtime_process_identity": "42|100",
             "generation": 10
         })
         .to_string();
@@ -273,13 +313,13 @@ mod tests {
         let lock_path = root.path().join(".codex_discord_rust.codex-selection.lock");
         let gen10 = json!({
             "schema_version": 1,
-            "runtime_process_identity": "pid:77:start:500",
+            "runtime_process_identity": "77|500",
             "generation": 10
         })
         .to_string();
         let gen11 = json!({
             "schema_version": 1,
-            "runtime_process_identity": "pid:77:start:500",
+            "runtime_process_identity": "77|500",
             "generation": 11
         })
         .to_string();
@@ -337,7 +377,7 @@ mod tests {
         for (bad_payload, expected_err) in [
             ("{}", "receipt_incoming_invalid_schema"),
             (
-                r#"{"schema_version":2,"runtime_process_identity":"pid:77:start:500","generation":12}"#,
+                r#"{"schema_version":2,"runtime_process_identity":"77|500","generation":12}"#,
                 "receipt_incoming_invalid_schema",
             ),
             (
@@ -349,7 +389,7 @@ mod tests {
                 "receipt_incoming_missing_identity",
             ),
             (
-                r#"{"schema_version":1,"runtime_process_identity":"pid:77:start:500"}"#,
+                r#"{"schema_version":1,"runtime_process_identity":"77|500"}"#,
                 "receipt_incoming_missing_generation",
             ),
         ] {

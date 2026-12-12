@@ -89,9 +89,29 @@ impl PromptDeliveryState {
         Self(AtomicU8::new(PromptDelivery::NotSent as u8))
     }
 
-    pub(super) fn mark_unknown(&self) {
+    // Internal only. Once cancellation wins the writer can never claim this prompt.
+    const CANCELLED: u8 = 3;
+
+    fn try_begin_write(&self) -> bool {
         self.0
-            .store(PromptDelivery::Unknown as u8, Ordering::Release);
+            .compare_exchange(
+                PromptDelivery::NotSent as u8,
+                PromptDelivery::Unknown as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn try_cancel_before_write(&self) -> bool {
+        self.0
+            .compare_exchange(
+                PromptDelivery::NotSent as u8,
+                Self::CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
 
     pub(super) fn mark_written(&self) {
@@ -101,7 +121,7 @@ impl PromptDeliveryState {
 
     pub(super) fn load(&self) -> PromptDelivery {
         match self.0.load(Ordering::Acquire) {
-            0 => PromptDelivery::NotSent,
+            0 | Self::CANCELLED => PromptDelivery::NotSent,
             2 => PromptDelivery::Written,
             _ => PromptDelivery::Unknown,
         }
@@ -717,8 +737,10 @@ fn spawn_stdin_writer<W>(
             if item.ack.as_ref().is_some_and(oneshot::Sender::is_closed) {
                 continue;
             }
-            if let Some(delivery) = &item.delivery {
-                delivery.mark_unknown();
+            if let Some(delivery) = &item.delivery
+                && !delivery.try_begin_write()
+            {
+                continue;
             }
             let write_res = match stdin.write_all(&item.line).await {
                 Ok(()) => stdin.flush().await.map_err(AgyError::Io),
@@ -755,15 +777,20 @@ async fn prompt_turn(
     updates: &mut mpsc::Receiver<Value>,
     progress: &mut (dyn FnMut(&Value) + Send),
 ) -> Result<String> {
-    let mut request = tokio::select! {
-        biased;
-        _ = stop.changed() => return Err(AgyError::Stopped),
-        sent = acp.send_tracked(
-            "session/prompt",
-            json!({"sessionId":session,"prompt":[{"type":"text","text":prompt}]}),
-            prompt_delivery,
-        ) => sent?,
+    let delivery = prompt_delivery.unwrap_or_else(|| Arc::new(PromptDeliveryState::new()));
+    // Keep the same request (including its response route) alive through a stop
+    // during the flush acknowledgement, so the cancellation drain can settle it.
+    let response = async {
+        let mut request = acp
+            .send_tracked(
+                "session/prompt",
+                json!({"sessionId":session,"prompt":[{"type":"text","text":prompt}]}),
+                Some(Arc::clone(&delivery)),
+            )
+            .await?;
+        Ok::<_, AgyError>((&mut request.response).await)
     };
+    tokio::pin!(response);
     let mut text = String::new();
     let outcome = loop {
         tokio::select! {
@@ -775,12 +802,15 @@ async fn prompt_turn(
                     break Err(error);
                 }
             },
-            response = &mut request.response => break Ok(response),
+            received = &mut response => break Ok(received?),
         }
     };
     let response = match outcome {
         Ok(response) => response,
         Err(error) => {
+            if delivery.try_cancel_before_write() {
+                return Err(error);
+            }
             // ACP cancel is a notification; the server stays up for later turns.
             let _ = tokio::time::timeout(
                 Duration::from_secs(1),
@@ -793,7 +823,7 @@ async fn prompt_turn(
                 loop {
                     tokio::select! {
                         biased;
-                        _ = &mut request.response => break,
+                        _ = &mut response => break,
                         Some(_) = updates.recv() => {},
                     }
                 }
@@ -1087,6 +1117,78 @@ mod writer_delivery_tests {
             entered_write,
             wake,
         }
+    }
+
+    #[tokio::test]
+    async fn cancel_wins_before_writer_claim_even_with_open_ack() {
+        let harness = make_test_acp(
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let delivery = Arc::new(PromptDeliveryState::new());
+        assert!(delivery.try_cancel_before_write());
+        let (tx, rx) = oneshot::channel();
+        harness
+            .acp
+            .writer
+            .send(WriterItem {
+                line: b"never".to_vec(),
+                delivery: Some(Arc::clone(&delivery)),
+                ack: Some(tx),
+            })
+            .await
+            .unwrap();
+        assert!(rx.await.is_err());
+        assert_eq!(delivery.load(), PromptDelivery::NotSent);
+        assert!(harness.written.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_during_flush_sends_session_cancel_and_retires_unsettled_session() {
+        let flush = Arc::new(AtomicBool::new(false));
+        let harness = make_test_acp(Arc::new(AtomicBool::new(true)), Arc::clone(&flush));
+        let acp = Arc::clone(&harness.acp);
+        acp.loaded.lock().unwrap().insert("s".into());
+        let (stop, mut stopped) = watch::channel(false);
+        let delivery = Arc::new(PromptDeliveryState::new());
+        let tracked = Arc::clone(&delivery);
+        let turn = tokio::spawn(async move {
+            let (_tx, mut updates) = mpsc::channel(1);
+            prompt_turn(
+                &acp,
+                &Processes::default(),
+                "s",
+                "prompt",
+                Some(tracked),
+                &mut stopped,
+                &mut updates,
+                &mut |_| {},
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while harness.written.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(delivery.load(), PromptDelivery::Unknown);
+        stop.send(true).unwrap();
+        tokio::task::yield_now().await;
+        flush.store(true, Ordering::Release);
+        harness.wake.notify_one();
+        assert!(matches!(turn.await.unwrap(), Err(AgyError::Stopped)));
+        let bytes = harness.written.lock().unwrap();
+        let lines = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("session/prompt"));
+        assert!(lines[1].contains("session/cancel"));
+        assert!(!harness.acp.loaded.lock().unwrap().contains("s"));
+        assert!(harness.acp.closed.load(Ordering::Acquire));
     }
 
     #[tokio::test]

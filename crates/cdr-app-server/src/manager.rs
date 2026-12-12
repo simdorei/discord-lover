@@ -231,13 +231,20 @@ impl ResidentAppServer {
     /// superseded selection records deterministically, L2).
     #[must_use]
     pub fn active_pending_config_ids(&self) -> Vec<u64> {
+        self.config_commit_snapshot().1
+    }
+
+    /// Coherent `(committed_id, pending + fallback IDs)` taken under one config lock, so a
+    /// commit can never land between reading the committed ID and the still-pending IDs.
+    #[must_use]
+    pub fn config_commit_snapshot(&self) -> (u64, Vec<u64>) {
         let cfg = self.config.lock().expect("resident config lock");
         let mut ids = Vec::with_capacity(cfg.fallback_pending.len() + 1);
         if let Some(pending) = &cfg.pending {
             ids.push(pending.id);
         }
         ids.extend(cfg.fallback_pending.iter().map(|entry| entry.id));
-        ids
+        (cfg.committed_id, ids)
     }
 
     #[must_use]

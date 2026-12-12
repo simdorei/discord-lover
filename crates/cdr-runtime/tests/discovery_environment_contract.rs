@@ -677,6 +677,18 @@ fn windows_npm_external_junction_path_duplicate_and_missing_manifest_never_probe
         "pinned cache bundle missing manifest must NEVER be probed: {stderr_cache_nm}"
     );
 
+    let mut auto_env = fixture.environment();
+    auto_env.insert("CODEX_EXE".into(), String::new());
+    auto_env.insert("PATH".into(), text(&cache_bundle.join("bin")));
+    let auto = fixture.admin(&auto_env);
+    let stderr = String::from_utf8_lossy(&auto.stderr);
+    assert!(!auto.status.success());
+    assert!(stderr.contains("codex-package.json"), "{stderr}");
+    assert!(
+        !stderr.contains("193") && !stderr.contains("Win32"),
+        "{stderr}"
+    );
+
     // Case 5 (NEW-M3): Pinned cache bundle WITH valid manifest + marker BUT an unexpected extra
     // helper file MUST be rejected BEFORE probing (0 executions of non-PE canary!).
     fs::write(

@@ -14,6 +14,24 @@ pub(in crate::agy) fn launch_piped(
     args: &[String],
     cwd: &Path,
 ) -> Result<(Child, Writer, Reader, Reader)> {
+    let (child, stdin, stdout, stderr) = launch_cli_piped(exe, args, cwd)?;
+    Ok((
+        child,
+        stdin,
+        stdout,
+        Box::pin(tokio::fs::File::from_std(stderr)),
+    ))
+}
+
+#[cfg(not(windows))]
+pub(in crate::agy) use launch_piped as launch_cli_piped;
+
+#[cfg(windows)]
+pub(in crate::agy) fn launch_cli_piped(
+    exe: &Path,
+    args: &[String],
+    cwd: &Path,
+) -> Result<(Child, Writer, Reader, std::fs::File)> {
     // Test stubs are PowerShell scripts; production launches native executables only.
     let (exe, args) = if cfg!(test)
         && exe
@@ -44,7 +62,7 @@ pub(in crate::agy) fn launch_piped(
         Child(child),
         Box::pin(tokio::fs::File::from_std(stdin)),
         Box::pin(tokio::fs::File::from_std(stdout)),
-        Box::pin(tokio::fs::File::from_std(stderr)),
+        stderr,
     ))
 }
 

@@ -395,8 +395,12 @@ impl ResidentAppServer {
         if cfg.pending.as_ref().is_some_and(|p| p.id == expected_id) {
             let dropped = cfg.pending.take();
             drop(dropped);
+            // The replacement passed factory validation. Earlier overrides are obsolete
+            // even when teardown, launch, or installation subsequently fails.
+            cfg.fallback_pending.clear();
+        } else {
+            cfg.fallback_pending.retain(|entry| entry.id != expected_id);
         }
-        cfg.fallback_pending.retain(|entry| entry.id != expected_id);
     }
 
     fn unneeded_restart(

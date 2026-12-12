@@ -461,13 +461,44 @@ impl Drop for KillOnDrop {
     }
 }
 
+#[cfg(windows)]
+struct StderrStopOnDrop(Arc<AtomicBool>);
+
+#[cfg(windows)]
+impl Drop for StderrStopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+fn spawn_cancellable_stderr_drain(
+    stderr: std::fs::File,
+    active_cli_ops: &Arc<AtomicUsize>,
+) -> (
+    StderrStopOnDrop,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let guard = StderrStopOnDrop(Arc::clone(&stop));
+    let op = ActiveCliGuard::enter(active_cli_ops);
+    let task = tokio::task::spawn_blocking(move || {
+        let _op = op;
+        cdr_windows_native::drain_stderr_pipe(stderr, &stop)
+    });
+    (guard, task)
+}
+
+#[cfg(not(windows))]
 struct StderrStopOnDrop(tokio::sync::watch::Sender<bool>);
+#[cfg(not(windows))]
 impl Drop for StderrStopOnDrop {
     fn drop(&mut self) {
         let _ = self.0.send(true);
     }
 }
 
+#[cfg(not(windows))]
 fn spawn_cancellable_stderr_drain<R>(
     mut stderr: R,
     active_cli_ops: &Arc<AtomicUsize>,
@@ -538,7 +569,7 @@ async fn fetch_cli_output(
             return Err("AGY CLI 조회가 취소되었습니다.".to_owned());
         }
         let cwd = exe.parent().unwrap_or_else(|| Path::new("."));
-        let (child, stdin, stdout, stderr) = process::launch_piped(&exe, &args_owned, cwd)
+        let (child, stdin, stdout, stderr) = process::launch_cli_piped(&exe, &args_owned, cwd)
             .map_err(|e| format!("failed to launch AGY CLI: {e}"))?;
         let guard = KillOnDrop {
             child: Some(child),
@@ -1173,8 +1204,19 @@ exit 0
         assert!(catalog.background_work_idle());
         assert!(catalog.background_idle());
         // Simulate an orphan child holding the stderr pipe open indefinitely (M14 / R4-M4).
+        #[cfg(not(windows))]
         let (_orphan_writer, reader) = tokio::io::duplex(64);
+        #[cfg(not(windows))]
         let stop_guard = spawn_cancellable_stderr_drain(reader, &catalog.active_cli_ops);
+        #[cfg(windows)]
+        let (reader, orphan_writer) = std::io::pipe().unwrap();
+        #[cfg(windows)]
+        let (stop_guard, drain) = spawn_cancellable_stderr_drain(
+            std::os::windows::io::OwnedHandle::from(reader).into(),
+            &catalog.active_cli_ops,
+        );
+        #[cfg(windows)]
+        tokio::time::sleep(Duration::from_millis(45)).await;
         assert!(
             !catalog.background_work_idle(),
             "active stderr drainer must be tracked while CLI call is running"
@@ -1182,6 +1224,16 @@ exit 0
         // Simulate timeout / drop + reaper setting `unconfirmed_cleanup = true` while `_orphan_writer`
         // stays open!
         drop(stop_guard);
+        #[cfg(windows)]
+        {
+            tokio::time::timeout(Duration::from_millis(300), drain)
+                .await
+                .expect("OS pipe drain failed to exit")
+                .unwrap()
+                .unwrap();
+            assert!(catalog.background_work_idle());
+            drop(orphan_writer);
+        }
         catalog.unconfirmed_cleanup.store(true, Ordering::Release);
         tokio::time::timeout(Duration::from_secs(2), async {
             while !catalog.background_work_idle() {

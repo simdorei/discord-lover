@@ -22,7 +22,7 @@ pub enum ProcessGroupProbe {
 
 fn pgid_target(pgid: u32) -> Option<i32> {
     let signed = i32::try_from(pgid).ok()?;
-    (signed > 0).then_some(-signed)
+    (signed > 1).then_some(-signed)
 }
 
 /// Sends `SIGKILL` to the entire Unix process group `-pgid`.
@@ -54,4 +54,12 @@ pub fn probe_process_group(pgid: u32) -> ProcessGroupProbe {
     } else {
         ProcessGroupProbe::Unconfirmed
     }
+}
+
+#[cfg(test)]
+#[test]
+fn only_specific_process_groups_are_targetable() {
+    assert_eq!(pgid_target(0), None);
+    assert_eq!(pgid_target(1), None);
+    assert_eq!(pgid_target(2), Some(-2));
 }

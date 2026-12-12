@@ -936,6 +936,9 @@ async fn with_card(
     let ui_deadline = Instant::now() + PROGRESS_FINISH_BUDGET;
     let mut final_outcome = match outcome {
         Ok((full_text, stream, stream_key)) => {
+            if let Ok(mut live) = stream.lock() {
+                live.apply_final_text(&full_text);
+            }
             if let Err(error) = flush_stream_final(
                 service.messenger.as_ref(),
                 target,
@@ -959,7 +962,7 @@ async fn with_card(
                 })
             } else {
                 let (unsent, delivery_uncertain) = stream.lock().ok().map_or_else(
-                    || (Some(full_text.clone()), false),
+                    || (Some(progress::redact_sensitive_text(&full_text)), false),
                     |s| {
                         if s.has_uncertain_delivery() {
                             (None, true)

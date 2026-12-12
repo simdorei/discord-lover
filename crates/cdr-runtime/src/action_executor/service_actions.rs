@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cdr_app_server::requests::{list_models, rate_limits};
 use sha2::{Digest, Sha256};
@@ -24,27 +26,70 @@ pub(super) struct CodexSelectionState {
 pub(super) struct PendingCodexSelection {
     pub(super) selection: Option<crate::runtime_paths::selection::CodexSelection>,
     pub(super) paths: crate::runtime_paths::RuntimePaths,
+    /// Non-owning marker of the `restart_codex` call that staged this entry. While it is
+    /// alive the commit ID may not be published to the server config yet (immediate factory
+    /// path), so `sync_with_server` must not prune it.
+    pub(super) handoff: std::sync::Weak<()>,
 }
+
+/// The server keeps one pending plus at most 16 fallback configs; one more slot covers an
+/// immediate factory selection that is staged before its ID is published.
+#[cfg(windows)]
+const MAX_PENDING_SELECTIONS: usize = 1 + 16 + 1;
 
 #[cfg(windows)]
 impl CodexSelectionState {
     fn stage(&mut self, commit_id: u64, selection: PendingCodexSelection) {
         self.pending.insert(commit_id, selection);
-        while self.pending.len() > 16 {
+        while self.pending.len() > MAX_PENDING_SELECTIONS {
             let _ = self.pending.pop_first();
         }
     }
 
     fn sync_with_server(&mut self, server: &cdr_app_server::ResidentAppServer) {
-        let committed_id = server.committed_config_id();
-        if committed_id == 0 {
-            return;
-        }
-        if let Some(committed) = self.pending.remove(&committed_id) {
+        self.sync_with_snapshot(|| server.config_commit_snapshot());
+    }
+
+    fn sync_with_snapshot(&mut self, snapshot: impl FnOnce() -> (u64, Vec<u64>)) {
+        // Sample live markers BEFORE the server snapshot: a marker is only dropped after its
+        // restart call returned, i.e. after the ID was published, committed or cancelled, so a
+        // marker seen dead here is always reflected by the snapshot taken next.
+        let in_flight: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(_, entry)| entry.handoff.strong_count() > 0)
+            .map(|(id, _)| *id)
+            .collect();
+        let (committed_id, active) = snapshot();
+        if committed_id != 0
+            && let Some(committed) = self.pending.remove(&committed_id)
+        {
             self.active_selection = committed.selection;
             self.active_paths = Some(committed.paths);
         }
-        self.pending.retain(|id, _| *id > committed_id);
+        self.pending
+            .retain(|id, _| active.contains(id) || in_flight.contains(id));
+    }
+}
+
+// Shared with the blocking factory so cancellation cannot race a late stage().
+#[cfg(windows)]
+struct PendingSelectionCleanupGuard {
+    state: Arc<std::sync::Mutex<CodexSelectionState>>,
+    staged_id: AtomicU64,
+    armed: AtomicBool,
+}
+
+#[cfg(windows)]
+impl Drop for PendingSelectionCleanupGuard {
+    fn drop(&mut self) {
+        let id = *self.staged_id.get_mut();
+        if *self.armed.get_mut()
+            && id != 0
+            && let Ok(mut state) = self.state.lock()
+        {
+            state.pending.remove(&id);
+        }
     }
 }
 
@@ -253,7 +298,13 @@ fn canonical_verified_path(
             path.display()
         ))
     })?;
-    if is_reparse_point(path)? {
+    if is_reparse_point(path)?
+        || path
+            .parent()
+            .map(is_reparse_point)
+            .transpose()?
+            .unwrap_or(false)
+    {
         return Err(ActionError::Invalid(format!(
             "compatibility 계약 경로({field}: {})는 심볼릭 링크나 reparse point일 수 없습니다.",
             path.display()
@@ -439,7 +490,8 @@ fn read_verified_env_text(
         .ok_or_else(|| {
             ActionError::Invalid("compatibility.json에 capability_sha256이 없습니다.".into())
         })?;
-    let cap_bytes = read_bounded_bytes(cap_path, MAX_COMPATIBILITY_CONTRACT_BYTES)?;
+    let verified_cap_path = canonical_verified_path(cap_path, false, "capability_path")?;
+    let cap_bytes = read_bounded_bytes(&verified_cap_path, MAX_COMPATIBILITY_CONTRACT_BYTES)?;
     if sha256_bytes_lower(&cap_bytes) != expected_cap_sha {
         return Err(ActionError::Invalid(
             "capability 파일이 compatibility.json의 capability_sha256과 불일치합니다.".into(),
@@ -716,14 +768,29 @@ impl<B: TurnBackend> ActionExecutor<B> {
             }));
         };
         let preview_reload = Arc::clone(reload);
-        let preview_paths = tokio::task::spawn_blocking(move || preview_reload.discover_preview())
-            .await
-            .map_err(|error| ActionError::Invalid(format!("Codex 재탐색 작업 실패: {error}")))??;
-        let expected_identity = preview_identity(&preview_paths)?;
+        let (preview_paths, expected_identity) = tokio::task::spawn_blocking(move || {
+            let preview_paths = preview_reload.discover_preview()?;
+            let identity = preview_identity(&preview_paths)?;
+            Ok::<_, ActionError>((preview_paths, identity))
+        })
+        .await
+        .map_err(|error| ActionError::Invalid(format!("Codex 재탐색 작업 실패: {error}")))??;
         let summary = format_codex_target(&preview_paths);
         let factory_reload = Arc::clone(reload);
         #[cfg(windows)]
-        let selection_state = Arc::clone(&self.codex_selection_state);
+        let cleanup = Arc::new(PendingSelectionCleanupGuard {
+            state: Arc::clone(&self.codex_selection_state),
+            staged_id: AtomicU64::new(0),
+            armed: AtomicBool::new(true),
+        });
+        #[cfg(windows)]
+        let factory_cleanup = Arc::clone(&cleanup);
+        // Lives until the restart call returns, i.e. until the ID is published, committed or
+        // cancelled; a factory that runs later (deferred/late) only stores a dead marker.
+        #[cfg(windows)]
+        let handoff = Arc::new(());
+        #[cfg(windows)]
+        let factory_handoff = Arc::downgrade(&handoff);
         let factory: Arc<
             dyn Fn(u64) -> Result<cdr_app_server::AppServerConfig, cdr_app_server::AppServerError>
                 + Send
@@ -736,7 +803,7 @@ impl<B: TurnBackend> ActionExecutor<B> {
                 .map_err(|error| cdr_app_server::AppServerError::StartupHeld(error.to_string()))?;
             if current_identity != expected_identity {
                 #[cfg(windows)]
-                if let Ok(mut guard) = selection_state.lock() {
+                if let Ok(mut guard) = factory_cleanup.state.lock() {
                     guard.pending.remove(&commit_id);
                 }
                 return Err(cdr_app_server::AppServerError::StartupHeld(
@@ -745,12 +812,16 @@ impl<B: TurnBackend> ActionExecutor<B> {
                 ));
             }
             #[cfg(windows)]
-            if let Ok(mut guard) = selection_state.lock() {
+            if let Ok(mut guard) = factory_cleanup.state.lock() {
+                factory_cleanup
+                    .staged_id
+                    .store(commit_id, Ordering::Release);
                 guard.stage(
                     commit_id,
                     PendingCodexSelection {
                         selection: paths.codex_selection.clone(),
                         paths,
+                        handoff: factory_handoff.clone(),
                     },
                 );
             }
@@ -761,6 +832,12 @@ impl<B: TurnBackend> ActionExecutor<B> {
         let restart_result = server
             .force_restart_with_factory_if_quiescent(factory)
             .await;
+        #[cfg(windows)]
+        drop(handoff);
+        #[cfg(windows)]
+        if restart_result.is_ok() {
+            cleanup.armed.store(false, Ordering::Release);
+        }
         match restart_result {
             Ok(true) => {
                 #[cfg(windows)]
@@ -1026,6 +1103,208 @@ mod reload_tests {
 
     use super::CodexReloadContext;
 
+    #[cfg(windows)]
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "covers pre-commit pruning, the pre-publication window, promotion and failed cleanup"
+    )]
+    async fn sync_prunes_failed_and_cancelled_selections_even_before_first_commit() {
+        use super::{CodexSelectionState, PendingCodexSelection};
+        use crate::runtime_paths::{PathSource, RuntimePaths};
+        use std::path::PathBuf;
+        use std::sync::{Arc, Mutex, Weak};
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::native_fixture::config("repair");
+        config.environment.insert(
+            "CDR_REPAIR_RPC_LOG".into(),
+            temp.path().join("rpc.jsonl").to_string_lossy().into(),
+        );
+        config
+            .environment
+            .insert("CDR_REPAIR_MODE".into(), "idle".into());
+        let factory_config = config.clone();
+        let server = Arc::new(
+            cdr_app_server::ResidentAppServer::start(config)
+                .await
+                .unwrap(),
+        );
+        let state = Arc::new(Mutex::new(CodexSelectionState::default()));
+        let paths = RuntimePaths {
+            root: PathBuf::new(),
+            codex_home: PathBuf::new(),
+            mirror_db: PathBuf::new(),
+            state_db: PathBuf::new(),
+            bridge_state: PathBuf::new(),
+            log_db: PathBuf::new(),
+            global_state: PathBuf::new(),
+            session_index: PathBuf::new(),
+            archived_sessions: PathBuf::new(),
+            maintenance_backup_root: PathBuf::new(),
+            attachment_dir: PathBuf::new(),
+            codex_exe: PathBuf::new(),
+            codex_exe_source: PathSource::Environment,
+            codex_selection: None,
+        };
+        {
+            // Failed/cancelled (dead marker, unpublished) entries are pruned before any commit.
+            let mut state = state.lock().unwrap();
+            for id in [1000, 1001] {
+                state.stage(
+                    id,
+                    PendingCodexSelection {
+                        selection: None,
+                        paths: paths.clone(),
+                        handoff: Weak::new(),
+                    },
+                );
+            }
+            assert_eq!(server.config_commit_snapshot(), (0, Vec::new()));
+            state.sync_with_server(&server);
+            assert!(state.pending.is_empty());
+            assert!(state.active_paths.is_none());
+        }
+
+        // A concurrent sync inside the immediate factory (ID allocated, selection staged,
+        // not yet published to the server config) must keep the in-flight selection.
+        let make_factory = |exe: &str,
+                            fail: bool,
+                            handoff: Weak<()>|
+         -> Arc<
+            dyn Fn(u64) -> Result<cdr_app_server::AppServerConfig, cdr_app_server::AppServerError>
+                + Send
+                + Sync,
+        > {
+            let (state, server, config) = (
+                Arc::clone(&state),
+                Arc::clone(&server),
+                factory_config.clone(),
+            );
+            let mut paths = paths.clone();
+            paths.codex_exe = PathBuf::from(exe);
+            Arc::new(move |id: u64| {
+                let mut state = state.lock().unwrap();
+                state.stage(
+                    id,
+                    PendingCodexSelection {
+                        selection: None,
+                        paths: paths.clone(),
+                        handoff: handoff.clone(),
+                    },
+                );
+                let unpublished = !server.config_commit_snapshot().1.contains(&id);
+                state.sync_with_server(&server);
+                if !unpublished || !state.pending.contains_key(&id) {
+                    return Err(cdr_app_server::AppServerError::StartupHeld(
+                        "in-flight selection was pruned before publication".into(),
+                    ));
+                }
+                if fail {
+                    return Err(cdr_app_server::AppServerError::StartupHeld("drift".into()));
+                }
+                Ok(config.clone())
+            })
+        };
+        let handoff = Arc::new(());
+        let factory = make_factory("promoted.exe", false, Arc::downgrade(&handoff));
+        assert!(
+            server
+                .force_restart_with_factory_if_quiescent(factory)
+                .await
+                .unwrap()
+        );
+        drop(handoff);
+        {
+            let mut state = state.lock().unwrap();
+            state.sync_with_server(&server);
+            assert!(state.pending.is_empty());
+            assert_eq!(
+                state.active_paths.as_ref().map(|p| p.codex_exe.clone()),
+                Some(PathBuf::from("promoted.exe"))
+            );
+        }
+
+        // A failing in-flight factory is dropped once the restart call returns.
+        let handoff = Arc::new(());
+        let factory = make_factory("failed.exe", true, Arc::downgrade(&handoff));
+        assert!(
+            server
+                .force_restart_with_factory_if_quiescent(factory)
+                .await
+                .is_err()
+        );
+        drop(handoff);
+        {
+            let mut state = state.lock().unwrap();
+            state.sync_with_server(&server);
+            assert!(state.pending.is_empty());
+            assert_eq!(
+                state.active_paths.as_ref().map(|p| p.codex_exe.clone()),
+                Some(PathBuf::from("promoted.exe"))
+            );
+        }
+        assert!(server.config_commit_snapshot().1.is_empty());
+        server.close().await.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn marker_dropped_after_stale_snapshot_still_promotes_on_next_sync() {
+        use super::{CodexSelectionState, PendingCodexSelection};
+        use crate::runtime_paths::{PathSource, RuntimePaths};
+        use std::path::PathBuf;
+        use std::sync::{Arc, Weak};
+        let paths = |exe: &str| RuntimePaths {
+            root: PathBuf::new(),
+            codex_home: PathBuf::new(),
+            mirror_db: PathBuf::new(),
+            state_db: PathBuf::new(),
+            bridge_state: PathBuf::new(),
+            log_db: PathBuf::new(),
+            global_state: PathBuf::new(),
+            session_index: PathBuf::new(),
+            archived_sessions: PathBuf::new(),
+            maintenance_backup_root: PathBuf::new(),
+            attachment_dir: PathBuf::new(),
+            codex_exe: PathBuf::from(exe),
+            codex_exe_source: PathSource::Environment,
+            codex_selection: None,
+        };
+        let mut state = CodexSelectionState::default();
+        let handoff = Arc::new(());
+        state.stage(
+            1,
+            PendingCodexSelection {
+                selection: None,
+                paths: paths("promoted.exe"),
+                handoff: Arc::downgrade(&handoff),
+            },
+        );
+        state.stage(
+            2,
+            PendingCodexSelection {
+                selection: None,
+                paths: paths("failed.exe"),
+                handoff: Weak::new(),
+            },
+        );
+        // Snapshot taken while ID 1 is unpublished; the server then commits it and the restart
+        // task drops its marker before this sync finishes.
+        state.sync_with_snapshot(move || {
+            let previous_snapshot = (0, Vec::new());
+            drop(handoff);
+            previous_snapshot
+        });
+        assert!(state.pending.contains_key(&1));
+        assert!(!state.pending.contains_key(&2));
+        state.sync_with_snapshot(|| (1, Vec::new()));
+        assert!(state.pending.is_empty());
+        assert_eq!(
+            state.active_paths.map(|p| p.codex_exe),
+            Some(PathBuf::from("promoted.exe"))
+        );
+    }
+
     #[test]
     fn reload_environment_picks_up_codex_exe_changes_and_preserves_codex_home() {
         let dir = tempfile::tempdir().unwrap();
@@ -1095,7 +1374,7 @@ mod reload_tests {
         let db_path = dir.path().join("discord_mirror.sqlite");
         let exe_path = std::env::current_exe().unwrap();
         std::fs::write(&env_path, "CODEX_EXE=\n").unwrap();
-        std::fs::write(&db_path, b"").unwrap();
+        std::fs::write(&db_path, b"SQLite format 3\0").unwrap();
         let exe_sha = super::sha256_file_stream_lower(&exe_path).unwrap();
         let valid_cap = serde_json::json!({
             "protocol": "cdr-artifact-capabilities-v1",
@@ -1112,7 +1391,7 @@ mod reload_tests {
         let required_path = dir
             .path()
             .join(".codex_discord_rust.compatibility.required");
-        let write_contract = |db: &std::path::Path, c_sha: &str| {
+        let write_contract = |db: &std::path::Path, c_sha: &str, cap_path: &std::path::Path| {
             let contract = serde_json::json!({
                 "protocol": "cdr-runtime-launch-v1",
                 "root": dir.path(),
@@ -1129,7 +1408,7 @@ mod reload_tests {
             let contract_sha = super::sha256_file_stream_lower(&contract_path).unwrap();
             std::fs::write(&required_path, format!("{contract_sha}\n")).unwrap();
         };
-        write_contract(&db_path, &cap_sha);
+        write_contract(&db_path, &cap_sha, &cap_path);
 
         let ctx = CodexReloadContext::new(
             dir.path().to_owned(),
@@ -1145,26 +1424,50 @@ mod reload_tests {
         assert!(ctx.reload_environment().is_ok());
 
         // P0: mismatched database_path fails closed.
+        let other_db = dir.path().join("other.sqlite");
+        std::fs::write(&other_db, b"SQLite format 3\0").unwrap();
         let wrong_db_ctx = CodexReloadContext::new(
             dir.path().to_owned(),
             env_path.clone(),
-            dir.path().join("other.sqlite"),
+            other_db,
             BTreeMap::new(),
             codex_home,
             false,
         )
         .with_process_codex_exe(None);
-        assert!(wrong_db_ctx.reload_environment().is_err());
+        let err = wrong_db_ctx.reload_environment().unwrap_err().to_string();
+        assert!(
+            err.contains("database_path 바인딩이 실제 런타임 경로와 불일치"),
+            "distinct valid DB must fail on binding mismatch, not file absence: {err}"
+        );
+
+        #[cfg(windows)]
+        {
+            let junction = dir.path().join("cap-link");
+            let target = dir.path().join("cap-target");
+            std::fs::create_dir(&target).unwrap();
+            std::fs::copy(&cap_path, target.join("capabilities.json")).unwrap();
+            let output = std::process::Command::new("cmd.exe")
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&target)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            write_contract(&db_path, &cap_sha, &junction.join("capabilities.json"));
+            let err = ctx.reload_environment().unwrap_err();
+            assert!(err.to_string().contains("reparse"), "{err}");
+        }
 
         // P0: empty `{}` capability manifest fails closed even if its SHA matches.
         std::fs::write(&cap_path, "{}\n").unwrap();
         let empty_cap_sha = super::sha256_file_stream_lower(&cap_path).unwrap();
-        write_contract(&db_path, &empty_cap_sha);
+        write_contract(&db_path, &empty_cap_sha, &cap_path);
         assert!(ctx.reload_environment().is_err());
 
         // Restore valid capability, then drift .env -> fails closed (H2).
         std::fs::write(&cap_path, &valid_cap).unwrap();
-        write_contract(&db_path, &cap_sha);
+        write_contract(&db_path, &cap_sha, &cap_path);
         std::fs::write(&env_path, "CODEX_EXE=C:\\other\\codex.exe\n").unwrap();
         let err = ctx.reload_environment().unwrap_err();
         assert!(
@@ -1175,7 +1478,7 @@ mod reload_tests {
         // P0: DB file missing even when path matches contract MUST fail closed (H2).
         std::fs::write(&env_path, "CODEX_EXE=\n").unwrap();
         std::fs::write(&cap_path, &valid_cap).unwrap();
-        write_contract(&db_path, &cap_sha);
+        write_contract(&db_path, &cap_sha, &cap_path);
         std::fs::remove_file(&db_path).unwrap();
         assert!(
             ctx.reload_environment().is_err(),

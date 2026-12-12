@@ -17,13 +17,11 @@ where
     Fut: Future<Output = Result<(), AppServerError>>,
 {
     let _guard = server.restart_lock.lock().await;
-    let dropped_pending = server
-        .config
-        .lock()
-        .expect("resident config lock")
-        .pending
-        .take();
-    drop(dropped_pending);
+    {
+        let mut cfg = server.config.lock().expect("resident config lock");
+        cfg.pending.take();
+        cfg.fallback_pending.clear();
+    }
     let plan = server.state.prepare_close();
     server.stop_forwarders().await;
     let mut first_error = None;
