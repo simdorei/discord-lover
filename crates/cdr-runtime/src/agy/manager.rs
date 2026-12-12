@@ -136,6 +136,7 @@ impl AgyManager {
             provisioning: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cleaning: None,
             cleanup_started: None,
+            cleanup_timed_out_from: None,
         };
         let task = tokio::spawn(async move {
             use futures_util::FutureExt;
@@ -243,6 +244,7 @@ struct Manager {
     provisioning: Arc<std::sync::atomic::AtomicBool>,
     cleaning: Option<JoinHandle<Result<()>>>,
     cleanup_started: Option<tokio::time::Instant>,
+    cleanup_timed_out_from: Option<Phase>,
 }
 fn shutdown_requested(shutdown: &watch::Receiver<bool>) -> bool {
     *shutdown.borrow() || shutdown.has_changed().is_err()
@@ -473,7 +475,7 @@ impl Manager {
                 Some(failure)=self.failures.recv()=>{
                     if let Some(service)=self.handle.service() {service.close_admission().await;let _=service.stop_all();}
                     self.view.transition(Phase::FaultedCleaning,failure);
-                    self.cancel.store(true,std::sync::atomic::Ordering::Release);self.cleanup_started=Some(tokio::time::Instant::now());
+                    self.cancel.store(true,std::sync::atomic::Ordering::Release);self.cleanup_started=Some(tokio::time::Instant::now());self.cleanup_timed_out_from=None;
                     if let Some(worker)=&self.worker {let _=worker.stop.send(true);}
                     self.publish();
                 }
@@ -524,6 +526,12 @@ impl Manager {
         }
         if let Some(service) = self.handle.service() {
             confirmed &= service.processes.cleanup_all().await.is_ok();
+            let model_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !service.models.background_idle() && tokio::time::Instant::now() < model_deadline
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            confirmed &= service.models.background_idle();
         }
         let worker = self.handle.ownership.worker()?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -628,6 +636,7 @@ impl Manager {
                     .refresh(&self.resources.mirror_db)
                     .await?;
                 self.cleanup_started = None;
+                self.cleanup_timed_out_from = None;
                 let writer = self.writer.as_ref().ok_or_else(|| {
                     AgyError::Invalid("AGY 설정 작성 권한을 확인할 수 없습니다.".into())
                 })?;
@@ -687,6 +696,7 @@ impl Manager {
             } => {
                 self.cancel
                     .store(true, std::sync::atomic::Ordering::Release);
+                self.cleanup_timed_out_from = None;
                 if immediate {
                     self.cleanup_started = Some(tokio::time::Instant::now());
                 }
@@ -761,6 +771,7 @@ impl Manager {
                     self.publish();
                 }
                 Err(error) => {
+                    self.cleanup_timed_out_from = None;
                     self.view
                         .transition(Phase::FaultedBlocked, error.to_string());
                     self.publish();
@@ -849,6 +860,7 @@ impl Manager {
         if self.cleaning.as_ref().is_some_and(JoinHandle::is_finished) {
             let result = self.cleaning.take().expect("finished cleanup").await;
             if !matches!(result, Ok(Ok(()))) {
+                self.cleanup_timed_out_from = None;
                 self.view.transition(
                     Phase::FaultedBlocked,
                     "AGY 소유 프로세스 종료 미확인. 다시 켜기를 보류합니다.",
@@ -869,17 +881,39 @@ impl Manager {
             && !self.quiescent()
             && matches!(self.view.phase, Phase::Draining | Phase::FaultedCleaning)
         {
+            self.cleanup_timed_out_from = Some(self.view.phase);
             self.view.transition(Phase::FaultedBlocked,"AGY 정리가 5초 안에 확인되지 않았습니다. 소유 작업 정리 완료 전 다시 켜기를 보류합니다.");
             self.publish();
         }
-        if matches!(self.view.phase, Phase::Draining | Phase::FaultedCleaning) && self.quiescent() {
-            let phase = if self.view.phase == Phase::Draining {
-                Phase::Off
-            } else {
-                Phase::Faulted
-            };
-            self.view.transition(phase, self.view.detail.clone());
-            self.publish();
+        if self.quiescent() {
+            match self.view.phase {
+                Phase::Draining => {
+                    self.cleanup_started = None;
+                    self.cleanup_timed_out_from = None;
+                    self.view.transition(Phase::Off, self.view.detail.clone());
+                    self.publish();
+                }
+                Phase::FaultedCleaning => {
+                    self.cleanup_started = None;
+                    self.cleanup_timed_out_from = None;
+                    self.view
+                        .transition(Phase::Faulted, self.view.detail.clone());
+                    self.publish();
+                }
+                Phase::FaultedBlocked => {
+                    if let Some(origin) = self.cleanup_timed_out_from.take() {
+                        self.cleanup_started = None;
+                        let (phase, detail) = if origin == Phase::Draining {
+                            (Phase::Off, "AGY 정리가 완료되었습니다.")
+                        } else {
+                            (Phase::Faulted, "AGY 장애 정리가 완료되었습니다.")
+                        };
+                        self.view.transition(phase, detail);
+                        self.publish();
+                    }
+                }
+                _ => {}
+            }
         }
     }
     async fn login(&mut self) -> Result<()> {

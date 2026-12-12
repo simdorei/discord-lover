@@ -8,8 +8,13 @@ use std::{
 /// Upper bound on configured projects, including live `!project add`s.
 pub const MAX_PROJECTS: usize = 20;
 
-/// Baseline values accepted by `session/set_config_option` `thought_level`.
-pub const THOUGHT_LEVELS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+/// Values accepted by `session/set_config_option` `thought_level` and model tier suffixes.
+pub const THOUGHT_LEVELS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
+
+#[must_use]
+pub fn is_valid_thought_level(level: &str) -> bool {
+    THOUGHT_LEVELS.contains(&level)
+}
 
 /// Optional local CLI configuration. No bot token or Google credentials live here.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -162,10 +167,10 @@ impl AgyConfig {
         if self
             .thought_level
             .as_deref()
-            .is_some_and(|level| !THOUGHT_LEVELS.contains(&level))
+            .is_some_and(|level| !is_valid_thought_level(level))
         {
             return Err(AgyError::Invalid(
-                "AGY thought_level must be low, medium, high or xhigh".into(),
+                "AGY thought_level must be none, low, medium, high, xhigh or max".into(),
             ));
         }
         Ok(())

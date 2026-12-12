@@ -36,6 +36,10 @@ impl AgyRouting {
         })
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "interaction ownership classification, autocomplete authorization, and ACK/lease admission form one cohesive ingress sequence"
+    )]
     pub(super) async fn process_interaction(
         &self,
         item: InteractionWork,
@@ -81,20 +85,25 @@ impl AgyRouting {
             return Ok(());
         }
         let event = &item.envelope.event.0;
-        if event.kind == InteractionType::ApplicationCommandAutocomplete {
-            let catalog = self.autocomplete_catalog();
-            return acknowledge(
-                self.interactions.as_ref(),
-                event,
-                &autocomplete(event, catalog.as_ref()),
-                deadline,
-            )
-            .await;
-        }
         let allowed = self.allowed(
             event.guild_id.map(twilight_model::id::Id::get),
             event.author_id().map(twilight_model::id::Id::get),
         );
+        if event.kind == InteractionType::ApplicationCommandAutocomplete {
+            let authorized = !busy
+                && allowed
+                && owner == Owner::Agy
+                && item.observed_generation == self.manager.status().generation
+                && item.generation.is_some()
+                && item.generation == self.generation();
+            let response = if authorized {
+                let catalog = self.autocomplete_catalog();
+                autocomplete(event, catalog.as_ref())
+            } else {
+                cdr_discord::responses::autocomplete_response()
+            };
+            return acknowledge(self.interactions.as_ref(), event, &response, deadline).await;
+        }
         let action = slash_action(event);
         let control = action.is_control();
         let mut text = if allowed {
@@ -112,7 +121,13 @@ impl AgyRouting {
             && (item.envelope.tag == InteractionIngressTag::Normal || action == Action::Stop)
             && let Some(service) = self.manager.lease()
         {
-            let lane = if control { &self.control } else { &self.normal };
+            let lane = if action == Action::Stop {
+                &self.stop
+            } else if control {
+                &self.control
+            } else {
+                &self.normal
+            };
             // Reserve completion capacity before promising receipt. The ACK
             // slot is released as soon as the acknowledged work is queued.
             if let Ok(permit) = lane.try_reserve() {

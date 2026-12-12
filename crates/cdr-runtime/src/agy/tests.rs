@@ -294,6 +294,22 @@ async fn model_and_thinking_commands_update_live_config_session_and_settings_fil
         (session_model().await, saved().model, saved().thought_level),
         (None, None, None)
     );
+    // L3: `max` and `none` are accepted consistently, while an invalid config fails
+    // validation before mutating in-memory state.
+    send(12, f.thread, "!thinking max").await;
+    assert!(reply().starts_with("AGY 추론 수준을 max(으)로 변경했습니다."));
+    assert_eq!(f.service.config().unwrap().thought_level.as_deref(), Some("max"));
+    assert_eq!(saved().thought_level.as_deref(), Some("max"));
+    let invalid = f
+        .service
+        .update_config(|c| c.thought_level = Some("unsupported-tier".into()))
+        .await;
+    assert!(invalid.is_err(), "invalid thought_level must be rejected");
+    assert_eq!(
+        f.service.config().unwrap().thought_level.as_deref(),
+        Some("max"),
+        "failed validation must not mutate live in-memory config"
+    );
 }
 
 #[tokio::test]

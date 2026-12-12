@@ -109,6 +109,7 @@ async fn failed_result_and_sibling_panic_join_process_db_and_handlers_before_rec
         provisioning: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         cleaning: None,
         cleanup_started: None,
+        cleanup_timed_out_from: None,
     };
     manager.view.phase = Phase::FaultedCleaning;
     manager.cache(settings(root, false));

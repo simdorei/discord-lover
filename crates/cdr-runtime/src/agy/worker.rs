@@ -278,6 +278,7 @@ fn stopped(service: &AgyRuntime, job: &Job) -> bool {
 
 const EDIT_INTERVAL: Duration = Duration::from_millis(1500);
 const TYPING_INTERVAL: Duration = Duration::from_secs(7);
+const PROGRESS_FINISH_BUDGET: Duration = Duration::from_millis(1500);
 
 struct TurnOutput {
     full_text: String,
@@ -559,11 +560,15 @@ async fn with_card(
             .lock()
             .map(|c| c.finished(headline))
             .unwrap_or_default();
-        if let Err(error) = service
-            .messenger
-            .edit_progress(target, message, &text)
-            .await
-        {
+        let final_edit = service.messenger.edit_progress(target, message, &text);
+        let edit_result = if service.draining.load(Ordering::Acquire) || stopped(service, job) {
+            tokio::time::timeout(PROGRESS_FINISH_BUDGET, final_edit)
+                .await
+                .unwrap_or_else(|_| Err(AgyError::Discord("progress final edit timed out during drain".into())))
+        } else {
+            final_edit.await
+        };
+        if let Err(error) = edit_result {
             eprintln!(
                 "agy_progress_final_edit_failed request={} error={error}",
                 job.id
@@ -584,6 +589,10 @@ async fn with_card(
 }
 
 /// Runs the job's turn, then each steered follow-up on the same conversation.
+#[allow(
+    clippy::too_many_lines,
+    reason = "turn loop coordinates ACP execution, bounded progress UI teardown, and steer continuity"
+)]
 async fn turns(
     service: &AgyRuntime,
     job: &Job,
@@ -639,22 +648,39 @@ async fn turns(
             },
         );
         let (done_tx, done_rx) = watch::channel(false);
+        let mut progress_done = done_rx.clone();
         let (outcome, ()) = tokio::join!(
             async {
                 let outcome = run.await;
-                let _ = done_tx.send(true);
+                done_tx.send_replace(true);
                 outcome
             },
-            show_progress(
-                service.messenger.as_ref(),
-                target,
-                message,
-                card,
-                &stream,
-                &card_changed,
-                &stream_changed,
-                done_rx,
-            ),
+            async {
+                let progress = show_progress(
+                    service.messenger.as_ref(),
+                    target,
+                    message,
+                    card,
+                    &stream,
+                    &card_changed,
+                    &stream_changed,
+                    done_rx,
+                );
+                // Bound progress UI teardown independently after ACP finishes so slow
+                // Discord HTTP never blocks AGY shutdown into FaultedBlocked (M10).
+                tokio::pin!(progress);
+                tokio::select! {
+                    () = &mut progress => {}
+                    () = async {
+                        while !*progress_done.borrow() {
+                            if progress_done.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(PROGRESS_FINISH_BUDGET).await;
+                    } => {}
+                }
+            },
         );
         let can_continue = matches!(outcome, Ok(_) | Err(AgyError::Stopped));
         let Some(steer) = take_steer_or_close(service, job, can_continue)? else {

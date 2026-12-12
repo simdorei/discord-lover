@@ -819,4 +819,123 @@ while ($true) {
         );
         processes.cleanup_all().await.unwrap();
     }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "multi-turn ACP fixture verifies default effort resolution and retry after transient RPC failure"
+    )]
+    async fn failed_or_unknown_default_reset_is_not_cached_as_applied() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("reset-fail-acp.ps1");
+        let mode_file = temp.path().join("effort_mode.txt");
+        std::fs::write(&mode_file, "ok").unwrap();
+        std::fs::write(
+            &script,
+            r#"
+$log = Join-Path $PSScriptRoot 'acp.log'
+$modePath = Join-Path $PSScriptRoot 'effort_mode.txt'
+function Log($text) {
+  $f = [System.IO.File]::Open($log, 'Append', 'Write', 'ReadWrite')
+  $b = [System.Text.Encoding]::UTF8.GetBytes($text + "`n")
+  $f.Write($b, 0, $b.Length)
+  $f.Close()
+}
+if ($args.Count -ge 2 -and $args[0] -eq '-p' -and $args[1] -eq '/model') {
+  [Console]::Out.WriteLine('{"status":"SUCCESS","command":{"name":"model","data":{"id":"future-9-nova-high","effort":"medium"}}}')
+  exit 0
+}
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ($null -eq $line) { break }
+  Log $line
+  $m = $line | ConvertFrom-Json
+  $head = '{"jsonrpc":"2.0","id":' + $m.id + ','
+  $sid = $m.params.sessionId
+  switch ($m.method) {
+    'initialize' { [Console]::Out.WriteLine($head + '"result":{"protocolVersion":1}}') }
+    'session/new' {
+      # Intentionally omit default thought_level so reset must resolve it via CLI.
+      [Console]::Out.WriteLine($head + '"result":{"sessionId":"dyn-2","models":{"availableModels":[{"modelId":"future-9-nova-high","name":"Future 9 Nova"}],"currentModelId":"future-9-nova-high"}}}')
+    }
+    'session/set_model' { [Console]::Out.WriteLine($head + '"result":{}}') }
+    'session/set_config_option' {
+      $mode = (Get-Content $modePath -Raw).Trim()
+      if ($mode -eq 'fail') {
+        [Console]::Out.WriteLine($head + '"error":{"code":-32000,"message":"transient"}}')
+      } else {
+        [Console]::Out.WriteLine($head + '"result":{}}')
+      }
+    }
+    'session/prompt' {
+      [Console]::Out.WriteLine('{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"' + $sid + '","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}')
+      [Console]::Out.WriteLine($head + '"result":{"stopReason":"end_turn"}}')
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+        let mut config = config(script, temp.path());
+        config.thought_level = Some("xhigh".into());
+        let processes = Processes::default();
+        let catalog = ModelCatalog::new();
+        let (_sender, stop) = watch::channel(false);
+
+        // Turn 1: apply xhigh successfully; default_model is known, default_thought_level is None.
+        execute_with_catalog(
+            &config,
+            "first",
+            None,
+            temp.path(),
+            stop.clone(),
+            &processes,
+            Some(&catalog),
+            |_| std::future::ready(Ok(())),
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        // Turn 2: reset thought_level to default while RPC fails -> must NOT cache None as applied.
+        std::fs::write(&mode_file, "fail").unwrap();
+        config.thought_level = None;
+        execute_with_catalog(
+            &config,
+            "second",
+            Some("dyn-2"),
+            temp.path(),
+            stop.clone(),
+            &processes,
+            Some(&catalog),
+            |_| std::future::ready(Ok(())),
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        // Turn 3: RPC recovers -> because Turn 2 failure was not cached, Turn 3 retries reset!
+        std::fs::write(&mode_file, "ok").unwrap();
+        execute_with_catalog(
+            &config,
+            "third",
+            Some("dyn-2"),
+            temp.path(),
+            stop,
+            &processes,
+            Some(&catalog),
+            |_| std::future::ready(Ok(())),
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        let text = log(temp.path());
+        assert_eq!(
+            text.matches(r#""value":"medium""#).count(),
+            2,
+            "reset to CLI default effort must be attempted on Turn 2 and retried on Turn 3: {text}"
+        );
+        processes.cleanup_all().await.unwrap();
+    }
 }

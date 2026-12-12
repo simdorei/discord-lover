@@ -23,6 +23,15 @@ use tokio::{
 use twilight_http::Client;
 mod interaction;
 
+fn strip_leading_bot_mention(text: &str, bot: u64) -> &str {
+    for prefix in [format!("<@{bot}>"), format!("<@!{bot}>")] {
+        if let Some(rest) = text.strip_prefix(&prefix) {
+            return rest.trim_start();
+        }
+    }
+    text
+}
+
 struct MessageWork {
     envelope: MessageIngress,
     bot: u64,
@@ -61,6 +70,7 @@ pub(crate) struct AgyRouting {
     remote: Arc<dyn MirrorTransport>,
     normal: mpsc::Sender<Work>,
     control: mpsc::Sender<Work>,
+    stop: mpsc::Sender<Work>,
     lookup: mpsc::Sender<Work>,
     recovery: mpsc::Sender<Work>,
     acknowledgments: mpsc::Sender<Work>,
@@ -112,6 +122,7 @@ impl AgyRouting {
     ) -> ManagedRouting {
         let (normal, nrx) = mpsc::channel(32);
         let (control, crx) = mpsc::channel(16);
+        let (stop, srx) = mpsc::channel(16);
         let (lookup, lrx) = mpsc::channel(32);
         let (recovery, rrx) = mpsc::channel(8);
         let (acknowledgments, arx) = mpsc::channel(64);
@@ -123,6 +134,7 @@ impl AgyRouting {
             remote,
             normal,
             control,
+            stop,
             lookup,
             recovery,
             acknowledgments,
@@ -130,7 +142,15 @@ impl AgyRouting {
             messenger,
         };
         let mut tasks = Vec::new();
-        for (receiver, limit) in [(nrx, 4), (crx, 4), (lrx, 2), (rrx, 1), (arx, 64), (brx, 64)] {
+        for (receiver, limit) in [
+            (nrx, 4),
+            (crx, 4),
+            (srx, 4),
+            (lrx, 2),
+            (rrx, 1),
+            (arx, 64),
+            (brx, 64),
+        ] {
             let service = service.clone();
             let shutdown = shutdown.clone();
             tasks.push(tokio::spawn(async move {
@@ -183,29 +203,30 @@ impl AgyRouting {
         {
             return None;
         }
-        let trimmed = message.content.trim_start();
-        let control = [
-            "!stop",
-            "!status",
-            "!where",
-            "!help",
-            "!model",
-            "!thinking",
-            "!effort",
-            "!thought",
-            "!usage",
-            "!context",
-            "!list",
-            "!archived_list",
-            "!archive_list",
-            "!archive",
-            "!resume",
-            "!unarchive",
-            "!runners",
-            "!doctor",
-        ]
-        .iter()
-        .any(|prefix| trimmed.starts_with(prefix));
+        let trimmed = strip_leading_bot_mention(message.content.trim_start(), bot);
+        let is_stop = trimmed.split_whitespace().next() == Some("!stop");
+        let control = is_stop
+            || [
+                "!status",
+                "!where",
+                "!help",
+                "!model",
+                "!thinking",
+                "!effort",
+                "!thought",
+                "!usage",
+                "!context",
+                "!list",
+                "!archived_list",
+                "!archive_list",
+                "!archive",
+                "!resume",
+                "!unarchive",
+                "!runners",
+                "!doctor",
+            ]
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix));
         let work = Work::Message(MessageWork {
             envelope,
             bot,
@@ -216,6 +237,8 @@ impl AgyRouting {
         });
         let lane = if owner == Owner::Uncertain {
             &self.lookup
+        } else if is_stop {
+            &self.stop
         } else if control {
             &self.control
         } else {
@@ -224,7 +247,7 @@ impl AgyRouting {
         if let Err(error) = lane.try_send(work)
             && let Work::Message(item) = error.into_inner()
         {
-            let _ = self.control.try_send(Work::BusyMessage(item));
+            let _ = self.rejections.try_send(Work::BusyMessage(item));
         }
         None
     }

@@ -313,3 +313,39 @@ async fn real_windows_pipe_identity_replay_oversize_disconnect_and_runtime_chang
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn locked_control_marker_times_out_cleanly_without_leaving_temp_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let held_lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(root.join(MARKER_LOCK))
+        .unwrap();
+    held_lock.lock().unwrap();
+    let marker = root.join(MARKER);
+    let (_stop, mut shutdown) = watch::channel(false);
+    let mut listener = None;
+    let err = persist_control_marker(
+        marker.clone(),
+        b"{}".to_vec(),
+        &mut listener,
+        &mut shutdown,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("timed out"), "{err}");
+    assert!(!marker.exists());
+    // Worker thread exited and dropped its NamedTempFile before returning.
+    let leftover: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .filter_map(std::result::Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name != MARKER_LOCK)
+        .collect();
+    assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
+    drop(held_lock);
+}

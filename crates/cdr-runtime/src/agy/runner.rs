@@ -332,6 +332,10 @@ async fn connect(
     Ok(TurnGuard::claim(&acp))
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "per-field model and thought_level resolution and RPC confirmation stay together so applied cache updates remain atomic"
+)]
 async fn apply_session_settings(
     acp: &Acp,
     config: &AgyConfig,
@@ -346,21 +350,18 @@ async fn apply_session_settings(
     if previous.as_ref() == Some(&desired) {
         return Ok(());
     }
-    // Failures keep the session usable on the CLI defaults; they are cached
-    // too, so a rejected model is retried only after the next change.
-    let reset_model = desired.0.is_none()
-        && previous
-            .as_ref()
-            .is_some_and(|(old_model, _)| old_model.is_some());
-    let reset_level = desired.1.is_none()
-        && previous
-            .as_ref()
-            .is_some_and(|(_, old_level)| old_level.is_some());
+    let (prev_model, prev_level) = previous.unwrap_or((None, None));
+    let reset_model = desired.0.is_none() && prev_model.is_some();
+    let reset_level = desired.1.is_none() && prev_level.is_some();
     let (mut default_model, mut default_level) = lock(&acp.default_settings)?.clone();
-    if ((reset_model && default_model.is_none()) || (reset_level && default_level.is_none()))
+    let need_model = reset_model && default_model.is_none();
+    let need_level = reset_level && default_level.is_none();
+    if (need_model || need_level)
         && let Some(catalog) = catalog
     {
-        let (cli_model, cli_level) = catalog.resolve_cli_default(&config.executable).await;
+        let (cli_model, cli_level) = catalog
+            .resolve_cli_default(&config.executable, need_model, need_level)
+            .await;
         if default_model.is_none() {
             default_model = cli_model;
         }
@@ -376,37 +377,74 @@ async fn apply_session_settings(
             }
         }
     }
-    let model_to_send = desired
-        .0
-        .as_deref()
-        .or_else(|| reset_model.then_some(default_model.as_deref()).flatten());
-    if let Some(model) = model_to_send
-        && let Err(error) = acp
-            .call(
-                "session/set_model",
-                json!({"sessionId":session,"modelId":model}),
-            )
-            .await
-    {
-        eprintln!("agy_set_model_failed model={model} error={error}");
+    let mut applied_model = prev_model.clone();
+    let mut model_changed = false;
+    if desired.0 != prev_model {
+        let model_to_send = desired
+            .0
+            .as_deref()
+            .or_else(|| reset_model.then_some(default_model.as_deref()).flatten());
+        match model_to_send {
+            Some(model) => {
+                match acp
+                    .call(
+                        "session/set_model",
+                        json!({"sessionId":session,"modelId":model}),
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        applied_model.clone_from(&desired.0);
+                        model_changed = true;
+                    }
+                    Err(error) => {
+                        eprintln!("agy_set_model_failed model={model} error={error}");
+                    }
+                }
+            }
+            None if reset_model => {
+                eprintln!("agy_reset_model_default_unknown session={session}");
+            }
+            None => {
+                applied_model = None;
+            }
+        }
     }
-    // Models that encode the level in their ID (e.g. claude-opus-5-5-high)
-    // reject this option; that is expected and harmless.
-    let level_to_send = desired
-        .1
-        .as_deref()
-        .or_else(|| reset_level.then_some(default_level.as_deref()).flatten());
-    if let Some(level) = level_to_send
-        && let Err(error) = acp
-            .call(
-                "session/set_config_option",
-                json!({"sessionId":session,"configId":"thought_level","value":level}),
-            )
-            .await
-    {
-        eprintln!("agy_set_thought_level_failed level={level} error={error}");
+    let mut applied_level = prev_level.clone();
+    if desired.1 != prev_level || (model_changed && desired.1.is_some()) {
+        // Models that encode the level in their ID (e.g. claude-opus-5-5-high)
+        // reject this option; unconfirmed overrides remain uncached so a later
+        // turn or model change can retry cleanly.
+        let level_to_send = desired
+            .1
+            .as_deref()
+            .or_else(|| reset_level.then_some(default_level.as_deref()).flatten());
+        match level_to_send {
+            Some(level) => {
+                match acp
+                    .call(
+                        "session/set_config_option",
+                        json!({"sessionId":session,"configId":"thought_level","value":level}),
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        applied_level.clone_from(&desired.1);
+                    }
+                    Err(error) => {
+                        eprintln!("agy_set_thought_level_failed level={level} error={error}");
+                    }
+                }
+            }
+            None if reset_level => {
+                eprintln!("agy_reset_thought_level_default_unknown session={session}");
+            }
+            None => {
+                applied_level = None;
+            }
+        }
     }
-    lock(&acp.applied)?.insert(session.to_owned(), desired);
+    lock(&acp.applied)?.insert(session.to_owned(), (applied_model, applied_level));
     Ok(())
 }
 

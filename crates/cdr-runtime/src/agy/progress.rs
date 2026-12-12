@@ -2,12 +2,16 @@
 //! into one Discord message that the worker edits in place.
 use serde_json::Value;
 use std::{
+    collections::{HashMap, VecDeque},
     fmt::Write,
     time::{Duration, Instant},
 };
 
 const THOUGHT_TAIL: usize = 240;
 const SHOWN_TOOLS: usize = 6;
+const MAX_COMPLETED_TOOLS: usize = 12;
+const MAX_STORED_TOOL_NAME: usize = 48;
+const MAX_STORED_TOOL_TITLE: usize = 128;
 const MAX_CARD: usize = 1800;
 pub(super) const STREAM_LIMIT: usize = 1850;
 pub(super) const STREAM_START_DELAY: Duration = Duration::from_millis(1500);
@@ -22,6 +26,7 @@ pub(crate) fn format_elapsed(duration: Duration) -> String {
 }
 
 struct Tool {
+    seq: usize,
     id: String,
     name: String,
     title: String,
@@ -37,7 +42,9 @@ pub(crate) struct Card {
     started: Instant,
     last_activity: Instant,
     thought: String,
-    tools: Vec<Tool>,
+    active_tools: HashMap<String, Tool>,
+    completed_tools: VecDeque<Tool>,
+    total_tools: usize,
     thought_tokens: Option<u64>,
     steer: Option<String>,
 }
@@ -86,7 +93,9 @@ impl Card {
             started: now,
             last_activity: now,
             thought: String::new(),
-            tools: Vec::new(),
+            active_tools: HashMap::new(),
+            completed_tools: VecDeque::new(),
+            total_tools: 0,
             thought_tokens: None,
             steer: None,
         }
@@ -123,16 +132,17 @@ impl Card {
     ) {
         let now = Instant::now();
         self.last_activity = now;
-        if let Some(tool) = self.tools.iter_mut().find(|t| t.id == id) {
-            // Updates may carry only the changed fields.
-            for (slot, value) in [
-                (&mut tool.name, name),
-                (&mut tool.title, title),
-                (&mut tool.status, status),
-            ] {
-                if let Some(value) = value {
-                    *slot = value;
-                }
+        let bounded_name = name.map(|v| head(&v, MAX_STORED_TOOL_NAME));
+        let bounded_title = title.map(|v| head(&v, MAX_STORED_TOOL_TITLE));
+        if let Some(tool) = self.active_tools.get_mut(id) {
+            if let Some(value) = bounded_name {
+                tool.name = value;
+            }
+            if let Some(value) = bounded_title {
+                tool.title = value;
+            }
+            if let Some(value) = status {
+                tool.status = value;
             }
             if matches!(tool.status.as_str(), "completed" | "failed") {
                 if let Some(duration) = duration_override {
@@ -140,20 +150,53 @@ impl Card {
                 } else if tool.finished.is_none() {
                     tool.finished = Some(now.saturating_duration_since(tool.started));
                 }
+                if let Some(done_tool) = self.active_tools.remove(id) {
+                    self.push_completed_tool(done_tool);
+                }
             }
-        } else {
-            let status = status.unwrap_or_else(|| "in_progress".into());
-            let finished = matches!(status.as_str(), "completed" | "failed")
-                .then(|| duration_override.unwrap_or(Duration::ZERO));
-            self.tools.push(Tool {
-                id: id.to_owned(),
-                name: name.unwrap_or_default(),
-                title: title.unwrap_or_default(),
-                status,
-                started: now,
-                finished,
-            });
+            return;
         }
+        if let Some(tool) = self.completed_tools.iter_mut().rev().find(|t| t.id == id) {
+            if let Some(value) = bounded_name {
+                tool.name = value;
+            }
+            if let Some(value) = bounded_title {
+                tool.title = value;
+            }
+            if let Some(value) = status {
+                tool.status = value;
+            }
+            if let Some(duration) = duration_override {
+                tool.finished = Some(duration);
+            }
+            return;
+        }
+        let seq = self.total_tools;
+        self.total_tools = self.total_tools.saturating_add(1);
+        let status = status.unwrap_or_else(|| "in_progress".into());
+        let is_done = matches!(status.as_str(), "completed" | "failed");
+        let finished = is_done.then(|| duration_override.unwrap_or(Duration::ZERO));
+        let tool = Tool {
+            seq,
+            id: id.to_owned(),
+            name: bounded_name.unwrap_or_default(),
+            title: bounded_title.unwrap_or_default(),
+            status,
+            started: now,
+            finished,
+        };
+        if is_done {
+            self.push_completed_tool(tool);
+        } else {
+            self.active_tools.insert(id.to_owned(), tool);
+        }
+    }
+
+    fn push_completed_tool(&mut self, tool: Tool) {
+        while self.completed_tools.len() >= MAX_COMPLETED_TOOLS {
+            self.completed_tools.pop_front();
+        }
+        self.completed_tools.push_back(tool);
     }
 
     /// Folds one update in; `true` when the visible card changed.
@@ -209,8 +252,14 @@ impl Card {
     }
 
     fn tool_lines(&self, text: &mut String) {
-        let skip = self.tools.len().saturating_sub(SHOWN_TOOLS);
-        for tool in &self.tools[skip..] {
+        let mut recent: Vec<&Tool> = self
+            .completed_tools
+            .iter()
+            .chain(self.active_tools.values())
+            .collect();
+        recent.sort_by_key(|tool| tool.seq);
+        let skip = recent.len().saturating_sub(SHOWN_TOOLS);
+        for tool in &recent[skip..] {
             let icon = match tool.status.as_str() {
                 "completed" => "✅",
                 "failed" => "❌",
@@ -260,7 +309,7 @@ impl Card {
         } else {
             let _ = write!(text, "\n💭 생각 중: {thought}");
         }
-        if !self.tools.is_empty() {
+        if self.total_tools > 0 {
             text.push_str("\n🔧 도구 실행:");
             self.tool_lines(&mut text);
         }
@@ -274,14 +323,14 @@ impl Card {
             format!(
                 "{headline} ({} · 도구 {}회",
                 format_elapsed(self.started.elapsed()),
-                self.tools.len()
+                self.total_tools
             )
         } else {
             format!(
                 "{headline} ({} · {} · 도구 {}회",
                 self.label,
                 format_elapsed(self.started.elapsed()),
-                self.tools.len()
+                self.total_tools
             )
         };
         if let Some(tokens) = self.thought_tokens {
@@ -370,7 +419,7 @@ impl LiveStream {
                 if self.all_received.len() > start && !self.all_received[start..].trim().is_empty()
                 {
                     if self.active_message.is_some()
-                        && self.all_received[self.committed_end..].trim() == self.active_text
+                        && self.all_received[self.committed_end..].trim_end() == self.active_text
                     {
                         self.seal_to(self.all_received.len(), now);
                         return false;
@@ -406,7 +455,9 @@ impl LiveStream {
             let segment_sealed = self.sealed_end > self.committed_end || final_flush;
             if self.active_message.is_none() {
                 let raw = &self.all_received[self.committed_end..target_end];
-                let lead = raw.len() - raw.trim_start().len();
+                // Strip only blank separator newlines between rolled-over messages so
+                // leading spaces/tabs (e.g. Python/YAML indentation) are preserved (L5).
+                let lead = raw.len() - raw.trim_start_matches(['\r', '\n']).len();
                 if lead > 0 {
                     self.committed_end += lead;
                     self.sealed_end = self.sealed_end.max(self.committed_end);
@@ -434,15 +485,21 @@ impl LiveStream {
             }
             let (text, seal, next_byte) = if over_limit {
                 let split_at = split_prefix_end(slice, STREAM_LIMIT);
-                let head = slice[..split_at].trim();
-                if head.is_empty() {
+                let head = slice[..split_at].trim_end();
+                if head.trim().is_empty() {
                     debug_assert!(self.active_message.is_none());
                     self.seal_to(self.committed_end + split_at, now);
                     continue;
                 }
                 (head.to_owned(), true, self.committed_end + split_at)
             } else {
-                (slice.trim().to_owned(), segment_sealed, target_end)
+                let trimmed = slice.trim_end();
+                let next_byte = if segment_sealed {
+                    target_end
+                } else {
+                    self.committed_end + trimmed.len()
+                };
+                (trimmed.to_owned(), segment_sealed, next_byte)
             };
             if let Some(message) = self.active_message {
                 if text == self.active_text {
@@ -518,7 +575,7 @@ impl LiveStream {
         if self.active_message.is_some()
             && !segment_sealed
             && slice.chars().count() <= STREAM_LIMIT
-            && (self.active_end == target_end || slice.trim() == self.active_text)
+            && (self.active_end == target_end || slice.trim_end() == self.active_text)
         {
             return None;
         }
@@ -536,11 +593,16 @@ impl LiveStream {
         if !full_text.starts_with(&self.all_received) {
             return Some(full_text);
         }
-        if !self.disabled && self.active_message.is_some() && self.active_end == full_text.len() {
+        // Always advance from the highest confirmed byte offset (active_end covers an
+        // already-created live message whose subsequent edit failed — M9).
+        let confirmed_end = self.active_end.max(self.committed_end);
+        if confirmed_end >= full_text.len() {
             return None;
         }
-        let rest = full_text[self.committed_end..].trim();
-        (!rest.is_empty()).then_some(rest)
+        let rest = full_text[confirmed_end..]
+            .trim_start_matches(['\r', '\n'])
+            .trim_end();
+        (!rest.trim().is_empty()).then_some(rest)
     }
 
     fn seal_to(&mut self, next_byte: usize, now: Instant) {
@@ -828,5 +890,62 @@ mod tests {
             rem.chars().count(),
             "Summary:\n첫 문단".chars().count() + 1900 - STREAM_LIMIT
         );
+    }
+
+    #[test]
+    fn live_stream_edit_failure_after_create_returns_only_unsent_suffix() {
+        let mut stream = LiveStream::new();
+        let t0 = Instant::now();
+        stream.apply(
+            &json!({"sessionUpdate":"agent_message_chunk","content":{"text":"첫 문장\n    "}}),
+            t0,
+        );
+        let t1 = t0 + STREAM_START_DELAY;
+        let op1 = stream.next_op(t1, false).expect("create first live msg");
+        assert!(matches!(op1, StreamOp::Create { ref text, .. } if text == "첫 문장"));
+        stream.record_success(&op1, Some(9002), t1);
+
+        // Second chunk triggers an Edit on 9002, which fails on Discord.
+        stream.apply(
+            &json!({"sessionUpdate":"agent_message_chunk","content":{"text":"second_line()"}}),
+            t1 + Duration::from_secs(2),
+        );
+        let op2 = stream
+            .next_op(t1 + Duration::from_secs(2), false)
+            .expect("edit existing msg");
+        assert!(matches!(op2, StreamOp::Edit { message: 9002, .. }));
+        stream.record_failure();
+
+        let full = "첫 문장\n    second_line()";
+        assert_eq!(stream.remaining_unsent(full), Some("    second_line()"));
+    }
+
+    #[test]
+    fn live_stream_rollover_preserves_code_indentation() {
+        let mut stream = LiveStream::new();
+        let t0 = Instant::now();
+        let line1 = "a".repeat(1840);
+        let line2 = "    return True";
+        let full = format!("{line1}\n{line2}");
+        stream.apply(
+            &json!({"sessionUpdate":"agent_message_chunk","content":{"text": full}}),
+            t0,
+        );
+        let op1 = stream.next_op(t0, false).expect("first sealed chunk");
+        assert!(matches!(op1, StreamOp::Create { ref text, seal: true, .. } if text == &line1));
+        stream.record_success(&op1, Some(9002), t0);
+
+        let op2 = stream
+            .next_op(t0 + STREAM_START_DELAY, false)
+            .expect("second chunk keeps leading spaces");
+        assert_eq!(
+            op2,
+            StreamOp::Create {
+                text: "    return True".into(),
+                seal: false,
+                next_byte: full.len(),
+            }
+        );
+        assert_eq!(stream.remaining_unsent(&full), Some("    return True"));
     }
 }

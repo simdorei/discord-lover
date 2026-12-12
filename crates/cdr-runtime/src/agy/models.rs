@@ -1,11 +1,11 @@
 //! Dynamic AGY model catalog populated from `agy models` and ACP session responses.
-use super::runner::process;
+use super::{config, runner::process};
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -15,7 +15,6 @@ pub(crate) const CACHE_TTL: Duration = Duration::from_mins(10);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_CLI_OUTPUT_BYTES: u64 = 256 * 1024;
 pub(crate) const FALLBACK_THOUGHT_LEVELS: [&str; 4] = ["low", "medium", "high", "xhigh"];
-const KNOWN_TIER_ORDER: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
 const DEFAULT_TIER_FALLBACKS: [&str; 6] = ["high", "medium", "low", "xhigh", "max", "none"];
 
 #[must_use]
@@ -54,7 +53,7 @@ fn derive_bases_and_tiers(models: &[ModelEntry]) -> (Vec<String>, Vec<String>) {
     for entry in models {
         if let Some((base, tier)) = entry.id.rsplit_once('-')
             && !base.is_empty()
-            && KNOWN_TIER_ORDER.contains(&tier)
+            && config::is_valid_thought_level(tier)
         {
             if !models.iter().any(|m| m.id == base) {
                 push_unique(&mut bases, base);
@@ -62,7 +61,7 @@ fn derive_bases_and_tiers(models: &[ModelEntry]) -> (Vec<String>, Vec<String>) {
             push_unique(&mut seen_tiers, tier);
         }
     }
-    let tiers: Vec<String> = KNOWN_TIER_ORDER
+    let tiers: Vec<String> = config::THOUGHT_LEVELS
         .iter()
         .filter(|tier| seen_tiers.iter().any(|seen| seen == **tier))
         .map(|tier| (*tier).to_owned())
@@ -158,9 +157,11 @@ impl ModelSnapshot {
                             for choice in choices {
                                 if let Some(val) =
                                     choice.get("value").and_then(Value::as_str).map(str::trim)
-                                    && !val.is_empty()
                                 {
-                                    push_unique(&mut config_tiers, &val.to_ascii_lowercase());
+                                    let lower = val.to_ascii_lowercase();
+                                    if config::is_valid_thought_level(&lower) {
+                                        push_unique(&mut config_tiers, &lower);
+                                    }
                                 }
                             }
                         }
@@ -169,8 +170,8 @@ impl ModelSnapshot {
                                 .get("currentValue")
                                 .and_then(Value::as_str)
                                 .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_ascii_lowercase);
+                                .map(str::to_ascii_lowercase)
+                                .filter(|s| config::is_valid_thought_level(s));
                         }
                     }
                     _ => {}
@@ -221,8 +222,8 @@ impl ModelSnapshot {
             .get("effort")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase);
+            .map(str::to_ascii_lowercase)
+            .filter(|s| config::is_valid_thought_level(s));
         (id.is_some() || effort.is_some()).then_some((id, effort))
     }
 
@@ -258,7 +259,7 @@ impl ModelSnapshot {
     #[must_use]
     pub(crate) fn model_tier<'a>(&self, model: &'a str) -> Option<&'a str> {
         let (_, tier) = model.rsplit_once('-')?;
-        (self.is_valid_thought_level(tier) || KNOWN_TIER_ORDER.contains(&tier)).then_some(tier)
+        (self.is_valid_thought_level(tier) || config::is_valid_thought_level(tier)).then_some(tier)
     }
 
     #[must_use]
@@ -270,7 +271,7 @@ impl ModelSnapshot {
             model
         } else {
             let (base, tier) = model.rsplit_once('-')?;
-            if !self.is_valid_thought_level(tier) && !KNOWN_TIER_ORDER.contains(&tier) {
+            if !self.is_valid_thought_level(tier) && !config::is_valid_thought_level(tier) {
                 return None;
             }
             base
@@ -357,12 +358,15 @@ struct CatalogState {
     snapshot: ModelSnapshot,
     fetched_at: Option<Instant>,
     last_error: Option<String>,
+    refresh_epoch: u64,
+    last_refresh_result: Option<(PathBuf, std::result::Result<ModelSnapshot, String>)>,
 }
 
 pub(crate) struct ModelCatalog {
     state: RwLock<CatalogState>,
     refresh_lock: tokio::sync::Mutex<()>,
     bg_inflight: AtomicBool,
+    active_cli_ops: Arc<AtomicUsize>,
     cancel: watch::Sender<bool>,
 }
 
@@ -379,6 +383,31 @@ impl Drop for ClearBgInflight {
     }
 }
 
+struct ActiveCliGuard(Arc<AtomicUsize>);
+impl ActiveCliGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+impl Drop for ActiveCliGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct AbortOnDrop {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
+}
+
 struct KillOnDrop(Option<process::Child>);
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
@@ -392,25 +421,58 @@ impl Drop for KillOnDrop {
 async fn fetch_cli_output(
     executable: &Path,
     args: &[String],
-    timeout: Duration,
+    deadline: tokio::time::Instant,
+    active_cli_ops: &Arc<AtomicUsize>,
 ) -> std::result::Result<String, String> {
     #[cfg(test)]
     if std::env::current_exe().ok().as_deref() == Some(executable) {
         return Err("test binary is not an AGY CLI executable".into());
     }
-    if !executable.is_absolute() || !executable.is_file() {
+    if !executable.is_absolute() {
         return Err("AGY executable path is unavailable".into());
     }
-    let cwd = executable.parent().unwrap_or_else(|| Path::new("."));
-    let (child, stdin, stdout, mut stderr) = process::launch_piped(executable, args, cwd)
-        .map_err(|e| format!("failed to launch AGY CLI: {e}"))?;
+    if tokio::time::Instant::now() >= deadline {
+        return Err("AGY CLI 조회 시간이 초과되었습니다.".into());
+    }
+    // `_call_op` is declared before `guard` so `KillOnDrop` finishes terminating the
+    // child before `active_cli_ops` reaches zero.
+    let _call_op = ActiveCliGuard::enter(active_cli_ops);
+    let aborted = Arc::new(AtomicBool::new(false));
+    let mut abort_guard = AbortOnDrop {
+        flag: Arc::clone(&aborted),
+        armed: true,
+    };
+    let exe = executable.to_path_buf();
+    let args_owned = args.to_vec();
+    let launch_op = ActiveCliGuard::enter(active_cli_ops);
+    let launch_task = tokio::task::spawn_blocking(move || {
+        let _launch_op = launch_op;
+        if aborted.load(Ordering::Acquire) {
+            return Err("AGY CLI 조회가 취소되었습니다.".to_owned());
+        }
+        if !exe.is_file() {
+            return Err("AGY executable path is unavailable".to_owned());
+        }
+        let cwd = exe.parent().unwrap_or_else(|| Path::new("."));
+        let (child, stdin, stdout, stderr) = process::launch_piped(&exe, &args_owned, cwd)
+            .map_err(|e| format!("failed to launch AGY CLI: {e}"))?;
+        let guard = KillOnDrop(Some(child));
+        if aborted.load(Ordering::Acquire) {
+            drop((stdin, stdout, stderr, guard));
+            return Err("AGY CLI 조회가 취소되었습니다.".to_owned());
+        }
+        Ok((guard, stdin, stdout, stderr))
+    });
+    let (mut guard, stdin, stdout, mut stderr) = tokio::time::timeout_at(deadline, launch_task)
+        .await
+        .map_err(|_| "AGY CLI 조회 시간이 초과되었습니다.".to_owned())?
+        .map_err(|_| "AGY CLI 실행 작업이 비정상 종료되었습니다.".to_owned())??;
+    abort_guard.armed = false;
     drop(stdin);
     // Diagnostics may contain credentials: drain stderr unread to avoid pipe deadlock.
     tokio::spawn(async move {
         let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
     });
-    let mut guard = KillOnDrop(Some(child));
-    let deadline = tokio::time::Instant::now() + timeout;
     let mut bytes = Vec::new();
     tokio::time::timeout_at(deadline, async {
         stdout
@@ -456,12 +518,19 @@ impl ModelCatalog {
             state: RwLock::new(CatalogState::default()),
             refresh_lock: tokio::sync::Mutex::new(()),
             bg_inflight: AtomicBool::new(false),
+            active_cli_ops: Arc::new(AtomicUsize::new(0)),
             cancel,
         }
     }
 
     pub(crate) fn cancel_background(&self) {
-        let _ = self.cancel.send(true);
+        let _ = self.cancel.send_replace(true);
+    }
+
+    #[must_use]
+    pub(crate) fn background_idle(&self) -> bool {
+        !self.bg_inflight.load(Ordering::Acquire)
+            && self.active_cli_ops.load(Ordering::Acquire) == 0
     }
 
     #[must_use]
@@ -515,21 +584,53 @@ impl ModelCatalog {
         }
     }
 
-    pub(crate) async fn refresh_from_cli(
+    async fn refresh_from_cli_inner(
         &self,
         executable: &Path,
+        force: bool,
     ) -> std::result::Result<ModelSnapshot, String> {
-        let _guard = self.refresh_lock.lock().await;
-        let result = fetch_cli_output(executable, &["models".into()], FETCH_TIMEOUT)
-            .await
-            .and_then(|stdout| {
-                let parsed = ModelSnapshot::parse_cli_tsv(&stdout);
-                if parsed.is_empty() {
-                    Err("AGY CLI에서 사용 가능한 모델 목록을 찾지 못했습니다.".into())
-                } else {
-                    Ok(parsed)
-                }
-            });
+        let deadline = tokio::time::Instant::now() + FETCH_TIMEOUT;
+        let observed_epoch = self.state.read().map_or(0, |s| s.refresh_epoch);
+        let mut cancel = self.cancel.subscribe();
+        if *cancel.borrow() {
+            return Err("AGY가 종료 중입니다.".into());
+        }
+        let _guard = tokio::select! {
+            biased;
+            _ = cancel.changed() => return Err("AGY가 종료 중입니다.".into()),
+            acquired = tokio::time::timeout_at(deadline, self.refresh_lock.lock()) => {
+                acquired.map_err(|_| "AGY CLI 조회 시간이 초과되었습니다.".to_owned())?
+            }
+        };
+        if let Ok(state) = self.state.read() {
+            if state.refresh_epoch != observed_epoch
+                && let Some((last_exe, last_res)) = &state.last_refresh_result
+                && last_exe == executable
+            {
+                return last_res.clone();
+            }
+            if !force
+                && state.fetched_at.is_some_and(|t| t.elapsed() < CACHE_TTL)
+                && !state.snapshot.is_empty()
+            {
+                return Ok(state.snapshot.clone());
+            }
+        }
+        let args = ["models".into()];
+        let result = tokio::select! {
+            biased;
+            _ = cancel.changed() => return Err("AGY가 종료 중입니다.".into()),
+            out = fetch_cli_output(executable, &args, deadline, &self.active_cli_ops) => {
+                out.and_then(|stdout| {
+                    let parsed = ModelSnapshot::parse_cli_tsv(&stdout);
+                    if parsed.is_empty() {
+                        Err("AGY CLI에서 사용 가능한 모델 목록을 찾지 못했습니다.".into())
+                    } else {
+                        Ok(parsed)
+                    }
+                })
+            }
+        };
         match result {
             Ok(mut parsed) => {
                 if let Ok(mut state) = self.state.write() {
@@ -542,16 +643,27 @@ impl ModelCatalog {
                     state.snapshot = parsed.clone();
                     state.fetched_at = Some(Instant::now());
                     state.last_error = None;
+                    state.refresh_epoch = state.refresh_epoch.saturating_add(1);
+                    state.last_refresh_result = Some((executable.to_path_buf(), Ok(parsed.clone())));
                 }
                 Ok(parsed)
             }
             Err(error) => {
                 if let Ok(mut state) = self.state.write() {
                     state.last_error = Some(error.clone());
+                    state.refresh_epoch = state.refresh_epoch.saturating_add(1);
+                    state.last_refresh_result = Some((executable.to_path_buf(), Err(error.clone())));
                 }
                 Err(error)
             }
         }
+    }
+
+    pub(crate) async fn refresh_from_cli(
+        &self,
+        executable: &Path,
+    ) -> std::result::Result<ModelSnapshot, String> {
+        self.refresh_from_cli_inner(executable, true).await
     }
 
     pub(crate) async fn ensure_fresh(
@@ -562,14 +674,15 @@ impl ModelCatalog {
         if !force && !self.is_stale() && !self.snapshot().is_empty() {
             return (self.snapshot(), None);
         }
-        match self.refresh_from_cli(executable).await {
+        match self.refresh_from_cli_inner(executable, force).await {
             Ok(snap) => (snap, None),
             Err(err) => (self.snapshot(), Some(err)),
         }
     }
 
     pub(crate) fn spawn_background_refresh(self: &Arc<Self>, executable: PathBuf) {
-        if *self.cancel.borrow() || (!self.is_stale() && !self.snapshot().is_empty()) {
+        let mut cancel = self.cancel.subscribe();
+        if *cancel.borrow() || (!self.is_stale() && !self.snapshot().is_empty()) {
             return;
         }
         if self
@@ -579,17 +692,21 @@ impl ModelCatalog {
         {
             return;
         }
+        let clear = ClearBgInflight(Arc::clone(self));
+        if *cancel.borrow() {
+            drop(clear);
+            return;
+        }
         let catalog = Arc::clone(self);
-        let mut cancel = self.cancel.subscribe();
         tokio::spawn(async move {
-            let _clear = ClearBgInflight(Arc::clone(&catalog));
+            let _clear = clear;
             if *cancel.borrow() {
                 return;
             }
             tokio::select! {
                 biased;
                 _ = cancel.changed() => {}
-                _ = catalog.refresh_from_cli(&executable) => {}
+                _ = catalog.refresh_from_cli_inner(&executable, false) => {}
             }
         });
     }
@@ -598,9 +715,17 @@ impl ModelCatalog {
     pub(crate) async fn resolve_cli_default(
         &self,
         executable: &Path,
+        need_model: bool,
+        need_effort: bool,
     ) -> (Option<String>, Option<String>) {
         let current = self.snapshot();
-        if current.default_model.is_some() {
+        if (!need_model || current.default_model.is_some())
+            && (!need_effort || current.default_thought_level.is_some())
+        {
+            return (current.default_model, current.default_thought_level);
+        }
+        let mut cancel = self.cancel.subscribe();
+        if *cancel.borrow() {
             return (current.default_model, current.default_thought_level);
         }
         let args = [
@@ -609,11 +734,17 @@ impl ModelCatalog {
             "--output-format".into(),
             "json".into(),
         ];
-        let Ok(stdout) = fetch_cli_output(executable, &args, FETCH_TIMEOUT).await else {
-            return (None, None);
+        let deadline = tokio::time::Instant::now() + FETCH_TIMEOUT;
+        let fetched = tokio::select! {
+            biased;
+            _ = cancel.changed() => return (current.default_model, current.default_thought_level),
+            out = fetch_cli_output(executable, &args, deadline, &self.active_cli_ops) => out,
+        };
+        let Ok(stdout) = fetched else {
+            return (current.default_model, current.default_thought_level);
         };
         let Some((model, effort)) = ModelSnapshot::parse_cli_default_model(&stdout) else {
-            return (None, None);
+            return (current.default_model, current.default_thought_level);
         };
         if let Ok(mut state) = self.state.write() {
             if model.is_some() {
@@ -623,7 +754,10 @@ impl ModelCatalog {
                 state.snapshot.default_thought_level.clone_from(&effort);
             }
         }
-        (model, effort)
+        (
+            model.or(current.default_model),
+            effort.or(current.default_thought_level),
+        )
     }
 }
 
@@ -830,7 +964,7 @@ exit 2
         assert_eq!(snap.models[0].id, "future-9-nova-high");
         assert!(!catalog.is_stale());
 
-        let defaults = catalog.resolve_cli_default(&script).await;
+        let defaults = catalog.resolve_cli_default(&script, true, true).await;
         assert_eq!(
             defaults,
             (Some("future-9-nova-high".into()), Some("high".into()))
@@ -858,8 +992,41 @@ exit 2
 
         let cancelled = Arc::new(ModelCatalog::new());
         cancelled.cancel_background();
-        cancelled.spawn_background_refresh(script);
+        cancelled.spawn_background_refresh(script.clone());
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(cancelled.snapshot().is_empty());
+        assert!(cancelled.background_idle());
+
+        // Concurrent forced refreshes coalesce into a single CLI invocation (M12).
+        let counter_script = temp.path().join("counted-agy.ps1");
+        let counter_file = temp.path().join("invocations.log");
+        std::fs::write(
+            &counter_script,
+            r#"
+Add-Content -Path (Join-Path $PSScriptRoot 'invocations.log') -Value '1'
+Start-Sleep -Milliseconds 300
+[Console]::Out.WriteLine("future-9-nova-high`tFuture 9 Nova (High)")
+exit 0
+"#,
+        )
+        .unwrap();
+        let coalesced = Arc::new(ModelCatalog::new());
+        let (r1, r2, r3) = tokio::join!(
+            coalesced.refresh_from_cli(&counter_script),
+            coalesced.refresh_from_cli(&counter_script),
+            coalesced.refresh_from_cli(&counter_script),
+        );
+        assert_eq!(r1.unwrap().models.len(), 1);
+        assert_eq!(r2.unwrap().models.len(), 1);
+        assert_eq!(r3.unwrap().models.len(), 1);
+        let calls = std::fs::read_to_string(&counter_file)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(
+            calls, 1,
+            "concurrent refreshes must coalesce into one CLI execution"
+        );
+        assert!(coalesced.background_idle());
     }
 }

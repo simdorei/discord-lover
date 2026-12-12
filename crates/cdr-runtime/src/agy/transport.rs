@@ -1,7 +1,7 @@
 use super::{AgyError, Result};
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use twilight_http::Client;
-use twilight_model::id::Id;
+use twilight_model::{channel::message::AllowedMentions, id::Id};
 use twilight_model::{
     application::interaction::Interaction, http::interaction::InteractionResponse,
 };
@@ -105,6 +105,7 @@ impl Messenger for DiscordMessenger {
     fn send_progress<'a>(&'a self, channel: u64, text: &'a str) -> ProgressFuture<'a> {
         Box::pin(async move {
             let channel = channel_id(channel)?;
+            let no_mentions = AllowedMentions::default();
             let message = discord(
                 "progress message",
                 tokio::time::timeout(Duration::from_secs(10), async {
@@ -112,6 +113,7 @@ impl Messenger for DiscordMessenger {
                         .0
                         .create_message(channel)
                         .content(text)
+                        .allowed_mentions(Some(&no_mentions))
                         .await
                         .map_err(|e| e.to_string())?;
                     response.model().await.map_err(|e| e.to_string())
@@ -125,10 +127,12 @@ impl Messenger for DiscordMessenger {
         Box::pin(async move {
             let message = Id::new_checked(message)
                 .ok_or_else(|| AgyError::Invalid("zero AGY message id".into()))?;
+            let no_mentions = AllowedMentions::default();
             let request = self
                 .0
                 .update_message(channel_id(channel)?, message)
-                .content(Some(text));
+                .content(Some(text))
+                .allowed_mentions(Some(&no_mentions));
             discord(
                 "progress edit",
                 tokio::time::timeout(Duration::from_secs(10), request).await,

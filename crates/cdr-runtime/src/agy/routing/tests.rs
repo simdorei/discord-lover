@@ -143,6 +143,107 @@ async fn expired_interaction_cannot_resolve_rooms_or_accept_execution() {
     assert_eq!(fixture.remote.reads.load(Ordering::SeqCst), before);
     assert!(fixture.service.quiescent());
 }
+
+#[tokio::test]
+async fn unauthorized_autocomplete_returns_empty_without_triggering_cli_refresh() {
+    struct CaptureAutocomplete(Arc<std::sync::Mutex<Vec<usize>>>);
+    impl Interactions for CaptureAutocomplete {
+        fn acknowledge<'a>(
+            &'a self,
+            _: &'a twilight_model::application::interaction::Interaction,
+            response: &'a twilight_model::http::interaction::InteractionResponse,
+        ) -> crate::agy::transport::SendFuture<'a> {
+            let count = response
+                .data
+                .as_ref()
+                .and_then(|d| d.choices.as_ref())
+                .map_or(0, Vec::len);
+            self.0.lock().unwrap().push(count);
+            Box::pin(async { Ok(()) })
+        }
+        fn update<'a>(
+            &'a self,
+            _: &'a twilight_model::application::interaction::Interaction,
+            _: &'a str,
+        ) -> crate::agy::transport::SendFuture<'a> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let mut fixture = fixture_preloaded_routing_snapshot().await;
+    fixture.service.models.seed(
+        crate::agy::models::ModelSnapshot::parse_cli_tsv(
+            "secret-local-model-high\tSecret Local Model (High)\n",
+        ),
+    );
+    let mut restricted_policy = (*fixture.service.policy).clone();
+    restricted_policy.allowed_user_ids = std::collections::BTreeSet::from([7]);
+    let policy = Arc::new(restricted_policy);
+    Arc::get_mut(&mut fixture.service).unwrap().policy = Arc::clone(&policy);
+    let (manager, _status, _failures) = routing_handle(
+        Some(Arc::clone(&fixture.service)),
+        Arc::clone(&fixture.service.ownership),
+        Phase::Ready,
+    );
+    let captured_choices: Arc<std::sync::Mutex<Vec<usize>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (stop, rx) = watch::channel(false);
+    let lanes_owner = AgyRouting::start_with_adapters(
+        manager,
+        policy,
+        Arc::new(CaptureAutocomplete(Arc::clone(&captured_choices))),
+        rx,
+        Arc::clone(&fixture.service.remote),
+        fixture.messages.clone(),
+    );
+    let make_auto = |user_id: &str| -> InteractionCreate {
+        serde_json::from_value(serde_json::json!({
+            "application_id":"2","authorizing_integration_owners":{},
+            "id":"9100","token":"fixture","type":4,"guild_id":"1",
+            "channel_id":fixture.thread.to_string(),
+            "user":{"id":user_id,"username":"u","discriminator":"0001","avatar":null},
+            "data":{"id":"5","name":"model","type":1,"options":[{"name":"model","type":3,"value":"","focused":true}]}
+        }))
+        .unwrap()
+    };
+    let (gateway, mut lanes) = GatewayIngress::new(GatewayIngressConfig::default()).unwrap();
+    let (resume, _) = mpsc::channel(4);
+    let _ = gateway.publish(
+        Event::InteractionCreate(Box::new(make_auto("999"))),
+        Instant::now(),
+    );
+    let env_unauth = lanes.normal_interactions.recv().await.unwrap();
+    assert!(
+        lanes_owner
+            .routing
+            .interaction(env_unauth, resume.clone())
+            .is_none()
+    );
+    let _ = gateway.publish(
+        Event::InteractionCreate(Box::new(make_auto("7"))),
+        Instant::now(),
+    );
+    let env_auth = lanes.normal_interactions.recv().await.unwrap();
+    assert!(
+        lanes_owner
+            .routing
+            .interaction(env_auth, resume)
+            .is_none()
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while captured_choices.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let counts = captured_choices.lock().unwrap().clone();
+    assert_eq!(counts[0], 0, "unauthorized user must receive empty choices");
+    assert!(counts[1] >= 1, "authorized user receives catalog choices");
+    stop.send(true).unwrap();
+    lanes_owner
+        .join(Instant::now() + Duration::from_secs(1))
+        .await
+        .unwrap();
+}
 #[derive(Clone, Debug, serde::Serialize)]
 struct Measurement {
     mode: String,

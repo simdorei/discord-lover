@@ -526,6 +526,7 @@ async fn live_revision_is_adopted_only_while_ready_and_never_reenables_off() {
         provisioning: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         cleaning: None,
         cleanup_started: None,
+        cleanup_timed_out_from: None,
     };
     manager.cache(writer.snapshot().unwrap().unwrap());
     manager.view.phase = Phase::Ready;

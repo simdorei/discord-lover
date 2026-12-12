@@ -11,9 +11,9 @@ use twilight_model::{
     http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
 };
 
-const HELP: &str = "AGY 전용 채널입니다. 프로젝트 채널에 질문하면 새 대화가 생기고, 대화 안에서는 이어서 답합니다.\n!new 질문 · !task 질문 · !ask 질문 · !interview 질문 · !stop · !status · !list [개수] · !archived_list [개수] · !archive · !resume\n실행 중인 대화에 메시지(또는 !steer 지시)를 보내면 현재 단계를 중단하고 새 지시로 이어서 실행합니다.\n/model [model] [effort] · !model [모델ID|default] [low|medium|high|xhigh|default] · !thinking [low|medium|high|xhigh|default] (별칭 !effort · !thought)\n/usage [days] (!usage [일수]) · /context [all_threads] [limit] (!context [개수]) · /runners (!runners) · /doctor (!doctor)\n!project add 이름 [경로] · !project list (경로 생략 시 ~/.gemini/projects/이름 을 만듭니다)\n/new · /ask · /interview · /stop · /status · /where · /model · /usage · /context · /list · /archived_list · /runners · /doctor 도 사용할 수 있습니다.";
-const MODEL_USAGE: &str = "사용법: /model · !model [refresh] · !model 모델ID [low|medium|high|xhigh|default] · !model default";
-const THINKING_USAGE: &str = "사용법: !thinking low|medium|high|xhigh|default";
+const HELP: &str = "AGY 전용 채널입니다. 프로젝트 채널에 질문하면 새 대화가 생기고, 대화 안에서는 이어서 답합니다.\n!new 질문 · !task 질문 · !ask 질문 · !interview 질문 · !stop · !status · !list [개수] · !archived_list [개수] · !archive · !resume\n실행 중인 대화에 메시지(또는 !steer 지시)를 보내면 현재 단계를 중단하고 새 지시로 이어서 실행합니다.\n/model [model] [effort] · !model [모델ID|default] [none|low|medium|high|xhigh|max|default] · !thinking [none|low|medium|high|xhigh|max|default] (별칭 !effort · !thought)\n/usage [days] (!usage [일수]) · /context [all_threads] [limit] (!context [개수]) · /runners (!runners) · /doctor (!doctor)\n!project add 이름 [경로] · !project list (경로 생략 시 ~/.gemini/projects/이름 을 만듭니다)\n/new · /ask · /interview · /stop · /status · /where · /model · /usage · /context · /list · /archived_list · /runners · /doctor 도 사용할 수 있습니다.";
+const MODEL_USAGE: &str = "사용법: /model · !model [refresh] · !model 모델ID [none|low|medium|high|xhigh|max|default] · !model default";
+const THINKING_USAGE: &str = "사용법: !thinking none|low|medium|high|xhigh|max|default";
 const INTERVIEW_PREFIX: &str = include_str!("../action_executor/interview_prompt.txt");
 
 #[derive(Debug, PartialEq, Eq)]
@@ -88,7 +88,7 @@ impl Action {
 fn parse_effort_token(raw: &str) -> std::result::Result<Option<String>, &'static str> {
     match raw.to_ascii_lowercase().as_str() {
         "default" | "reset" => Ok(None),
-        level if config::THOUGHT_LEVELS.contains(&level) => Ok(Some(level.into())),
+        level if config::is_valid_thought_level(level) => Ok(Some(level.into())),
         _ => Err(THINKING_USAGE),
     }
 }
@@ -1148,6 +1148,9 @@ pub(super) fn autocomplete(
                 .supported_efforts_for(selected_model)
                 .into_iter()
                 .filter(|candidate| {
+                    candidate == "default" || config::is_valid_thought_level(candidate)
+                })
+                .filter(|candidate| {
                     query.is_empty() || candidate.to_ascii_lowercase().contains(&query)
                 })
                 .map(|candidate| CommandOptionChoice {
@@ -1378,6 +1381,14 @@ mod tests {
             );
             assert_eq!(
                 parse(&format!("{command} max")),
+                Action::SetThinking(Some("max".into()))
+            );
+            assert_eq!(
+                parse(&format!("{command} none")),
+                Action::SetThinking(Some("none".into()))
+            );
+            assert_eq!(
+                parse(&format!("{command} turbo")),
                 Action::Reject(THINKING_USAGE)
             );
         }

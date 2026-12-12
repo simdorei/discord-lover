@@ -393,6 +393,8 @@ impl AgyRuntime {
         }
         let mut next = self.config()?;
         edit(&mut next);
+        let candidate = next.clone();
+        self.store.worker.call(move || candidate.validate()).await?;
         *self
             .config
             .write()
@@ -420,6 +422,7 @@ impl AgyRuntime {
             && self.processes.job_count() == 0
             && self.store.worker.idle()
             && self.handlers.load(std::sync::atomic::Ordering::Acquire) == 0
+            && self.models.background_idle()
     }
     pub(super) fn quiescent(&self) -> bool {
         self.work_drained() && self.processes.count() == 0

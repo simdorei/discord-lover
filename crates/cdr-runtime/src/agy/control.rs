@@ -35,7 +35,12 @@ impl Drop for CancelOnDrop {
     }
 }
 
-fn persist_marker_sync(marker: &Path, bytes: &[u8], cancel: &AtomicBool) -> Result<()> {
+fn persist_marker_sync(
+    marker: &Path,
+    bytes: &[u8],
+    cancel: &AtomicBool,
+    deadline: std::time::Instant,
+) -> Result<()> {
     use std::io::Write;
     let parent = marker.parent().expect("marker parent");
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
@@ -47,7 +52,25 @@ fn persist_marker_sync(marker: &Path, bytes: &[u8], cancel: &AtomicBool) -> Resu
         .read(true)
         .write(true)
         .open(parent.join(MARKER_LOCK))?;
-    lock.lock()?;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(AgyError::Invalid(
+                        "AGY control marker write timed out".into(),
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(20)));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
     if cancel.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -140,6 +163,16 @@ async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
     }
 }
 
+async fn join_marker_thread(handle: std::thread::JoinHandle<()>) {
+    let join_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    while !handle.is_finished() && tokio::time::Instant::now() < join_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if handle.is_finished() {
+        let _ = handle.join();
+    }
+}
+
 async fn persist_control_marker(
     marker: PathBuf,
     bytes: Vec<u8>,
@@ -150,10 +183,16 @@ async fn persist_control_marker(
     let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     let thread_cancel = Arc::clone(&cancel);
-    std::thread::Builder::new()
+    let sync_deadline = std::time::Instant::now() + super::blocking::DB_BUDGET;
+    let handle = std::thread::Builder::new()
         .name("agy-control-marker".into())
         .spawn(move || {
-            let _ = tx.send(persist_marker_sync(&marker, &bytes, &thread_cancel));
+            let _ = tx.send(persist_marker_sync(
+                &marker,
+                &bytes,
+                &thread_cancel,
+                sync_deadline,
+            ));
         })?;
     let marker_deadline = tokio::time::Instant::now() + super::blocking::DB_BUDGET;
     let persisted = tokio::select! {
@@ -161,22 +200,26 @@ async fn persist_control_marker(
         () = wait_for_shutdown(shutdown) => {
             cancel.store(true, Ordering::Release);
             drop(listener.take());
+            join_marker_thread(handle).await;
             return Ok(false);
         }
         result = tokio::time::timeout_at(marker_deadline, &mut rx) => result,
     };
+    cancel.store(true, Ordering::Release);
+    join_marker_thread(handle).await;
     match persisted {
         Ok(Ok(Ok(()))) => Ok(true),
-        Ok(Ok(Err(error))) => Err(error),
+        Ok(Ok(Err(error))) => {
+            drop(listener.take());
+            Err(error)
+        }
         Ok(Err(_)) => {
-            cancel.store(true, Ordering::Release);
             drop(listener.take());
             Err(AgyError::Invalid(
                 "AGY control marker worker exited unexpectedly".into(),
             ))
         }
         Err(_) => {
-            cancel.store(true, Ordering::Release);
             drop(listener.take());
             Err(AgyError::Invalid(
                 "AGY control marker write timed out".into(),
