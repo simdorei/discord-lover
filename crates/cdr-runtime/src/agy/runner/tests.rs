@@ -714,4 +714,109 @@ while ($true) {
         );
         processes.cleanup_all().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn acp_session_new_populates_catalog_and_resets_default_without_hardcoding() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("dynamic-acp.ps1");
+        std::fs::write(
+            &script,
+            r#"
+$log = Join-Path $PSScriptRoot 'acp.log'
+function Log($text) {
+  $f = [System.IO.File]::Open($log, 'Append', 'Write', 'ReadWrite')
+  $b = [System.Text.Encoding]::UTF8.GetBytes($text + "`n")
+  $f.Write($b, 0, $b.Length)
+  $f.Close()
+}
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ($null -eq $line) { break }
+  Log $line
+  $m = $line | ConvertFrom-Json
+  $head = '{"jsonrpc":"2.0","id":' + $m.id + ','
+  $sid = $m.params.sessionId
+  switch ($m.method) {
+    'initialize' { [Console]::Out.WriteLine($head + '"result":{"protocolVersion":1}}') }
+    'session/new' {
+      [Console]::Out.WriteLine($head + '"result":{"sessionId":"dyn-1","models":{"availableModels":[{"modelId":"future-9-nova-high","name":"Future 9 Nova (High)"},{"modelId":"claude-opus-9-high","name":"Claude Opus 9 (High)"}],"currentModelId":"future-9-nova-high"},"configOptions":[{"id":"model","currentValue":"future-9-nova","options":[{"value":"future-9-nova","name":"Future 9 Nova"},{"value":"claude-opus-9","name":"Claude Opus 9"}]},{"id":"thought_level","currentValue":"medium","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]}]}}')
+    }
+    'session/set_model' { [Console]::Out.WriteLine($head + '"result":{}}') }
+    'session/set_config_option' { [Console]::Out.WriteLine($head + '"result":{}}') }
+    'session/prompt' {
+      [Console]::Out.WriteLine('{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"' + $sid + '","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}')
+      [Console]::Out.WriteLine($head + '"result":{"stopReason":"end_turn"}}')
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+        let mut config = config(script, temp.path());
+        let processes = Processes::default();
+        let catalog = ModelCatalog::new();
+        let (_sender, stop) = watch::channel(false);
+
+        // Turn 1: `session/new` dynamically populates catalog and default settings.
+        execute_with_catalog(
+            &config,
+            "first",
+            None,
+            temp.path(),
+            stop.clone(),
+            &processes,
+            Some(&catalog),
+            |_| std::future::ready(Ok(())),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let snap = catalog.snapshot();
+        assert_eq!(snap.default_model.as_deref(), Some("future-9-nova-high"));
+        assert_eq!(snap.default_thought_level.as_deref(), Some("medium"));
+        assert!(snap.contains_model("claude-opus-9-high"));
+
+        // Turn 2: switch to explicit model and effort.
+        config.model = Some("claude-opus-9-high".into());
+        config.thought_level = Some("xhigh".into());
+        execute_with_catalog(
+            &config,
+            "second",
+            Some("dyn-1"),
+            temp.path(),
+            stop.clone(),
+            &processes,
+            Some(&catalog),
+            |_| std::future::ready(Ok(())),
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        // Turn 3: reset to CLI default -> sends dynamically observed ACP defaults, not hardcoded IDs.
+        config.model = None;
+        config.thought_level = None;
+        execute_with_catalog(
+            &config,
+            "third",
+            Some("dyn-1"),
+            temp.path(),
+            stop,
+            &processes,
+            Some(&catalog),
+            |_| std::future::ready(Ok(())),
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        let text = log(temp.path());
+        assert!(text.contains(r#""modelId":"future-9-nova-high""#), "{text}");
+        assert!(text.contains(r#""value":"medium""#), "{text}");
+        assert!(
+            !text.contains("gemini-4-neon-high"),
+            "no hardcoded fallback model must be sent: {text}"
+        );
+        processes.cleanup_all().await.unwrap();
+    }
 }

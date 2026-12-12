@@ -4,6 +4,7 @@
 use super::{
     AgyError, Result,
     config::AgyConfig,
+    models::{ModelCatalog, ModelSnapshot},
     processes::{ACP_KEY, Processes},
 };
 use serde_json::{Value, json};
@@ -55,6 +56,8 @@ pub(super) struct Acp {
     /// `(model, thought_level)` last sent per session, so `!model`/`!thinking`
     /// reach an already-loaded session without repeating RPCs every turn.
     applied: Mutex<HashMap<String, Settings>>,
+    /// Live CLI default `(model, thought_level)` observed from ACP `session/new`.
+    default_settings: Mutex<Settings>,
     /// Workspaces granted by `--add-dir` when this server was launched.
     dirs: HashSet<PathBuf>,
     closed: AtomicBool,
@@ -283,6 +286,7 @@ async fn connect(
         sessions: Mutex::default(),
         loaded: Mutex::default(),
         applied: Mutex::default(),
+        default_settings: Mutex::default(),
         dirs: config.projects.iter().map(|p| p.cwd.clone()).collect(),
         closed: AtomicBool::new(false),
         active_turns: AtomicUsize::new(0),
@@ -328,77 +332,134 @@ async fn connect(
     Ok(TurnGuard::claim(&acp))
 }
 
+async fn apply_session_settings(
+    acp: &Acp,
+    config: &AgyConfig,
+    session: &str,
+    catalog: Option<&ModelCatalog>,
+) -> Result<()> {
+    let desired: Settings = (
+        config.model.clone().filter(|m| !m.is_empty()),
+        config.thought_level.clone(),
+    );
+    let previous = lock(&acp.applied)?.get(session).cloned();
+    if previous.as_ref() == Some(&desired) {
+        return Ok(());
+    }
+    // Failures keep the session usable on the CLI defaults; they are cached
+    // too, so a rejected model is retried only after the next change.
+    let reset_model = desired.0.is_none()
+        && previous
+            .as_ref()
+            .is_some_and(|(old_model, _)| old_model.is_some());
+    let reset_level = desired.1.is_none()
+        && previous
+            .as_ref()
+            .is_some_and(|(_, old_level)| old_level.is_some());
+    let (mut default_model, mut default_level) = lock(&acp.default_settings)?.clone();
+    if ((reset_model && default_model.is_none()) || (reset_level && default_level.is_none()))
+        && let Some(catalog) = catalog
+    {
+        let (cli_model, cli_level) = catalog.resolve_cli_default(&config.executable).await;
+        if default_model.is_none() {
+            default_model = cli_model;
+        }
+        if default_level.is_none() {
+            default_level = cli_level;
+        }
+        if let Ok(mut defaults) = acp.default_settings.lock() {
+            if defaults.0.is_none() {
+                defaults.0.clone_from(&default_model);
+            }
+            if defaults.1.is_none() {
+                defaults.1.clone_from(&default_level);
+            }
+        }
+    }
+    let model_to_send = desired
+        .0
+        .as_deref()
+        .or_else(|| reset_model.then_some(default_model.as_deref()).flatten());
+    if let Some(model) = model_to_send
+        && let Err(error) = acp
+            .call(
+                "session/set_model",
+                json!({"sessionId":session,"modelId":model}),
+            )
+            .await
+    {
+        eprintln!("agy_set_model_failed model={model} error={error}");
+    }
+    // Models that encode the level in their ID (e.g. claude-opus-5-5-high)
+    // reject this option; that is expected and harmless.
+    let level_to_send = desired
+        .1
+        .as_deref()
+        .or_else(|| reset_level.then_some(default_level.as_deref()).flatten());
+    if let Some(level) = level_to_send
+        && let Err(error) = acp
+            .call(
+                "session/set_config_option",
+                json!({"sessionId":session,"configId":"thought_level","value":level}),
+            )
+            .await
+    {
+        eprintln!("agy_set_thought_level_failed level={level} error={error}");
+    }
+    lock(&acp.applied)?.insert(session.to_owned(), desired);
+    Ok(())
+}
+
 async fn open_session(
     acp: &Acp,
     config: &AgyConfig,
     conversation: Option<&str>,
     cwd: &str,
+    catalog: Option<&ModelCatalog>,
 ) -> Result<String> {
-    let session = match conversation {
-        Some(id) if lock(&acp.loaded)?.contains(id) => id.to_owned(),
+    let (session, session_result, is_new) = match conversation {
+        Some(id) if lock(&acp.loaded)?.contains(id) => (id.to_owned(), None, false),
         Some(id) => {
-            acp.call(
-                "session/resume",
-                json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
-            )
-            .await?;
+            let result = acp
+                .call(
+                    "session/resume",
+                    json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
+                )
+                .await?;
             // A resumed session's server-side settings are unknown.
             lock(&acp.applied)?.remove(id);
-            id.to_owned()
+            (id.to_owned(), Some(result), false)
         }
-        None => acp
-            .call("session/new", json!({"cwd":cwd,"mcpServers":[]}))
-            .await?
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| AgyError::Protocol("AGY session/new returned no sessionId".into()))?
-            .to_owned(),
+        None => {
+            let result = acp
+                .call("session/new", json!({"cwd":cwd,"mcpServers":[]}))
+                .await?;
+            let id = result
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| AgyError::Protocol("AGY session/new returned no sessionId".into()))?
+                .to_owned();
+            (id, Some(result), true)
+        }
     };
-    let desired: Settings = (
-        config.model.clone().filter(|m| !m.is_empty()),
-        config.thought_level.clone(),
-    );
-    let previous = lock(&acp.applied)?.get(&session).cloned();
-    if previous.as_ref() != Some(&desired) {
-        // Failures keep the session usable on the CLI defaults; they are cached
-        // too, so a rejected model is retried only after the next change.
-        let model_to_send = desired.0.as_deref().or_else(|| {
-            previous
-                .as_ref()
-                .and_then(|(old_model, _)| old_model.as_ref())
-                .map(|_| "gemini-4-neon-high")
-        });
-        if let Some(model) = model_to_send
-            && let Err(error) = acp
-                .call(
-                    "session/set_model",
-                    json!({"sessionId":session,"modelId":model}),
-                )
-                .await
+    if let Some(result) = &session_result {
+        if is_new
+            && let Some(parsed) = ModelSnapshot::parse_acp_session(result, true)
+            && let Ok(mut defaults) = acp.default_settings.lock()
         {
-            eprintln!("agy_set_model_failed model={model} error={error}");
+            if parsed.default_model.is_some() {
+                defaults.0 = parsed.default_model;
+            }
+            if parsed.default_thought_level.is_some() {
+                defaults.1 = parsed.default_thought_level;
+            }
         }
-        // Models that encode the level in their ID (e.g. claude-opus-5-5-high)
-        // reject this option; that is expected and harmless.
-        let level_to_send = desired.1.as_deref().or_else(|| {
-            previous
-                .as_ref()
-                .and_then(|(_, old_level)| old_level.as_ref())
-                .map(|_| "high")
-        });
-        if let Some(level) = level_to_send
-            && let Err(error) = acp
-                .call(
-                    "session/set_config_option",
-                    json!({"sessionId":session,"configId":"thought_level","value":level}),
-                )
-                .await
-        {
-            eprintln!("agy_set_thought_level_failed level={level} error={error}");
+        if let Some(catalog) = catalog {
+            catalog.merge_acp(result, is_new);
         }
-        lock(&acp.applied)?.insert(session.clone(), desired);
     }
+    apply_session_settings(acp, config, &session, catalog).await?;
     lock(&acp.loaded)?.insert(session.clone());
     Ok(session)
 }
@@ -508,6 +569,7 @@ async fn prompt_turn(
 
 /// `progress` sees every `session/update` of the turn (thoughts, tool calls,
 /// usage) for live status display; it must not block.
+#[cfg(test)]
 #[allow(
     clippy::too_many_arguments,
     reason = "explicit turn dependencies keep cancellation and progress testable"
@@ -517,8 +579,39 @@ pub(super) async fn execute<Fut: Future<Output = Result<()>> + Send>(
     prompt: &str,
     conversation: Option<&str>,
     cwd: &Path,
+    stop: watch::Receiver<bool>,
+    processes: &Processes,
+    persist: impl FnMut(String) -> Fut + Send,
+    progress: impl FnMut(&Value) + Send,
+) -> Result<String> {
+    execute_with_catalog(
+        config,
+        prompt,
+        conversation,
+        cwd,
+        stop,
+        processes,
+        None,
+        persist,
+        progress,
+    )
+    .await
+}
+
+/// `progress` sees every `session/update` of the turn (thoughts, tool calls,
+/// usage) for live status display; it must not block.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit turn dependencies keep cancellation and progress testable"
+)]
+pub(super) async fn execute_with_catalog<Fut: Future<Output = Result<()>> + Send>(
+    config: &AgyConfig,
+    prompt: &str,
+    conversation: Option<&str>,
+    cwd: &Path,
     mut stop: watch::Receiver<bool>,
     processes: &Processes,
+    catalog: Option<&ModelCatalog>,
     mut persist: impl FnMut(String) -> Fut + Send,
     mut progress: impl FnMut(&Value) + Send,
 ) -> Result<String> {
@@ -532,7 +625,7 @@ pub(super) async fn execute<Fut: Future<Output = Result<()>> + Send>(
     let session = tokio::select! {
         biased;
         _ = stop.changed() => return Err(AgyError::Stopped),
-        session = open_session(&acp, config, conversation, &cwd) => session?,
+        session = open_session(&acp, config, conversation, &cwd, catalog) => session?,
     };
     // The identity is durable before any prompt can create unrecoverable work.
     persist(session.clone()).await?;

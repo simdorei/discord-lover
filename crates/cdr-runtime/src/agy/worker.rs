@@ -44,6 +44,23 @@ pub(super) async fn run(
 ) -> Result<()> {
     let mut tasks = JoinSet::new();
     let mut failure = None;
+    let mut prewarm = (!cfg!(test)).then(|| {
+        let prewarm_service = Arc::clone(&service);
+        let mut prewarm_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            if *prewarm_shutdown.borrow() {
+                return;
+            }
+            let Ok(cfg) = prewarm_service.config() else {
+                return;
+            };
+            tokio::select! {
+                biased;
+                _ = prewarm_shutdown.changed() => {}
+                _ = prewarm_service.models.refresh_from_cli(&cfg.executable) => {}
+            }
+        })
+    });
     loop {
         if *shutdown.borrow() {
             break;
@@ -89,6 +106,9 @@ pub(super) async fn run(
             Ok(Err(error)) => failure = Some(error),
             Err(_) => failure = Some(AgyError::CleanupUnconfirmed),
         }
+    }
+    if let Some(handle) = prewarm.take() {
+        let _ = handle.await;
     }
     if let Err(error) = service.processes.cleanup_all().await {
         failure = Some(error);
@@ -593,13 +613,14 @@ async fn turns(
         let persisted = AtomicBool::new(false);
         let flag = &persisted;
         let database = service.store.clone();
-        let run = runner::execute(
+        let run = runner::execute_with_catalog(
             &config,
             &prompt,
             session.conversation.as_deref(),
             &session.cwd,
             job.stop.clone(),
             &service.processes,
+            Some(&service.models),
             move |id| {
                 flag.store(true, Ordering::Release);
                 let database = database.clone();

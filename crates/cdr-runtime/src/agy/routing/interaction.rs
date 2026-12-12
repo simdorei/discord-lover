@@ -23,6 +23,19 @@ pub(super) fn channel(item: &InteractionIngress) -> Result<u64> {
 }
 
 impl AgyRouting {
+    fn autocomplete_catalog(&self) -> Option<crate::agy::models::ModelSnapshot> {
+        self.manager.service().map(|service| {
+            let snap = service.models.snapshot();
+            if !service.draining.load(std::sync::atomic::Ordering::Acquire)
+                && (service.models.is_stale() || snap.is_empty())
+                && let Ok(cfg) = service.config()
+            {
+                service.models.spawn_background_refresh(cfg.executable);
+            }
+            snap
+        })
+    }
+
     pub(super) async fn process_interaction(
         &self,
         item: InteractionWork,
@@ -69,10 +82,11 @@ impl AgyRouting {
         }
         let event = &item.envelope.event.0;
         if event.kind == InteractionType::ApplicationCommandAutocomplete {
+            let catalog = self.autocomplete_catalog();
             return acknowledge(
                 self.interactions.as_ref(),
                 event,
-                &autocomplete(event),
+                &autocomplete(event, catalog.as_ref()),
                 deadline,
             )
             .await;

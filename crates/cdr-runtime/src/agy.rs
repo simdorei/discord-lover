@@ -24,6 +24,7 @@ mod history;
 mod ingress;
 pub mod lifecycle;
 pub mod manager;
+pub(crate) mod models;
 pub mod ownership;
 mod processes;
 pub(crate) mod progress;
@@ -86,6 +87,7 @@ pub struct AgyRuntime {
     store: Database,
     ownership: Arc<AgyOwnership>,
     processes: processes::Processes,
+    pub(super) models: Arc<models::ModelCatalog>,
     handlers: std::sync::atomic::AtomicUsize,
     acceptance: tokio::sync::Mutex<Acceptance>,
     /// Set by `close_admission`; cancels in-flight `!project add` room work.
@@ -190,6 +192,7 @@ impl AgyRuntime {
             store,
             ownership,
             processes: processes::Processes::default(),
+            models: Arc::new(models::ModelCatalog::new()),
             handlers: std::sync::atomic::AtomicUsize::new(0),
             acceptance: tokio::sync::Mutex::new(Acceptance {
                 open: false,
@@ -408,6 +411,7 @@ impl AgyRuntime {
     pub(super) async fn close_admission(&self) {
         self.draining
             .store(true, std::sync::atomic::Ordering::Release);
+        self.models.cancel_background();
         self.acceptance.lock().await.open = false;
     }
     /// No job work remains; the shared ACP server may still be alive.

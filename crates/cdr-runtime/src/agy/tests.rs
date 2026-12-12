@@ -190,15 +190,32 @@ async fn model_and_thinking_commands_update_live_config_session_and_settings_fil
             .model
     };
 
+    // Unseeded catalog with unavailable CLI lookup degrades gracefully without hardcoded lists.
     send(1, f.thread, "!model").await;
+    let empty_view = reply();
+    assert!(
+        empty_view.contains("사용 가능한 모델 목록을 조회하지 못했습니다"),
+        "{empty_view}"
+    );
+
+    f.service.models.seed(models::ModelSnapshot::parse_cli_tsv(
+        "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n\
+         gemini-4-neon-high\tGemini 4 Neon (High)\n\
+         gemini-4-neon-low\tGemini 4 Neon (Low)\n\
+         claude-opus-5-5-high\tClaude Opus 5.5 (High)\n\
+         future-9-nova-medium\tFuture 9 Nova (Medium)\n",
+    ));
+
+    send(11, f.thread, "!model").await;
     let view = reply();
     for line in [
         "- 이 대화: 전역 설정 사용",
         "- 전역 기본: AGY CLI 기본",
         "- 추론 수준: 기본",
+        "사용 가능한 모델 (동적 조회 · 5개):",
         "- gemini-4-neon-xhigh",
         "- claude-opus-5-5-high",
-        "- gpt-oss-120b-medium",
+        "- future-9-nova-medium",
     ] {
         assert!(view.contains(line), "{line}: {view}");
     }
@@ -249,7 +266,7 @@ async fn model_and_thinking_commands_update_live_config_session_and_settings_fil
     send(6, f.thread, "!thought ultra").await;
     assert!(reply().starts_with("사용법: !thinking"));
     send(7, f.thread, "!model my-custom.model").await;
-    assert!(reply().contains("⚠️ 주요 모델 목록에 없는 ID입니다."));
+    assert!(reply().contains("⚠️ 조회된 모델 목록에 없는 ID입니다."));
     send(8, f.thread, "!model gemini-4-neon xhigh").await;
     assert_eq!(
         reply(),

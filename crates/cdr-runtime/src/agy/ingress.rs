@@ -1,4 +1,4 @@
-use super::{AgyError, AgyRuntime, Result, Room, config};
+use super::{AgyError, AgyRuntime, Result, Room, config, models};
 use std::{fmt::Write, sync::Arc};
 use twilight_model::{
     application::{
@@ -12,8 +12,7 @@ use twilight_model::{
 };
 
 const HELP: &str = "AGY 전용 채널입니다. 프로젝트 채널에 질문하면 새 대화가 생기고, 대화 안에서는 이어서 답합니다.\n!new 질문 · !task 질문 · !ask 질문 · !interview 질문 · !stop · !status · !list [개수] · !archived_list [개수] · !archive · !resume\n실행 중인 대화에 메시지(또는 !steer 지시)를 보내면 현재 단계를 중단하고 새 지시로 이어서 실행합니다.\n/model [model] [effort] · !model [모델ID|default] [low|medium|high|xhigh|default] · !thinking [low|medium|high|xhigh|default] (별칭 !effort · !thought)\n/usage [days] (!usage [일수]) · /context [all_threads] [limit] (!context [개수]) · /runners (!runners) · /doctor (!doctor)\n!project add 이름 [경로] · !project list (경로 생략 시 ~/.gemini/projects/이름 을 만듭니다)\n/new · /ask · /interview · /stop · /status · /where · /model · /usage · /context · /list · /archived_list · /runners · /doctor 도 사용할 수 있습니다.";
-const MODEL_USAGE: &str =
-    "사용법: /model · !model · !model 모델ID [low|medium|high|xhigh|default] · !model default";
+const MODEL_USAGE: &str = "사용법: /model · !model [refresh] · !model 모델ID [low|medium|high|xhigh|default] · !model default";
 const THINKING_USAGE: &str = "사용법: !thinking low|medium|high|xhigh|default";
 const INTERVIEW_PREFIX: &str = include_str!("../action_executor/interview_prompt.txt");
 
@@ -50,7 +49,9 @@ pub(super) enum Action {
         path: Option<String>,
     },
     ProjectList,
-    ModelView,
+    ModelView {
+        refresh: bool,
+    },
     /// `None` returns to the AGY CLI default model; `effort` optionally updates `thought_level` in the same call.
     SetModel {
         model: Option<String>,
@@ -76,20 +77,12 @@ impl Action {
                 | Self::Context { .. }
                 | Self::Runners
                 | Self::Doctor
-                | Self::ModelView
+                | Self::ModelView { .. }
                 | Self::SetModel { .. }
                 | Self::ThinkingView
                 | Self::SetThinking(_)
         )
     }
-}
-
-fn valid_model_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 100
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
 }
 
 fn parse_effort_token(raw: &str) -> std::result::Result<Option<String>, &'static str> {
@@ -103,18 +96,20 @@ fn parse_effort_token(raw: &str) -> std::result::Result<Option<String>, &'static
 fn parse_model_token(raw: &str) -> std::result::Result<Option<String>, &'static str> {
     match raw {
         "default" | "reset" => Ok(None),
-        id if valid_model_id(id) => Ok(Some(id.into())),
+        id if models::valid_model_id(id) => Ok(Some(id.into())),
         _ => Err(MODEL_USAGE),
     }
 }
 
 fn parse_model(body: &str) -> Action {
-    if matches!(body, "" | "list") {
-        return Action::ModelView;
+    match body {
+        "" | "list" => return Action::ModelView { refresh: false },
+        "refresh" => return Action::ModelView { refresh: true },
+        _ => {}
     }
     let mut parts = body.split_whitespace();
     let Some(first) = parts.next() else {
-        return Action::ModelView;
+        return Action::ModelView { refresh: false };
     };
     let second = parts.next();
     if parts.next().is_some() {
@@ -444,7 +439,7 @@ impl AgyRuntime {
             }
             Action::Runners => self.runners().await?,
             Action::Doctor => self.doctor().await?,
-            Action::ModelView => self.model_view(channel, &room).await?,
+            Action::ModelView { refresh } => self.model_view(channel, &room, refresh).await?,
             Action::SetModel { model, effort } => {
                 self.set_model(channel, &room, model, effort).await?
             }
@@ -471,8 +466,9 @@ impl AgyRuntime {
         Ok(response)
     }
 
-    async fn model_view(&self, channel: u64, room: &Room) -> Result<String> {
+    async fn model_view(&self, channel: u64, room: &Room, refresh: bool) -> Result<String> {
         let config = self.config()?;
+        let (snapshot, fetch_error) = self.models.ensure_fresh(&config.executable, refresh).await;
         let mut text = String::from("AGY 모델 설정");
         if matches!(room, Room::Session(_)) {
             let session = self.store.session(channel).await?;
@@ -487,12 +483,28 @@ impl AgyRuntime {
         }
         let _ = write!(
             text,
-            "\n- 전역 기본: {}\n- 추론 수준: {}\n사용 가능한 주요 모델:",
+            "\n- 전역 기본: {}\n- 추론 수준: {}",
             config.model.as_deref().unwrap_or("AGY CLI 기본"),
             config.thought_level.as_deref().unwrap_or("기본")
         );
-        for model in config::KNOWN_MODELS {
-            let _ = write!(text, "\n- {model}");
+        if snapshot.is_empty() {
+            let detail = fetch_error.unwrap_or_else(|| "모델 목록이 비어 있습니다.".into());
+            let _ = write!(
+                text,
+                "\n⚠️ 사용 가능한 모델 목록을 조회하지 못했습니다({detail}). 모델 ID를 직접 입력해 설정할 수 있습니다."
+            );
+        } else {
+            let _ = write!(
+                text,
+                "\n사용 가능한 모델 (동적 조회 · {}개):",
+                snapshot.models.len()
+            );
+            for entry in &snapshot.models {
+                let _ = write!(text, "\n- {}", entry.id);
+            }
+            if let Some(error) = fetch_error {
+                let _ = write!(text, "\n⚠️ 최신 목록 갱신 실패(이전 캐시 표시): {error}");
+            }
         }
         let _ = write!(text, "\n{MODEL_USAGE} · {THINKING_USAGE}");
         Ok(text)
@@ -511,15 +523,21 @@ impl AgyRuntime {
         model: Option<String>,
         effort: Option<Option<String>>,
     ) -> Result<String> {
+        let config = self.config()?;
+        let snapshot = if self.models.snapshot().is_empty() {
+            self.models.ensure_fresh(&config.executable, false).await.0
+        } else {
+            self.models.snapshot()
+        };
         let resolved = match (&model, &effort) {
-            (Some(raw), Some(level)) => Some(config::resolve_model(raw, level.as_deref())),
+            (Some(raw), Some(level)) => Some(snapshot.resolve_model(raw, level.as_deref())),
             (Some(raw), None) => {
                 // Only combine with the current thought_level when the user typed a base family name.
-                let fallback_level = config::BASE_MODELS
-                    .contains(&raw.as_str())
+                let fallback_level = snapshot
+                    .is_base_model(raw)
                     .then(|| self.config().ok().and_then(|c| c.thought_level))
                     .flatten();
-                Some(config::resolve_model(raw, fallback_level.as_deref()))
+                Some(snapshot.resolve_model(raw, fallback_level.as_deref()))
             }
             (None, _) => None,
         };
@@ -527,7 +545,7 @@ impl AgyRuntime {
             Some(level) => Some(level.clone()),
             None => resolved
                 .as_deref()
-                .and_then(config::model_tier)
+                .and_then(|id| snapshot.model_tier(id))
                 .map(|tier| Some(tier.to_owned())),
         };
         let (_, warning) = self
@@ -555,12 +573,13 @@ impl AgyRuntime {
                 resolved.as_deref().unwrap_or("AGY CLI 기본")
             )
         };
-        if resolved
-            .as_deref()
-            .is_some_and(|m| !config::KNOWN_MODELS.contains(&m))
+        if !snapshot.is_empty()
+            && resolved
+                .as_deref()
+                .is_some_and(|m| !snapshot.contains_model(m))
         {
             text.push_str(
-                "\n⚠️ 주요 모델 목록에 없는 ID입니다. AGY가 거부하면 기본 모델로 실행됩니다.",
+                "\n⚠️ 조회된 모델 목록에 없는 ID입니다. AGY가 거부하면 기본 모델로 실행됩니다.",
             );
         }
         text.push_str(&warning);
@@ -575,6 +594,12 @@ impl AgyRuntime {
         room: &Room,
         level: Option<String>,
     ) -> Result<String> {
+        let config = self.config()?;
+        let snapshot = if self.models.snapshot().is_empty() {
+            self.models.ensure_fresh(&config.executable, false).await.0
+        } else {
+            self.models.snapshot()
+        };
         let mut session_model = if matches!(room, Room::Session(_)) {
             self.store.session(channel).await?.and_then(|s| s.model)
         } else {
@@ -584,7 +609,7 @@ impl AgyRuntime {
             .update_config(|c| {
                 c.thought_level.clone_from(&level);
                 if let (Some(model), Some(level)) = (c.model.as_deref(), &level)
-                    && let Some(tiered) = config::retier(model, level)
+                    && let Some(tiered) = snapshot.retier(model, level)
                 {
                     c.model = Some(tiered);
                 }
@@ -592,7 +617,7 @@ impl AgyRuntime {
             .await?;
         if matches!(room, Room::Session(_))
             && let (Some(model), Some(level)) = (&session_model, &level)
-            && let Some(tiered) = config::retier(model, level)
+            && let Some(tiered) = snapshot.retier(model, level)
         {
             self.store
                 .set_session_model(channel, Some(tiered.clone()))
@@ -959,7 +984,7 @@ fn slash_model_action(
     let raw_model = find_str("model");
     let raw_effort = find_str("effort");
     match (raw_model, raw_effort) {
-        (None, None) => Action::ModelView,
+        (None, None) => Action::ModelView { refresh: false },
         (None, Some(raw_effort)) => match parse_effort_token(raw_effort) {
             Ok(level) => Action::SetThinking(level),
             Err(usage) => Action::Reject(usage),
@@ -1082,7 +1107,12 @@ pub(super) fn slash_action(event: &Interaction) -> Action {
     }
 }
 
-pub(super) fn autocomplete(event: &Interaction) -> InteractionResponse {
+pub(super) fn autocomplete(
+    event: &Interaction,
+    catalog: Option<&models::ModelSnapshot>,
+) -> InteractionResponse {
+    let empty = models::ModelSnapshot::default();
+    let catalog = catalog.unwrap_or(&empty);
     let choices = if event.kind == InteractionType::ApplicationCommandAutocomplete
         && let Some(InteractionData::ApplicationCommand(data)) = &event.data
         && data.name == "model"
@@ -1105,44 +1135,25 @@ pub(super) fn autocomplete(event: &Interaction) -> InteractionResponse {
             }
         });
         match focused {
-            Some(("model", query)) => config::BASE_MODELS
-                .iter()
-                .copied()
-                .chain(config::KNOWN_MODELS.iter().copied())
-                .chain(std::iter::once("default"))
-                .filter(|candidate| {
-                    query.is_empty() || candidate.to_ascii_lowercase().contains(&query)
-                })
-                .take(25)
+            Some(("model", query)) => catalog
+                .autocomplete_models(&query)
+                .into_iter()
                 .map(|candidate| CommandOptionChoice {
-                    name: candidate.to_owned(),
+                    name: candidate.clone(),
                     name_localizations: None,
-                    value: CommandOptionChoiceValue::String(candidate.to_owned()),
+                    value: CommandOptionChoiceValue::String(candidate),
                 })
                 .collect(),
-            Some(("effort", query)) => ["xhigh", "high", "medium", "low", "default"]
+            Some(("effort", query)) => catalog
+                .supported_efforts_for(selected_model)
                 .into_iter()
-                .filter(|candidate| {
-                    if *candidate == "default" {
-                        return true;
-                    }
-                    let Some(model) = selected_model else {
-                        return true;
-                    };
-                    if config::BASE_MODELS.contains(&model) || config::model_tier(model).is_some() {
-                        config::resolve_model(model, Some(candidate))
-                            .ends_with(&format!("-{candidate}"))
-                    } else {
-                        true
-                    }
-                })
                 .filter(|candidate| {
                     query.is_empty() || candidate.to_ascii_lowercase().contains(&query)
                 })
                 .map(|candidate| CommandOptionChoice {
-                    name: candidate.to_owned(),
+                    name: candidate.clone(),
                     name_localizations: None,
-                    value: CommandOptionChoiceValue::String(candidate.to_owned()),
+                    value: CommandOptionChoiceValue::String(candidate),
                 })
                 .collect(),
             _ => Vec::new(),
@@ -1296,8 +1307,9 @@ mod tests {
             }
         );
         assert!(matches!(parse("!steer"), Action::Reject(_)));
-        assert_eq!(parse("!model"), Action::ModelView);
-        assert_eq!(parse("!model list"), Action::ModelView);
+        assert_eq!(parse("!model"), Action::ModelView { refresh: false });
+        assert_eq!(parse("!model list"), Action::ModelView { refresh: false });
+        assert_eq!(parse("!model refresh"), Action::ModelView { refresh: true });
         for id in [
             "claude-opus-5-5-high",
             "gemini-4-neon-xhigh",
@@ -1374,9 +1386,15 @@ mod tests {
 
     #[test]
     fn model_autocomplete_filters_models_and_supported_efforts() {
+        let catalog = models::ModelSnapshot::parse_cli_tsv(
+            "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n\
+             gemini-4-neon-high\tGemini 4 Neon (High)\n\
+             claude-opus-5-5-high\tClaude Opus 5.5 (High)\n\
+             claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n",
+        );
         assert_eq!(
             slash_action(&command("model", &serde_json::json!([]))),
-            Action::ModelView
+            Action::ModelView { refresh: false }
         );
         assert_eq!(
             slash_action(&command(
@@ -1405,7 +1423,7 @@ mod tests {
             "data":{"id":"5","name":"model","type":1,"options":[{"name":"model","type":3,"value":"neon","focused":true}]}
         }))
         .unwrap();
-        let choices = autocomplete(&auto_event)
+        let choices = autocomplete(&auto_event, Some(&catalog))
             .data
             .and_then(|d| d.choices)
             .unwrap();
@@ -1421,7 +1439,7 @@ mod tests {
             ]}
         }))
         .unwrap();
-        let effort_choices = autocomplete(&opus_effort_event)
+        let effort_choices = autocomplete(&opus_effort_event, Some(&catalog))
             .data
             .and_then(|d| d.choices)
             .unwrap();

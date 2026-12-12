@@ -260,6 +260,7 @@ async fn fixture_with_mode(preload_ready_snapshot: bool) -> Fixture {
         store,
         ownership,
         processes: processes::Processes::default(),
+        models: Arc::new(models::ModelCatalog::new()),
         handlers: std::sync::atomic::AtomicUsize::new(0),
         acceptance: tokio::sync::Mutex::new(Acceptance {
             open: true,
