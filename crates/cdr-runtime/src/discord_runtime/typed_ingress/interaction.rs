@@ -166,17 +166,28 @@ impl InteractionHandler for DiscordInteractionHandler {
                 &handler.resources.ingress_db,
             )?;
             let live_generation = *handler.generation_rx.borrow();
-            let autocomplete = handler.resources.autocomplete.read().map_or_else(
-                |_| Arc::new(AutocompleteCatalog::default()),
-                |g| {
-                    // M8: only expose cached catalog when live generation is positive and exact match.
-                    if live_generation > 0 && g.generation == live_generation {
-                        Arc::clone(&g.catalog)
-                    } else {
-                        Arc::new(AutocompleteCatalog::default())
-                    }
-                },
-            );
+            let autocomplete = if live_generation == 0 {
+                Arc::new(AutocompleteCatalog::default())
+            } else {
+                let candidate = handler.resources.autocomplete.read().map_or_else(
+                    |_| Arc::new(AutocompleteCatalog::default()),
+                    |g| {
+                        // M8: only expose cached catalog when live generation is positive and exact match.
+                        if g.generation == live_generation {
+                            Arc::clone(&g.catalog)
+                        } else {
+                            Arc::new(AutocompleteCatalog::default())
+                        }
+                    },
+                );
+                // Re-verify live generation after releasing read lock so a concurrent restart
+                // clearing generation to 0 cannot expose a stale catalog.
+                if *handler.generation_rx.borrow() == live_generation {
+                    candidate
+                } else {
+                    Arc::new(AutocompleteCatalog::default())
+                }
+            };
             let dispatcher = InteractionDispatcher::new(
                 api,
                 Arc::new(policy),

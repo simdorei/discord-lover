@@ -68,6 +68,8 @@ pub struct PathInputs {
     pub npm_candidates: Vec<NpmCandidate>,
     #[serde(default)]
     pub eligible_store_executables: Option<std::collections::BTreeSet<String>>,
+    #[serde(default)]
+    pub require_store_eligibility: bool,
 }
 
 impl PathInputs {
@@ -85,6 +87,7 @@ impl PathInputs {
             path_candidates,
             npm_candidates: Vec::new(),
             eligible_store_executables: None,
+            require_store_eligibility: false,
         }
     }
 }

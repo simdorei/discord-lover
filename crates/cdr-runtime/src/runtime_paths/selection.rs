@@ -118,15 +118,22 @@ fn check_store_eligibility(path: &Path, inputs: &PathInputs) -> Result<(), Runti
         .strip_prefix("//?/")
         .or_else(|| norm_path.strip_prefix("//./"))
         .unwrap_or(&norm_path);
-    if !windows_alias(path)
-        && stripped_norm.contains("/windowsapps/openai.codex_")
-        && let Some(eligible) = &inputs.eligible_store_executables
-        && !eligible.contains(stripped_norm)
-    {
-        return Err(failed(format!(
-            "ineligible_store_package: {}",
-            path.display()
-        )));
+    if !windows_alias(path) && stripped_norm.contains("/windowsapps/openai.codex_") {
+        let Some(eligible) = &inputs.eligible_store_executables else {
+            if inputs.require_store_eligibility {
+                return Err(failed(format!(
+                    "store_eligibility_unverified: {}",
+                    path.display()
+                )));
+            }
+            return Ok(());
+        };
+        if !eligible.contains(stripped_norm) {
+            return Err(failed(format!(
+                "ineligible_store_package: {}",
+                path.display()
+            )));
+        }
     }
     Ok(())
 }
@@ -153,6 +160,7 @@ fn pinned(
         }
     })?;
     let require_host = requires_host(path);
+    let original_is_npm = is_npm_vendor_codex(path) || npm_vendor_root(path).is_some();
     let path = cdr_windows_native::resolved_file_path(&version_lease)
         .map_err(|e| failed(e.to_string()))?;
     // M5: apply Store eligibility to explicit pins (including junction targets) BEFORE probe_version.
@@ -166,16 +174,27 @@ fn pinned(
         return Err(failed(format!("empty_executable_stub: {}", path.display())));
     }
     let require_host = require_host || requires_host(&path);
-    let is_npm_bundle = is_npm_vendor_codex(&path) || npm_vendor_root(&path).is_some();
+    let is_npm_bundle =
+        original_is_npm || is_npm_vendor_codex(&path) || npm_vendor_root(&path).is_some();
     if is_npm_bundle {
-        let vendor_root = npm_vendor_root(&path).ok_or_else(|| {
-            failed(format!(
-                "npm bundle manifest missing for {}",
-                path.display()
-            ))
-        })?;
+        // H1 + NEW-M3: explicit npm pins MUST pass the exact same trust verification as
+        // automatic discovery (trusted OS/user npm prefix OR verified runtime npm cache root).
+        let trusted_vendor_root = if let Some(staged_dir) =
+            super::artifact::staged_cache_bundle_dir(&path, &inputs.root)
+        {
+            staged_dir
+        } else {
+            let (_, vendor_root) =
+                super::discovery::trusted_npm_vendor_info(&path).ok_or_else(|| {
+                    failed(format!(
+                        "npm_bundle_outside_trusted_prefix: {}",
+                        path.display()
+                    ))
+                })?;
+            vendor_root
+        };
         let (artifacts, _npm_leases) =
-            super::artifact::observe_npm_bundle_locked(&path, &vendor_root, deadline)?;
+            super::artifact::observe_npm_bundle_locked(&path, &trusted_vendor_root, deadline)?;
         let version = probe_version(&path, deadline)?;
         return Ok(CodexSelection {
             schema_version: 1,
@@ -279,6 +298,7 @@ fn automatic(
     let mut ranked: Vec<RankedCandidate> = Vec::new();
     let mut seen_raw = std::collections::BTreeSet::new();
     let mut seen_resolved = std::collections::BTreeSet::new();
+    let mut seen_file_ids = std::collections::BTreeSet::new();
     let mut version_leases = Vec::new();
     let mut alias = false;
     let mut incomplete_npm_unknown_version = false;
@@ -291,6 +311,8 @@ fn automatic(
             continue;
         }
         let require_host = requires_host(&path) || npm_meta.is_some();
+        let original_is_npm =
+            npm_meta.is_some() || is_npm_vendor_codex(&path) || npm_vendor_root(&path).is_some();
         let version_lease = match super::artifact::open_locked_file(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -338,15 +360,21 @@ fn automatic(
                 )));
             }
         };
+        let file_id = cdr_windows_native::file_object_id(&version_lease)
+            .map_err(|e| failed(e.to_string()))?;
         let path = cdr_windows_native::resolved_file_path(&version_lease)
             .map_err(|e| failed(e.to_string()))?;
-        // M2: deduplicate by final resolved handle identity after npm candidates ran first.
-        if !seen_resolved.insert(normalize(&path)) {
+        // M2: deduplicate by Windows kernel file object identity (handles hardlinks) AND
+        // final resolved handle path after npm candidates ran first.
+        if !seen_file_ids.insert(file_id) || !seen_resolved.insert(normalize(&path)) {
             continue;
         }
         // M5: apply Store eligibility to the FINAL resolved target of every candidate
         // (including .sandbox-bin and junctions) BEFORE probe_version.
-        if check_store_eligibility(&path, inputs).is_err() {
+        if let Err(err) = check_store_eligibility(&path, inputs) {
+            if err.to_string().contains("store_eligibility_unverified:") {
+                return Err(err);
+            }
             observations.push(CandidateObservation {
                 path,
                 source: PathSource::StorePackage,
@@ -364,7 +392,7 @@ fn automatic(
             return Err(failed(format!("empty_executable_stub: {}", path.display())));
         }
         let is_npm =
-            npm_meta.is_some() || is_npm_vendor_codex(&path) || npm_vendor_root(&path).is_some();
+            original_is_npm || is_npm_vendor_codex(&path) || npm_vendor_root(&path).is_some();
         let require_host = require_host || requires_host(&path);
         version_leases.push(version_lease);
         if is_npm {

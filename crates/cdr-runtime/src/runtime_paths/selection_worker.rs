@@ -263,6 +263,10 @@ fn pin_resolves_to_store(configured: &str, inputs: &super::PathInputs) -> bool {
         })
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "selection worker coordinates command, lease, Store eligibility retry, and npm staging dispatch"
+)]
 pub fn run(path: &Path) -> Result<String, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     if bytes.len() > 65_536 {
@@ -318,6 +322,7 @@ pub fn run(path: &Path) -> Result<String, String> {
     }
     let mut inputs = discovery::discover_inputs(&request.environment, request.root)
         .map_err(|e| e.to_string())?;
+    inputs.require_store_eligibility = true;
     let configured = super::helpers::env_path(&request.environment, "CODEX_EXE")
         .map(super::helpers::clean_executable)
         .unwrap_or_default();
@@ -334,6 +339,15 @@ pub fn run(path: &Path) -> Result<String, String> {
     }
     let mut paths = match RuntimePaths::resolve_before(&request.environment, &inputs, deadline) {
         Ok(paths) => paths,
+        Err(super::RuntimePathError::SelectionFailed(message))
+            if !store_queried && message.contains("store_eligibility_unverified:") =>
+        {
+            let eligible_store = store_packages(deadline)?;
+            filter_ineligible_store_candidates(&mut inputs, &eligible_store);
+            inputs.local_app_candidates.extend(eligible_store);
+            RuntimePaths::resolve_before(&request.environment, &inputs, deadline)
+                .map_err(|e| e.to_string())?
+        }
         Err(
             super::RuntimePathError::ExecutableNotFound
             | super::RuntimePathError::ConfiguredExecutableMissing(_),

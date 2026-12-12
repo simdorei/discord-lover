@@ -106,11 +106,20 @@ impl ResidentConfig {
         }
     }
 
-    pub(super) fn stage(&mut self, source: PendingConfigSource) -> u64 {
+    pub(super) fn allocate_pending_id(&mut self) -> u64 {
         let id = self.next_pending_id;
         self.next_pending_id = self.next_pending_id.wrapping_add(1).max(1);
+        id
+    }
+
+    pub(super) fn stage_with_id(&mut self, id: u64, source: PendingConfigSource) {
         let replaced = self.pending.replace(PendingConfig { id, source });
         drop(replaced);
+    }
+
+    pub(super) fn stage(&mut self, source: PendingConfigSource) -> u64 {
+        let id = self.allocate_pending_id();
+        self.stage_with_id(id, source);
         id
     }
 }

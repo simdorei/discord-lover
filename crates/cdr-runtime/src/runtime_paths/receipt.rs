@@ -169,25 +169,44 @@ pub fn persist(root: &Path, record: &str) -> Result<String, AppServerError> {
         }
     }
     let target = root.join(".codex_discord_rust.codex-selection.json");
-    if let (Some(incoming_runtime), Some(incoming_gen)) = (
-        record
-            .get("runtime_process_identity")
-            .and_then(serde_json::Value::as_str),
-        record.get("generation").and_then(serde_json::Value::as_u64),
-    ) && let Ok(existing_bytes) = std::fs::read(&target)
-        && let Ok(existing) = serde_json::from_slice::<serde_json::Value>(&existing_bytes)
-        && existing
-            .get("runtime_process_identity")
-            .and_then(serde_json::Value::as_str)
-            == Some(incoming_runtime)
-        && existing
-            .get("generation")
-            .and_then(serde_json::Value::as_u64)
-            .is_some_and(|existing_gen| existing_gen > incoming_gen)
-    {
-        return Err(AppServerError::StartupHeld(
-            "stale_receipt_generation_rejected".into(),
-        ));
+    let incoming_runtime = record
+        .get("runtime_process_identity")
+        .and_then(serde_json::Value::as_str);
+    let incoming_gen = record.get("generation").and_then(serde_json::Value::as_u64);
+    match std::fs::read(&target) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(AppServerError::StartupHeld(format!(
+                "receipt_existing_observation_failed: {error}"
+            )));
+        }
+        Ok(existing_bytes) => {
+            let existing: serde_json::Value =
+                serde_json::from_slice(&existing_bytes).map_err(|error| {
+                    AppServerError::StartupHeld(format!("receipt_existing_corrupt: {error}"))
+                })?;
+            let existing_runtime = existing
+                .get("runtime_process_identity")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    AppServerError::StartupHeld("receipt_existing_missing_identity".into())
+                })?;
+            if let (Some(incoming_runtime), Some(incoming_gen)) = (incoming_runtime, incoming_gen)
+                && existing_runtime == incoming_runtime
+            {
+                let existing_gen = existing
+                    .get("generation")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| {
+                        AppServerError::StartupHeld("receipt_existing_missing_generation".into())
+                    })?;
+                if existing_gen > incoming_gen {
+                    return Err(AppServerError::StartupHeld(
+                        "stale_receipt_generation_rejected".into(),
+                    ));
+                }
+            }
+        }
     }
     let mut temporary = tempfile::NamedTempFile::new_in(root)?;
     serde_json::to_writer(&mut temporary, &record)?;
@@ -228,5 +247,73 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stored["generation"], 11);
+    }
+
+    #[test]
+    fn delayed_older_writer_blocked_on_lock_cannot_regress_and_corrupt_existing_fails_closed() {
+        use std::sync::{Arc, Barrier};
+
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join(".codex_discord_rust.codex-selection.json");
+        let lock_path = root.path().join(".codex_discord_rust.codex-selection.lock");
+        let gen10 = json!({
+            "schema_version": 1,
+            "runtime_process_identity": "pid:77:start:500",
+            "generation": 10
+        })
+        .to_string();
+        let gen11 = json!({
+            "schema_version": 1,
+            "runtime_process_identity": "pid:77:start:500",
+            "generation": 11
+        })
+        .to_string();
+
+        // Hold receipt lock so delayed gen10 thread queues behind it while gen11 is staged in place.
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        lock_file.lock().unwrap();
+        let started = Arc::new(Barrier::new(2));
+        let worker_root = root.path().to_owned();
+        let worker_started = Arc::clone(&started);
+        let delayed = std::thread::spawn(move || {
+            worker_started.wait();
+            persist(&worker_root, &gen10)
+        });
+        started.wait();
+        std::thread::sleep(Duration::from_millis(60));
+        std::fs::write(&target, &gen11).unwrap();
+        drop(lock_file);
+
+        let err = delayed
+            .join()
+            .unwrap()
+            .expect_err("delayed gen10 must be rejected once gen11 is persisted");
+        assert!(
+            err.to_string()
+                .contains("stale_receipt_generation_rejected")
+        );
+
+        // Corrupt existing receipt MUST fail closed without overwriting.
+        std::fs::write(&target, b"{not valid json").unwrap();
+        let corrupt_err =
+            persist(root.path(), &gen11).expect_err("corrupt existing receipt must fail closed");
+        assert!(corrupt_err.to_string().contains("receipt_existing_corrupt"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"{not valid json");
+
+        // Existing receipt missing required identity/generation MUST fail closed.
+        std::fs::write(&target, br#"{"schema_version":1}"#).unwrap();
+        let missing_err = persist(root.path(), &gen11)
+            .expect_err("existing receipt without identity must fail closed");
+        assert!(
+            missing_err
+                .to_string()
+                .contains("receipt_existing_missing_identity")
+        );
     }
 }

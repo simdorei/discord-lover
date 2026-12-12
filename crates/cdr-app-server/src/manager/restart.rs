@@ -83,30 +83,26 @@ impl ResidentAppServer {
     {
         let _guard = self.restart_lock.lock().await;
         let force_override = override_config.is_some();
-        let mut pending_guard = if let Some(source) = override_config {
-            let source = match source {
-                PendingConfigSource::Direct(mut config) => {
-                    config.startup_deadline = None;
-                    PendingConfigSource::Direct(config)
-                }
-                PendingConfigSource::Factory(factory) => PendingConfigSource::Factory(factory),
-            };
-            let id = self
-                .config
-                .lock()
-                .expect("resident config lock")
-                .stage(source);
-            Some(PendingConfigGuard::new(self, id))
-        } else {
-            if let Some(outcome) = self.unneeded_restart(expected_generation, forced_generation) {
-                return Ok(outcome);
+        let mut staged_override = override_config.map(|source| match source {
+            PendingConfigSource::Direct(mut config) => {
+                config.startup_deadline = None;
+                PendingConfigSource::Direct(config)
             }
-            None
-        };
+            PendingConfigSource::Factory(factory) => PendingConfigSource::Factory(factory),
+        });
+        if !force_override
+            && let Some(outcome) = self.unneeded_restart(expected_generation, forced_generation)
+        {
+            return Ok(outcome);
+        }
         if !self.prepare_replacement_using(&mut cleanup).await? {
-            if let Some(guard) = pending_guard.as_mut() {
-                self.state.request_config_restart(guard.id);
-                guard.disarm();
+            if let Some(source) = staged_override.take() {
+                let id = self
+                    .config
+                    .lock()
+                    .expect("resident config lock")
+                    .stage(source);
+                self.state.request_config_restart(id);
             } else if force_override {
                 self.state.request_restart();
             }
@@ -118,9 +114,13 @@ impl ResidentAppServer {
         {
             None => return Ok(RestartOutcome::Settled),
             Some(false) => {
-                if let Some(guard) = pending_guard.as_mut() {
-                    self.state.request_config_restart(guard.id);
-                    guard.disarm();
+                if let Some(source) = staged_override.take() {
+                    let id = self
+                        .config
+                        .lock()
+                        .expect("resident config lock")
+                        .stage(source);
+                    self.state.request_config_restart(id);
                 } else if force_override {
                     self.state.request_restart();
                 }
@@ -128,13 +128,49 @@ impl ResidentAppServer {
             }
             Some(true) => {}
         }
-        // Resolve replacement config BEFORE sealing or stopping the live healthy server (NEW-M4).
-        let (launch_config, pending_id) = self.resolve_launch_config().await?;
-        let mut active_pending_guard = match (pending_guard.take(), pending_id) {
-            (Some(guard), _) => Some(guard),
-            (None, Some(id)) => Some(PendingConfigGuard::new(self, id)),
-            (None, None) => None,
-        };
+        // NEW-M4 / R4-M3: resolve an immediate override factory BEFORE replacing any prior
+        // deferred pending config or restart_reason, so a failing factory never clobbers
+        // an earlier deferred restart request.
+        let (launch_config, pending_id, mut active_pending_guard) =
+            if let Some(source) = staged_override.take() {
+                match source {
+                    PendingConfigSource::Direct(config) => {
+                        let id = self
+                            .config
+                            .lock()
+                            .expect("resident config lock")
+                            .stage(PendingConfigSource::Direct(config.clone()));
+                        (config, Some(id), Some(PendingConfigGuard::new(self, id)))
+                    }
+                    PendingConfigSource::Factory(factory) => {
+                        let id = self
+                            .config
+                            .lock()
+                            .expect("resident config lock")
+                            .allocate_pending_id();
+                        let factory_for_run = std::sync::Arc::clone(&factory);
+                        let mut config = tokio::task::spawn_blocking(move || factory_for_run(id))
+                            .await
+                            .map_err(|error| {
+                                AppServerError::StartupHeld(format!(
+                                    "config reload join failed: {error}"
+                                ))
+                            })??;
+                        config.startup_deadline = None;
+                        // Only now that factory succeeded, atomically stage it under `id`
+                        // (retaining `Factory` in `cfg.pending` in case `restart_candidate` is Busy).
+                        self.config
+                            .lock()
+                            .expect("resident config lock")
+                            .stage_with_id(id, PendingConfigSource::Factory(factory));
+                        (config, Some(id), Some(PendingConfigGuard::new(self, id)))
+                    }
+                }
+            } else {
+                let (config, pending_id) = self.resolve_launch_config().await?;
+                let guard = pending_id.map(|id| PendingConfigGuard::new(self, id));
+                (config, pending_id, guard)
+            };
         if force_override {
             if let Some(guard) = active_pending_guard.as_ref() {
                 self.state.request_config_restart(guard.id);
@@ -492,6 +528,15 @@ impl ResidentAppServer {
                 |_, _| {},
             )
             .await?;
-        Ok(outcome != RestartOutcome::Deferred)
+        // R4-M3: only mark `expected_generation` permanently settled for the supervisor when
+        // the generation actually advanced or the resident became terminal. A cancelled config
+        // restart leaves `expected_generation` alive and MUST remain recoverable on later faults.
+        Ok(match outcome {
+            RestartOutcome::Restarted => true,
+            RestartOutcome::Deferred => false,
+            RestartOutcome::Settled => {
+                self.state.generation() > expected_generation || self.state.is_terminal()
+            }
+        })
     }
 }

@@ -490,6 +490,10 @@ fn windows_incomplete_npm_bundle_blocks_downgrade_without_probing() {
 
 #[cfg(windows)]
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "covers external junction escape, PATH duplicate, missing manifest, and untrusted pin in one fixture"
+)]
 fn windows_npm_external_junction_path_duplicate_and_missing_manifest_never_probe() {
     let fixture = Fixture::new();
     let redirected_appdata = fixture.root.path().join("redirected-roaming");
@@ -583,5 +587,51 @@ fn windows_npm_external_junction_path_duplicate_and_missing_manifest_never_probe
     assert!(
         !stderr_no_manifest.contains("193") && !stderr_no_manifest.contains("Win32"),
         "canary non-PE binary must NEVER be probed when manifest is missing: {stderr_no_manifest}"
+    );
+
+    // Case 3 (H1): Explicit npm pin outside any trusted `/node_modules/@openai/` prefix MUST be
+    // rejected BEFORE probing (0 executions of the non-PE canary binary).
+    let untrusted_npm = fixture.root.path().join("arbitrary-dir/vendor-copy");
+    fs::create_dir_all(untrusted_npm.join("bin")).unwrap();
+    fs::create_dir_all(untrusted_npm.join("codex-resources")).unwrap();
+    fs::write(
+        untrusted_npm.join("bin/codex.exe"),
+        b"NON_PE_CANARY_MUST_NEVER_BE_EXECUTED",
+    )
+    .unwrap();
+    fs::write(untrusted_npm.join("bin/codex-code-mode-host.exe"), b"host").unwrap();
+    fs::write(
+        untrusted_npm.join("codex-resources/codex-command-runner.exe"),
+        b"runner",
+    )
+    .unwrap();
+    fs::write(
+        untrusted_npm.join("codex-resources/codex-windows-sandbox-setup.exe"),
+        b"sandbox",
+    )
+    .unwrap();
+    fs::write(
+        untrusted_npm.join("codex-package.json"),
+        format!(
+            r#"{{"layoutVersion":1,"version":"0.199.0","target":"{}","variant":"codex","entrypoint":"bin/codex.exe","resourcesDir":"codex-resources"}}"#,
+            target.1
+        ),
+    )
+    .unwrap();
+    let mut pin_env = fixture.environment();
+    pin_env.insert(
+        "CODEX_EXE".into(),
+        text(&untrusted_npm.join("bin/codex.exe")),
+    );
+    let out_untrusted_pin = fixture.admin(&pin_env);
+    assert!(!out_untrusted_pin.status.success());
+    let stderr_pin = String::from_utf8_lossy(&out_untrusted_pin.stderr);
+    assert!(
+        stderr_pin.contains("npm_bundle_outside_trusted_prefix"),
+        "untrusted explicit npm pin must fail trust check before probing, got: {stderr_pin}"
+    );
+    assert!(
+        !stderr_pin.contains("193") && !stderr_pin.contains("Win32"),
+        "untrusted explicit npm pin must NEVER be probed: {stderr_pin}"
     );
 }

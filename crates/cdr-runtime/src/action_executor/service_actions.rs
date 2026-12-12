@@ -219,27 +219,114 @@ fn sha256_file_stream_lower(path: &Path) -> Result<String, ActionError> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn comparable_path(path: &Path) -> String {
+#[cfg(windows)]
+fn is_reparse_point(path: &Path) -> Result<bool, ActionError> {
+    use std::os::windows::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(path).map_err(|error| {
+        ActionError::Invalid(format!(
+            "compatibility 계약 경로({})를 확인할 수 없습니다: {error}",
+            path.display()
+        ))
+    })?;
+    Ok((meta.file_attributes() & 0x0400) != 0)
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(path: &Path) -> Result<bool, ActionError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|error| {
+        ActionError::Invalid(format!(
+            "compatibility 계약 경로({})를 확인할 수 없습니다: {error}",
+            path.display()
+        ))
+    })?;
+    Ok(meta.file_type().is_symlink())
+}
+
+fn canonical_verified_path(
+    path: &Path,
+    expect_dir: bool,
+    field: &str,
+) -> Result<PathBuf, ActionError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|error| {
+        ActionError::Invalid(format!(
+            "compatibility 계약 경로({field}: {})를 확인할 수 없습니다: {error}",
+            path.display()
+        ))
+    })?;
+    if is_reparse_point(path)? {
+        return Err(ActionError::Invalid(format!(
+            "compatibility 계약 경로({field}: {})는 심볼릭 링크나 reparse point일 수 없습니다.",
+            path.display()
+        )));
+    }
+    if expect_dir {
+        if !meta.is_dir() {
+            return Err(ActionError::Invalid(format!(
+                "compatibility 계약 경로({field}: {})가 디렉터리가 아닙니다.",
+                path.display()
+            )));
+        }
+    } else if !meta.is_file() {
+        return Err(ActionError::Invalid(format!(
+            "compatibility 계약 경로({field}: {})가 일반 파일이 아닙니다.",
+            path.display()
+        )));
+    }
+    std::fs::canonicalize(path).map_err(|error| {
+        ActionError::Invalid(format!(
+            "compatibility 계약 경로({field}: {}) 정규화 실패: {error}",
+            path.display()
+        ))
+    })
+}
+
+fn same_canonical_path(left: &Path, right: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        cdr_windows_native::same_resolved_path(left, right)
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
+fn comparable_preview_path(path: &Path) -> String {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let text = resolved.to_string_lossy().replace('\\', "/");
-    let stripped = text
-        .strip_prefix("//?/")
-        .or_else(|| text.strip_prefix("//./"))
-        .unwrap_or(&text);
-    stripped.trim_end_matches('/').to_ascii_lowercase()
+    #[cfg(windows)]
+    {
+        let text = resolved.to_string_lossy().replace('\\', "/");
+        let stripped = text
+            .strip_prefix("//?/")
+            .or_else(|| text.strip_prefix("//./"))
+            .unwrap_or(&text);
+        stripped.trim_end_matches('/').to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        resolved.to_string_lossy().into_owned()
+    }
 }
 
 fn require_contract_path_binding(
     contract: &serde_json::Value,
     field: &str,
     expected: &Path,
+    expect_dir: bool,
 ) -> Result<(), ActionError> {
     let raw = contract
         .get(field)
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| ActionError::Invalid(format!("compatibility.json에 {field}가 없습니다.")))?;
     let declared = Path::new(raw);
-    if !declared.is_absolute() || comparable_path(declared) != comparable_path(expected) {
+    if !declared.is_absolute() {
+        return Err(ActionError::Invalid(format!(
+            "compatibility.json의 {field}는 절대 경로여야 합니다."
+        )));
+    }
+    let declared_canon = canonical_verified_path(declared, expect_dir, field)?;
+    let expected_canon = canonical_verified_path(expected, expect_dir, field)?;
+    if !same_canonical_path(&declared_canon, &expected_canon) {
         return Err(ActionError::Invalid(format!(
             "compatibility.json의 {field} 바인딩이 실제 런타임 경로와 불일치합니다."
         )));
@@ -314,13 +401,13 @@ fn read_verified_env_text(
             "compatibility.json protocol이 cdr-runtime-launch-v1이 아닙니다.".into(),
         ));
     }
-    require_contract_path_binding(&contract, "root", root)?;
-    require_contract_path_binding(&contract, "environment_path", env_path)?;
-    require_contract_path_binding(&contract, "database_path", mirror_db)?;
+    require_contract_path_binding(&contract, "root", root, true)?;
+    require_contract_path_binding(&contract, "environment_path", env_path, false)?;
+    require_contract_path_binding(&contract, "database_path", mirror_db, false)?;
     let current_exe = std::env::current_exe().map_err(|error| {
         ActionError::Invalid(format!("현재 런타임 경로를 확인할 수 없습니다: {error}"))
     })?;
-    require_contract_path_binding(&contract, "candidate_path", &current_exe)?;
+    require_contract_path_binding(&contract, "candidate_path", &current_exe, false)?;
     let expected_candidate_sha = contract
         .get("candidate_sha256")
         .and_then(serde_json::Value::as_str)
@@ -409,9 +496,19 @@ struct PreviewCodexIdentity {
     version: Option<String>,
     #[cfg(windows)]
     artifacts: Vec<(String, u64, String)>,
+    #[cfg(not(windows))]
+    exe_bytes: u64,
+    #[cfg(not(windows))]
+    exe_sha256: String,
 }
 
-fn preview_identity(paths: &crate::runtime_paths::RuntimePaths) -> PreviewCodexIdentity {
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "non-Windows preview_identity hashes the executable file fallibly"
+)]
+fn preview_identity(
+    paths: &crate::runtime_paths::RuntimePaths,
+) -> Result<PreviewCodexIdentity, ActionError> {
     #[cfg(windows)]
     let artifacts = paths
         .codex_selection
@@ -420,19 +517,29 @@ fn preview_identity(paths: &crate::runtime_paths::RuntimePaths) -> PreviewCodexI
             let mut items: Vec<_> = s
                 .artifacts
                 .iter()
-                .map(|a| (comparable_path(&a.path), a.bytes, a.sha256.clone()))
+                .map(|a| (comparable_preview_path(&a.path), a.bytes, a.sha256.clone()))
                 .collect();
             items.sort();
             items
         })
         .unwrap_or_default();
-    PreviewCodexIdentity {
-        codex_exe: comparable_path(&paths.codex_exe),
+    #[cfg(not(windows))]
+    let exe_bytes = std::fs::metadata(&paths.codex_exe)
+        .map_err(|error| ActionError::Invalid(format!("Codex 바이너리 크기 확인 실패: {error}")))?
+        .len();
+    #[cfg(not(windows))]
+    let exe_sha256 = sha256_file_stream_lower(&paths.codex_exe)?;
+    Ok(PreviewCodexIdentity {
+        codex_exe: comparable_preview_path(&paths.codex_exe),
         #[cfg(windows)]
         version: paths.codex_selection.as_ref().map(|s| s.version.clone()),
         #[cfg(windows)]
         artifacts,
-    }
+        #[cfg(not(windows))]
+        exe_bytes,
+        #[cfg(not(windows))]
+        exe_sha256,
+    })
 }
 
 impl<B: TurnBackend> ActionExecutor<B> {
@@ -467,7 +574,10 @@ impl<B: TurnBackend> ActionExecutor<B> {
             });
             if snapshot.healthy
                 && observed.as_ref().is_some_and(|process| {
-                    comparable_path(&process.executable_path) == comparable_path(&selection.path)
+                    cdr_windows_native::same_resolved_path(
+                        &process.executable_path,
+                        &selection.path,
+                    )
                 })
             {
                 use std::fmt::Write;
@@ -605,7 +715,7 @@ impl<B: TurnBackend> ActionExecutor<B> {
         let preview_paths = tokio::task::spawn_blocking(move || preview_reload.discover_preview())
             .await
             .map_err(|error| ActionError::Invalid(format!("Codex 재탐색 작업 실패: {error}")))??;
-        let expected_identity = preview_identity(&preview_paths);
+        let expected_identity = preview_identity(&preview_paths)?;
         let summary = format_codex_target(&preview_paths);
         let factory_reload = Arc::clone(reload);
         #[cfg(windows)]
@@ -618,7 +728,13 @@ impl<B: TurnBackend> ActionExecutor<B> {
             let (config, paths) = factory_reload
                 .discover_app_server_config()
                 .map_err(|error| cdr_app_server::AppServerError::StartupHeld(error.to_string()))?;
-            if preview_identity(&paths) != expected_identity {
+            let current_identity = preview_identity(&paths)
+                .map_err(|error| cdr_app_server::AppServerError::StartupHeld(error.to_string()))?;
+            if current_identity != expected_identity {
+                #[cfg(windows)]
+                if let Ok(mut guard) = selection_state.lock() {
+                    guard.pending.remove(&commit_id);
+                }
                 return Err(cdr_app_server::AppServerError::StartupHeld(
                     "Codex binary changed while restart was queued; rerun !restart_codex to confirm the new target."
                         .to_owned(),
@@ -1047,6 +1163,24 @@ mod reload_tests {
             err.to_string().contains("environment_sha256"),
             "unexpected error: {err}"
         );
+
+        // P0: DB file missing even when path matches contract MUST fail closed (H2).
+        std::fs::write(&env_path, "CODEX_EXE=\n").unwrap();
+        std::fs::write(&cap_path, &valid_cap).unwrap();
+        write_contract(&db_path, &cap_sha);
+        std::fs::remove_file(&db_path).unwrap();
+        assert!(
+            ctx.reload_environment().is_err(),
+            "missing DB file at matching path must fail closed"
+        );
+        // P0: DB path replaced by a directory MUST fail closed (H2).
+        std::fs::create_dir(&db_path).unwrap();
+        assert!(
+            ctx.reload_environment().is_err(),
+            "directory at DB path must fail closed"
+        );
+        std::fs::remove_dir(&db_path).unwrap();
+        std::fs::write(&db_path, b"").unwrap();
 
         // P0: non-file directory at contract path fails closed (never falls through to unguarded read).
         std::fs::remove_file(&required_path).unwrap();

@@ -94,6 +94,12 @@ pub(super) async fn run_restart_supervisor_using<Attempt, AttemptFuture>(
             reset_retry(&mut backoff, &mut retry_generation);
             continue;
         }
+        // R4-M3: if the pending flag was cleared (e.g., cancelled config factory) without
+        // advancing generation, re-park immediately without marking `settled_through = generation`.
+        if *restart.borrow_and_update() != Some(generation) {
+            reset_retry(&mut backoff, &mut retry_generation);
+            continue;
+        }
         let retry_at = Instant::now() + backoff.next_delay();
         match wait_for_retry(&mut restart, &mut shutdown, generation, retry_at).await {
             RetryWait::Stop => return,

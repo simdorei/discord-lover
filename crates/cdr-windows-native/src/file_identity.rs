@@ -4,7 +4,22 @@ use std::{
     os::windows::io::AsRawHandle,
     path::{Path, PathBuf},
 };
-use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+};
+
+/// Returns the NTFS/ReFS kernel file object identity `(volume_serial, file_index)`
+/// for an already-opened handle so hardlinks to the same file deduplicate accurately.
+pub fn file_object_id(file: &File) -> Result<(u32, u64), NativeError> {
+    // SAFETY: BY_HANDLE_FILE_INFORMATION is a plain-old-data Win32 struct.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` is a valid open handle and `info` is valid writable storage.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
+        return Err(api_error("GetFileInformationByHandle"));
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((info.dwVolumeSerialNumber, index))
+}
 
 /// Resolve the retained object, not a second lookup of its mutable input path.
 /// Call inside the owned filesystem probe because normalization can perform I/O.
@@ -40,4 +55,26 @@ pub fn same_resolved_path(left: &Path, right: &Path) -> bool {
     without_extended_prefix(&left.to_string_lossy())
         .replace('/', "\\")
         .eq_ignore_ascii_case(&without_extended_prefix(&right.to_string_lossy()).replace('/', "\\"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hardlinks_share_file_object_id_and_distinct_files_differ() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.bin");
+        let b = dir.path().join("b.bin");
+        let c = dir.path().join("c.bin");
+        std::fs::write(&a, b"payload").unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        std::fs::write(&c, b"payload").unwrap();
+
+        let id_a = file_object_id(&File::open(&a).unwrap()).unwrap();
+        let id_b = file_object_id(&File::open(&b).unwrap()).unwrap();
+        let id_c = file_object_id(&File::open(&c).unwrap()).unwrap();
+        assert_eq!(id_a, id_b);
+        assert_ne!(id_a, id_c);
+    }
 }

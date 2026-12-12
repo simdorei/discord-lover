@@ -948,17 +948,13 @@ impl WorkerState {
         }
     }
 
-    async fn clear_for_restart(
-        &mut self,
-        next_generation: u64,
-        transport: &dyn ProgressTransport,
-        shutdown: &mut watch::Receiver<bool>,
-    ) {
+    fn clear_for_restart(&mut self, next_generation: u64) {
         let previous = std::mem::take(&mut self.turns);
         self.ignored.clear();
         self.reconcile_needed = false;
         self.active_generation = Some(next_generation);
         // Filter open cards first and preserve every open card in the bounded cleanup queue (M17).
+        // R3-L1: only enqueue here; the outer event loop drains cleanup at most once per iteration.
         for (_, turn) in previous {
             if let Some(message_id) = turn.can_finalize_open_card() {
                 let text = turn
@@ -967,14 +963,11 @@ impl WorkerState {
                 self.enqueue_cleanup(turn.channel, message_id, text);
             }
         }
-        self.drain_cleanup_batch(transport, shutdown, MAX_CLEANUP_PER_BATCH)
-            .await;
     }
 
     async fn reconcile_lifecycle(
         &mut self,
         server: &dyn ServerProbe,
-        transport: &dyn ProgressTransport,
         shutdown: &mut watch::Receiver<bool>,
     ) -> bool {
         let Some(snapshot) = cancellable(shutdown, server.lifecycle_snapshot()).await else {
@@ -986,15 +979,13 @@ impl WorkerState {
         let unavailable = !snapshot.healthy || snapshot.quarantined || snapshot.restart_pending;
         if generation_changed {
             self.suppressed_generation = unavailable.then_some(snapshot.generation);
-            self.clear_for_restart(snapshot.generation, transport, shutdown)
-                .await;
+            self.clear_for_restart(snapshot.generation);
             return false;
         }
         if unavailable {
             self.suppressed_generation = Some(snapshot.generation);
             if !self.turns.is_empty() {
-                self.clear_for_restart(snapshot.generation, transport, shutdown)
-                    .await;
+                self.clear_for_restart(snapshot.generation);
             }
             return false;
         }
@@ -1015,14 +1006,14 @@ impl WorkerState {
     ) {
         match event {
             ResidentNotificationEvent::Gap { generation, .. } => {
-                self.check_generation(generation, transport, shutdown).await;
+                self.check_generation(generation);
                 self.reconcile_needed = true;
             }
             ResidentNotificationEvent::Notification {
                 generation,
                 notification,
             } => {
-                self.check_generation(generation, transport, shutdown).await;
+                self.check_generation(generation);
                 if *shutdown.borrow() {
                     return;
                 }
@@ -1032,19 +1023,13 @@ impl WorkerState {
         }
     }
 
-    async fn check_generation(
-        &mut self,
-        generation: u64,
-        transport: &dyn ProgressTransport,
-        shutdown: &mut watch::Receiver<bool>,
-    ) {
+    fn check_generation(&mut self, generation: u64) {
         if self
             .active_generation
             .is_some_and(|prev| prev != generation)
         {
             self.suppressed_generation = None;
-            self.clear_for_restart(generation, transport, shutdown)
-                .await;
+            self.clear_for_restart(generation);
         } else {
             self.active_generation = Some(generation);
         }
@@ -1371,7 +1356,9 @@ impl WorkerState {
                 .await;
             return;
         }
-        if !self.reconcile_lifecycle(server, transport, shutdown).await {
+        if !self.reconcile_lifecycle(server, shutdown).await {
+            self.drain_cleanup_batch(transport, shutdown, MAX_CLEANUP_PER_BATCH)
+                .await;
             return;
         }
         self.reconcile_turns_if_needed(server, shutdown).await;
@@ -1450,7 +1437,10 @@ async fn run_with_transport(
             changed = lifecycle.changed(), if lifecycle_open => {
                 match changed {
                     Ok(()) => {
-                        let _ = state.reconcile_lifecycle(server, transport, &mut shutdown).await;
+                        let _ = state.reconcile_lifecycle(server, &mut shutdown).await;
+                        state
+                            .drain_cleanup_batch(transport, &mut shutdown, MAX_CLEANUP_PER_BATCH)
+                            .await;
                     }
                     Err(_) => lifecycle_open = false,
                 }

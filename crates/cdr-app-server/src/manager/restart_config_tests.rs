@@ -264,3 +264,129 @@ async fn deferred_failing_factory_cancels_manual_restart_and_preserves_healthy_s
     );
     server.close().await.expect("close resident");
 }
+
+#[tokio::test]
+async fn overlapping_failing_factory_preserves_prior_deferred_config_request() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let copied_exe = dir.path().join(
+        std::env::current_exe()
+            .expect("test exe")
+            .file_name()
+            .expect("exe filename"),
+    );
+    std::fs::copy(std::env::current_exe().expect("test exe"), &copied_exe).expect("copy test exe");
+    let initial = helper_config();
+    let server = ResidentAppServer::start(initial)
+        .await
+        .expect("start resident");
+    let admitted = server
+        .state
+        .admit_request(None)
+        .expect("admit live operation");
+
+    // Request A: deferred Direct config restart targeting `copied_exe`.
+    let mut cfg_a = helper_config();
+    cfg_a.executable = copied_exe.clone();
+    let deferred_a = timeout(
+        TEST_TIMEOUT,
+        server.force_restart_with_config_if_quiescent(cfg_a),
+    )
+    .await
+    .expect("request A timed out")
+    .expect("request A should defer");
+    assert!(!deferred_a);
+    assert!(server.lifecycle_snapshot().await.restart_pending);
+    drop(admitted);
+
+    // Request B arrives while quiescent and its factory fails: Request A MUST stay intact!
+    let err_b = timeout(
+        TEST_TIMEOUT,
+        server.force_restart_with_factory_if_quiescent(std::sync::Arc::new(|_id| {
+            Err(crate::AppServerError::StartupHeld(
+                "request B preview drift".to_owned(),
+            ))
+        })),
+    )
+    .await
+    .expect("request B timed out")
+    .expect_err("request B must fail");
+    assert!(matches!(err_b, crate::AppServerError::StartupHeld(_)));
+    assert!(
+        server.lifecycle_snapshot().await.restart_pending,
+        "failing request B must NOT cancel prior deferred request A"
+    );
+
+    // Supervisor poll now executes Request A cleanly to generation 2 using `copied_exe`.
+    let restarted = timeout(TEST_TIMEOUT, server.restart_if_quiescent())
+        .await
+        .expect("request A execution timed out")
+        .expect("request A must succeed");
+    assert!(restarted);
+    assert_eq!(server.generation(), 2);
+    assert_eq!(server.current_executable(), copied_exe);
+    server.close().await.expect("close resident");
+}
+
+#[tokio::test]
+async fn supervisor_recovers_same_generation_after_cancelled_deferred_factory() {
+    let initial = helper_config();
+    let server = std::sync::Arc::new(
+        ResidentAppServer::start(initial)
+            .await
+            .expect("start resident"),
+    );
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let sup = tokio::spawn(std::sync::Arc::clone(&server).run_restart_supervisor(shutdown_rx));
+
+    // Hold admission so failing factory is deferred on generation 1.
+    let admitted = server.state.admit_request(None).expect("admit live");
+    let deferred = timeout(
+        TEST_TIMEOUT,
+        server.force_restart_with_factory_if_quiescent(std::sync::Arc::new(|_id| {
+            Err(crate::AppServerError::StartupHeld(
+                "transient drift".to_owned(),
+            ))
+        })),
+    )
+    .await
+    .expect("defer timed out")
+    .expect("must defer");
+    assert!(!deferred);
+    drop(admitted);
+
+    // Wait for supervisor to run the failing factory and clear restart_pending while gen 1 stays live.
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            let snap = server.lifecycle_snapshot().await;
+            if snap.generation == 1 && snap.healthy && !snap.restart_pending {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("supervisor did not clear failed deferred factory");
+
+    // Now simulate a REAL timeout/quarantine fault on STILL-RUNNING generation 1 (R4-M3).
+    server.state.mark_timeout(1);
+
+    // Supervisor MUST NOT have permanently marked generation 1 settled; it MUST recover to gen 2!
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            let snap = server.lifecycle_snapshot().await;
+            if snap.generation == 2 && snap.healthy {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("supervisor failed to recover generation 1 after earlier cancelled config restart");
+
+    let _ = shutdown_tx.send(true);
+    timeout(TEST_TIMEOUT, sup)
+        .await
+        .expect("supervisor shutdown timed out")
+        .expect("supervisor panicked");
+    server.close().await.expect("close resident");
+}

@@ -44,7 +44,7 @@ impl ResidentState {
 
     pub(in crate::manager) fn cancel_config_restart(&self, config_id: u64) {
         let mut state = self.inner.lock().expect("resident state lock");
-        if matches!(state.restart_reason, RestartReason::ConfigOnly(prev) if prev <= config_id)
+        if state.restart_reason == RestartReason::ConfigOnly(config_id)
             && !state.quarantined
             && state.accepting
         {

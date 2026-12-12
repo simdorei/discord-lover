@@ -212,6 +212,10 @@ impl ResidentState {
     pub(super) fn generation(&self) -> u64 {
         self.inner.lock().expect("resident state lock").generation
     }
+
+    pub(super) fn is_terminal(&self) -> bool {
+        self.inner.lock().expect("resident state lock").close_state == ResidentCloseState::Terminal
+    }
 }
 
 impl WrittenRequestGuard<'_> {
