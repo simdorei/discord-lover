@@ -137,7 +137,7 @@ impl Control {
             .await
             .map_err(|_| AgyError::CleanupUnconfirmed)?
             .map_err(|_| AgyError::CleanupUnconfirmed)?;
-        // L4: never report clean shutdown while the marker OS thread is still alive.
+        // L4: never report clean shutdown while the marker OS thread is still alive or panicked.
         let handle = self
             .marker_thread
             .lock()
@@ -153,7 +153,9 @@ impl Control {
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            let _ = handle.join();
+            if handle.join().is_err() {
+                return Err(AgyError::CleanupUnconfirmed);
+            }
         }
         outcome
     }
@@ -191,21 +193,20 @@ async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
 async fn join_marker_thread(
     handle: std::thread::JoinHandle<()>,
     retained_slot: Option<&std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
-) -> bool {
+) -> Option<bool> {
     let join_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
     while !handle.is_finished() && tokio::time::Instant::now() < join_deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     if handle.is_finished() {
-        let _ = handle.join();
-        true
+        Some(handle.join().is_ok())
     } else {
         if let Some(slot) = retained_slot
             && let Ok(mut guard) = slot.lock()
         {
             *guard = Some(handle);
         }
-        false
+        None
     }
 }
 
@@ -237,24 +238,33 @@ async fn persist_control_marker(
         () = wait_for_shutdown(shutdown) => {
             cancel.store(true, Ordering::Release);
             drop(listener.take());
-            if !join_marker_thread(handle, retained_slot).await {
-                return Err(AgyError::CleanupUnconfirmed);
-            }
-            return Ok(false);
+            // L4: if still finishing past 250ms, defer final judgment to Control::join(deadline)
+            // when a retained slot exists; only fail immediately if panicked or no slot exists.
+            return match join_marker_thread(handle, retained_slot).await {
+                Some(true) => Ok(false),
+                None if retained_slot.is_some() => Ok(false),
+                Some(false) | None => Err(AgyError::CleanupUnconfirmed),
+            };
         }
         result = tokio::time::timeout_at(marker_deadline, &mut rx) => result,
     };
     cancel.store(true, Ordering::Release);
     let joined = join_marker_thread(handle, retained_slot).await;
+    let clean_or_deferred =
+        matches!(joined, Some(true)) || (joined.is_none() && retained_slot.is_some());
     match persisted {
         Ok(Ok(Ok(()))) => Ok(true),
         Ok(Ok(Err(error))) => {
             drop(listener.take());
-            Err(if joined { error } else { AgyError::CleanupUnconfirmed })
+            Err(if clean_or_deferred {
+                error
+            } else {
+                AgyError::CleanupUnconfirmed
+            })
         }
         Ok(Err(_)) => {
             drop(listener.take());
-            Err(if joined {
+            Err(if clean_or_deferred {
                 AgyError::Invalid("AGY control marker worker exited unexpectedly".into())
             } else {
                 AgyError::CleanupUnconfirmed
@@ -262,7 +272,7 @@ async fn persist_control_marker(
         }
         Err(_) => {
             drop(listener.take());
-            Err(if joined {
+            Err(if clean_or_deferred {
                 AgyError::Invalid("AGY control marker write timed out".into())
             } else {
                 AgyError::CleanupUnconfirmed

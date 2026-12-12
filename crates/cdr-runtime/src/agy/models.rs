@@ -368,6 +368,9 @@ pub(crate) struct ModelCatalog {
     launch_permits: Arc<tokio::sync::Semaphore>,
     bg_inflight: AtomicBool,
     active_cli_ops: Arc<AtomicUsize>,
+    unconfirmed_cleanup: Arc<AtomicBool>,
+    #[cfg(test)]
+    refresh_attempts: AtomicUsize,
     cancel: watch::Sender<bool>,
 }
 
@@ -409,13 +412,49 @@ impl Drop for AbortOnDrop {
     }
 }
 
-struct KillOnDrop(Option<process::Child>);
+fn reap_child_tree_confirmed(
+    mut child: process::Child,
+    active_cli_ops: &Arc<AtomicUsize>,
+    unconfirmed_cleanup: &Arc<AtomicBool>,
+) {
+    let _ = child.kill();
+    if matches!(
+        child.terminate_tree_bounded(Duration::from_millis(500)),
+        Ok(true)
+    ) {
+        return;
+    }
+    // M14: child tree did not confirm termination within 500ms — retain ActiveCliGuard
+    // in a dedicated blocking reaper until confirmed, or flag CleanupUnconfirmed on failure.
+    let reaper_guard = ActiveCliGuard::enter(active_cli_ops);
+    let unconfirmed = Arc::clone(unconfirmed_cleanup);
+    let reap = move || {
+        let _reaper_guard = reaper_guard;
+        if !matches!(
+            child.terminate_tree_bounded(Duration::from_secs(2)),
+            Ok(true)
+        ) {
+            unconfirmed.store(true, Ordering::Release);
+        }
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(reap);
+    } else {
+        let _ = std::thread::Builder::new()
+            .name("agy-cli-reaper".into())
+            .spawn(reap);
+    }
+}
+
+struct KillOnDrop {
+    child: Option<process::Child>,
+    active_cli_ops: Arc<AtomicUsize>,
+    unconfirmed_cleanup: Arc<AtomicBool>,
+}
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            // Wait briefly for OS termination confirmation before active_cli_ops drops (M14).
-            let _ = child.terminate_tree_bounded(Duration::from_millis(500));
+        if let Some(child) = self.child.take() {
+            reap_child_tree_confirmed(child, &self.active_cli_ops, &self.unconfirmed_cleanup);
         }
     }
 }
@@ -426,6 +465,7 @@ async fn fetch_cli_output(
     deadline: tokio::time::Instant,
     launch_permits: &Arc<tokio::sync::Semaphore>,
     active_cli_ops: &Arc<AtomicUsize>,
+    unconfirmed_cleanup: &Arc<AtomicBool>,
 ) -> std::result::Result<String, String> {
     #[cfg(test)]
     if std::env::current_exe().ok().as_deref() == Some(executable) {
@@ -453,6 +493,8 @@ async fn fetch_cli_output(
     let exe = executable.to_path_buf();
     let args_owned = args.to_vec();
     let launch_op = ActiveCliGuard::enter(active_cli_ops);
+    let guard_ops = Arc::clone(active_cli_ops);
+    let guard_unconfirmed = Arc::clone(unconfirmed_cleanup);
     let launch_task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _launch_op = launch_op;
@@ -468,7 +510,11 @@ async fn fetch_cli_output(
         let cwd = exe.parent().unwrap_or_else(|| Path::new("."));
         let (child, stdin, stdout, stderr) = process::launch_piped(&exe, &args_owned, cwd)
             .map_err(|e| format!("failed to launch AGY CLI: {e}"))?;
-        let guard = KillOnDrop(Some(child));
+        let guard = KillOnDrop {
+            child: Some(child),
+            active_cli_ops: guard_ops,
+            unconfirmed_cleanup: guard_unconfirmed,
+        };
         if aborted.load(Ordering::Acquire) {
             drop((stdin, stdout, stderr, guard));
             return Err("AGY CLI 조회가 취소되었습니다.".to_owned());
@@ -500,28 +546,41 @@ async fn fetch_cli_output(
     if bytes.len() as u64 > MAX_CLI_OUTPUT_BYTES {
         return Err("AGY CLI output exceeded size limit".into());
     }
-    let exit_code = loop {
-        let status = guard
-            .0
-            .as_mut()
-            .expect("child present")
-            .try_wait()
-            .map_err(|e| format!("AGY CLI 상태 확인 실패: {e}"))?;
-        if let Some(code) = status {
-            guard.0 = None;
-            break code;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err("AGY CLI 종료 대기 시간이 초과되었습니다.".into());
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    let exit_code =
+        wait_for_cli_exit(&mut guard, deadline, active_cli_ops, unconfirmed_cleanup).await?;
     if exit_code != 0 {
         return Err(format!(
             "AGY CLI가 오류 코드({exit_code})로 종료되었습니다."
         ));
     }
     String::from_utf8(bytes).map_err(|_| "AGY CLI output is not valid UTF-8".into())
+}
+
+async fn wait_for_cli_exit(
+    guard: &mut KillOnDrop,
+    deadline: tokio::time::Instant,
+    active_cli_ops: &Arc<AtomicUsize>,
+    unconfirmed_cleanup: &Arc<AtomicBool>,
+) -> std::result::Result<i32, String> {
+    loop {
+        let status = guard
+            .child
+            .as_mut()
+            .expect("child present")
+            .try_wait()
+            .map_err(|e| format!("AGY CLI 상태 확인 실패: {e}"))?;
+        if let Some(code) = status {
+            // M14: even after main process exits, reap and confirm full process tree termination.
+            if let Some(child) = guard.child.take() {
+                reap_child_tree_confirmed(child, active_cli_ops, unconfirmed_cleanup);
+            }
+            return Ok(code);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("AGY CLI 종료 대기 시간이 초과되었습니다.".into());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 impl ModelCatalog {
@@ -534,8 +593,22 @@ impl ModelCatalog {
             launch_permits: Arc::new(tokio::sync::Semaphore::new(2)),
             bg_inflight: AtomicBool::new(false),
             active_cli_ops: Arc::new(AtomicUsize::new(0)),
+            unconfirmed_cleanup: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            refresh_attempts: AtomicUsize::new(0),
             cancel,
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn refresh_attempts(&self) -> usize {
+        self.refresh_attempts.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub(crate) fn has_unconfirmed_cleanup(&self) -> bool {
+        self.unconfirmed_cleanup.load(Ordering::Acquire)
     }
 
     pub(crate) fn cancel_background(&self) {
@@ -546,6 +619,7 @@ impl ModelCatalog {
     pub(crate) fn background_idle(&self) -> bool {
         !self.bg_inflight.load(Ordering::Acquire)
             && self.active_cli_ops.load(Ordering::Acquire) == 0
+            && !self.unconfirmed_cleanup.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -632,10 +706,12 @@ impl ModelCatalog {
             }
         }
         let args = ["models".into()];
+        #[cfg(test)]
+        self.refresh_attempts.fetch_add(1, Ordering::AcqRel);
         let result = tokio::select! {
             biased;
             _ = cancel.changed() => return Err("AGY가 종료 중입니다.".into()),
-            out = fetch_cli_output(executable, &args, deadline, &self.launch_permits, &self.active_cli_ops) => {
+            out = fetch_cli_output(executable, &args, deadline, &self.launch_permits, &self.active_cli_ops, &self.unconfirmed_cleanup) => {
                 out.and_then(|stdout| {
                     let parsed = ModelSnapshot::parse_cli_tsv(&stdout);
                     if parsed.is_empty() {
@@ -659,7 +735,8 @@ impl ModelCatalog {
                     state.fetched_at = Some(Instant::now());
                     state.last_error = None;
                     state.refresh_epoch = state.refresh_epoch.saturating_add(1);
-                    state.last_refresh_result = Some((executable.to_path_buf(), Ok(parsed.clone())));
+                    state.last_refresh_result =
+                        Some((executable.to_path_buf(), Ok(parsed.clone())));
                 }
                 Ok(parsed)
             }
@@ -667,7 +744,8 @@ impl ModelCatalog {
                 if let Ok(mut state) = self.state.write() {
                     state.last_error = Some(error.clone());
                     state.refresh_epoch = state.refresh_epoch.saturating_add(1);
-                    state.last_refresh_result = Some((executable.to_path_buf(), Err(error.clone())));
+                    state.last_refresh_result =
+                        Some((executable.to_path_buf(), Err(error.clone())));
                 }
                 Err(error)
             }
@@ -753,7 +831,7 @@ impl ModelCatalog {
         let fetched = tokio::select! {
             biased;
             _ = cancel.changed() => return (current.default_model, current.default_thought_level),
-            out = fetch_cli_output(executable, &args, deadline, &self.launch_permits, &self.active_cli_ops) => out,
+            out = fetch_cli_output(executable, &args, deadline, &self.launch_permits, &self.active_cli_ops, &self.unconfirmed_cleanup) => out,
         };
         let Ok(stdout) = fetched else {
             return (current.default_model, current.default_thought_level);

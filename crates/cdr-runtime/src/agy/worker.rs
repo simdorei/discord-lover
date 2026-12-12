@@ -113,6 +113,9 @@ pub(super) async fn run(
     if let Err(error) = service.processes.cleanup_all().await {
         failure = Some(error);
     }
+    if service.models.has_unconfirmed_cleanup() {
+        failure = Some(AgyError::CleanupUnconfirmed);
+    }
     failure.map_or(Ok(()), Err)
 }
 
@@ -283,6 +286,7 @@ const PROGRESS_FINISH_BUDGET: Duration = Duration::from_millis(1500);
 struct TurnOutput {
     full_text: String,
     unsent: Option<String>,
+    delivery_uncertain: bool,
 }
 
 async fn apply_stream_op(
@@ -326,6 +330,9 @@ async fn apply_stream_op(
             }
         }
         StreamOp::Edit { message, text, .. } => {
+            if let Ok(mut guard) = stream.lock() {
+                guard.mark_edit_inflight(op);
+            }
             match messenger.edit_progress(target, *message, text).await {
                 Ok(()) => {
                     if let Ok(mut guard) = stream.lock() {
@@ -340,6 +347,8 @@ async fn apply_stream_op(
                     }
                 }
                 Err(_) => {
+                    // Leave `uncertain_edit` armed so reconciliation re-PATCHes the exact same
+                    // message ID instead of duplicating with a fallback POST (R3-M4).
                     if let Ok(mut guard) = stream.lock() {
                         guard.record_failure();
                     }
@@ -349,15 +358,15 @@ async fn apply_stream_op(
     }
 }
 
-async fn flush_stream_final(
+/// Attempts once to reconcile any unconfirmed in-flight live Create (same deterministic nonce)
+/// or live Edit (same message ID) before `deadline` (NEW-M5, R3-M3, R3-M4).
+async fn reconcile_uncertain_once(
     messenger: &dyn Messenger,
     target: u64,
     stream_key: &str,
     stream: &std::sync::Mutex<LiveStream>,
     deadline: Instant,
 ) -> Result<()> {
-    // First resolve any Create POST that was interrupted or failed mid-flight using
-    // the exact same deterministic nonce so Discord deduplicates it (NEW-M5).
     if let Some(uncertain) = stream
         .lock()
         .ok()
@@ -402,6 +411,59 @@ async fn flush_stream_final(
             }
         }
     }
+    if let Some(uncertain) = stream
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take_uncertain_edit())
+    {
+        if Instant::now() >= deadline {
+            if let Ok(mut guard) = stream.lock() {
+                guard.mark_edit_inflight(&uncertain);
+            }
+            return Err(AgyError::Discord(
+                "AGY live stream edit outcome unconfirmed; result remains in the AGY store".into(),
+            ));
+        }
+        if let StreamOp::Edit {
+            message, ref text, ..
+        } = uncertain
+        {
+            match tokio::time::timeout_at(deadline, messenger.edit_progress(target, message, text))
+                .await
+            {
+                Ok(Ok(())) => {
+                    if let Ok(mut guard) = stream.lock() {
+                        guard.record_success(&uncertain, None, std::time::Instant::now());
+                    }
+                }
+                Ok(Err(AgyError::MessageMissing(_))) => {
+                    if let Ok(mut guard) = stream.lock() {
+                        guard.record_active_deleted();
+                    }
+                }
+                Ok(Err(_)) | Err(_) => {
+                    if let Ok(mut guard) = stream.lock() {
+                        guard.mark_edit_inflight(&uncertain);
+                    }
+                    return Err(AgyError::Discord(
+                        "AGY live stream edit outcome unconfirmed; result remains in the AGY store"
+                            .into(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn flush_stream_final(
+    messenger: &dyn Messenger,
+    target: u64,
+    stream_key: &str,
+    stream: &std::sync::Mutex<LiveStream>,
+    deadline: Instant,
+) -> Result<()> {
+    reconcile_uncertain_once(messenger, target, stream_key, stream, deadline).await?;
     while Instant::now() < deadline {
         let Some(op) = stream
             .lock()
@@ -419,6 +481,14 @@ async fn flush_stream_final(
         {
             break;
         }
+    }
+    if stream
+        .lock()
+        .is_ok_and(|guard| guard.has_uncertain_delivery())
+    {
+        return Err(AgyError::Discord(
+            "AGY live stream delivery remained unconfirmed at teardown".into(),
+        ));
     }
     Ok(())
 }
@@ -470,10 +540,23 @@ async fn show_progress(
             () = card_changed.notified(), if !card_dirty => card_dirty = true,
             () = stream_changed.notified() => {}
             () = tokio::time::sleep_until(stream_due.unwrap_or_else(Instant::now)), if stream_due.is_some() => {
-                let op = stream.lock().ok().and_then(|mut s| s.next_op(std::time::Instant::now(), false));
-                if let Some(op) = op {
-                    apply_stream_op(messenger, target, stream_key, stream, &op).await;
+                // Reconcile uncertain Create/Edit mid-turn while Discord's nonce window is still active (NEW-M5, R3-M3).
+                if stream.lock().is_ok_and(|s| s.has_uncertain_delivery()) {
+                    let _ = reconcile_uncertain_once(
+                        messenger,
+                        target,
+                        stream_key,
+                        stream,
+                        Instant::now() + Duration::from_secs(3),
+                    )
+                    .await;
                     last_stream_edit = Some(std::time::Instant::now());
+                } else {
+                    let op = stream.lock().ok().and_then(|mut s| s.next_op(std::time::Instant::now(), false));
+                    if let Some(op) = op {
+                        apply_stream_op(messenger, target, stream_key, stream, &op).await;
+                        last_stream_edit = Some(std::time::Instant::now());
+                    }
                 }
             }
             () = tokio::time::sleep_until(card_due), if card_dirty && message.is_some() => {
@@ -501,7 +584,20 @@ async fn perform(service: Arc<AgyRuntime>, job: Job) -> Result<()> {
     let mut target = job.origin;
     let outcome = execute(&service, &job, &mut target).await;
     let (state, text, to_send, execution_error) = match outcome {
-        Ok(TurnOutput { full_text, unsent }) => ("completed", full_text, unsent, None),
+        Ok(TurnOutput {
+            full_text,
+            unsent,
+            delivery_uncertain,
+        }) => (
+            if delivery_uncertain {
+                "delivery_uncertain"
+            } else {
+                "completed"
+            },
+            full_text,
+            unsent,
+            None,
+        ),
         Err(error) => {
             if (target != job.origin || matches!(job.room, Room::Session(_)))
                 && let Err(save) = service.store.block_unbound_session(target).await
@@ -622,15 +718,12 @@ async fn execute(service: &AgyRuntime, job: &Job, target: &mut u64) -> Result<Tu
     with_card(service, job, *target, label).await
 }
 
-/// Resolves only when the job is genuinely stopped or draining — NOT when
-/// `job.stop` was raised solely to deliver a queued in-turn steer.
-async fn wait_true_stop(
-    service: &AgyRuntime,
-    job: &Job,
-    stop_rx: &mut watch::Receiver<bool>,
-) {
+/// Resolves only when the job is genuinely stopped (`!stop` or immediate `stop_all`),
+/// NOT when `job.stop` was raised for a queued in-turn steer or when normal Off merely
+/// closed new admissions (`draining = true`, R3-M2).
+async fn wait_true_stop(service: &AgyRuntime, job: &Job, stop_rx: &mut watch::Receiver<bool>) {
     loop {
-        if service.draining.load(Ordering::Acquire) || stopped(service, job) {
+        if stopped(service, job) {
             return;
         }
         if stop_rx.changed().await.is_err() {
@@ -640,6 +733,10 @@ async fn wait_true_stop(
 }
 
 /// Opens the live status card, runs the turns, then leaves the card final.
+#[allow(
+    clippy::too_many_lines,
+    reason = "initial card deadline, turn execution, stream-first teardown, and final card edit share one bounded sequence"
+)]
 async fn with_card(
     service: &AgyRuntime,
     job: &Job,
@@ -649,42 +746,99 @@ async fn with_card(
     let card = std::sync::Mutex::new(Card::new(label));
     let initial = card.lock().map(|c| c.running()).unwrap_or_default();
     let mut stop_rx = job.stop.clone();
-    // Bound initial progress POST and cancel immediately on real stop/drain (M10),
-    // without prematurely cancelling a job whose stop flag was raised for a queued steer.
-    let message = if service.draining.load(Ordering::Acquire) || stopped(service, job) {
+    if stopped(service, job) {
         return Err(AgyError::Stopped);
+    }
+    // R3-M2: normal Off closes admission (`draining=true`) but lets already-accepted jobs
+    // finish cleanly; skip initial UI card POST when draining instead of cancelling the job.
+    // M10: bound the entire initial card POST + fallback under ONE 3s deadline with stop watch.
+    let message = if service.draining.load(Ordering::Acquire) {
+        None
     } else {
+        let initial_deadline = Instant::now() + Duration::from_secs(3);
         let initial_post = tokio::select! {
             biased;
             () = wait_true_stop(service, job, &mut stop_rx) => None,
-            res = tokio::time::timeout(
-                Duration::from_secs(3),
+            res = tokio::time::timeout_at(
+                initial_deadline,
                 service.messenger.send_progress(target, &initial),
             ) => Some(res),
         };
         match initial_post {
             None => return Err(AgyError::Stopped),
             Some(Ok(Ok(Some(message)))) => Some(message),
-            Some(_) => {
-                if !service.draining.load(Ordering::Acquire) && !stopped(service, job) {
-                    let _ = tokio::time::timeout(
-                        PROGRESS_FINISH_BUDGET,
-                        service
-                            .messenger
-                            .send(target, &format!("{}:start", job.id), &initial),
-                    )
-                    .await;
+            Some(Ok(Ok(None))) => {
+                // Messenger explicitly doesn't support live cards: send idempotent start notice
+                // within the SAME 3s deadline and stop watch (M10).
+                if !service.draining.load(Ordering::Acquire) && Instant::now() < initial_deadline {
+                    let start_key = format!("{}:start", job.id);
+                    let fallback = tokio::select! {
+                        biased;
+                        () = wait_true_stop(service, job, &mut stop_rx) => None,
+                        res = tokio::time::timeout_at(
+                            initial_deadline,
+                            service.messenger.send(target, &start_key, &initial),
+                        ) => Some(res),
+                    };
+                    if fallback.is_none() {
+                        return Err(AgyError::Stopped);
+                    }
                 }
                 None
             }
+            Some(_) => None,
         }
     };
     let outcome = turns(service, job, target, &card, message).await;
-    // Share ONE short teardown deadline across final card PATCH and final stream flush
-    // so slow Discord UI requests can never push shutdown past 5s FaultedBlocked (M10).
+    // Share ONE short teardown deadline across stream confirmation (FIRST, R3-M3) and
+    // final card PATCH so slow Discord UI requests never push shutdown past 5s (M10).
     let ui_deadline = Instant::now() + PROGRESS_FINISH_BUDGET;
-    if let Some(message) = message {
-        let headline = match &outcome {
+    let final_outcome = match outcome {
+        Ok((full_text, stream, stream_key)) => {
+            if let Err(error) = flush_stream_final(
+                service.messenger.as_ref(),
+                target,
+                &stream_key,
+                &stream,
+                ui_deadline,
+            )
+            .await
+            {
+                eprintln!(
+                    "agy_live_stream_final_flush_unconfirmed request={} error={error}",
+                    job.id
+                );
+                // R3-M3 / NEW-M5 / R3-M4: do NOT resend under a second nonce when Create/Edit
+                // outcome is unconfirmed; mark `delivery_uncertain` so `!status` can recover it.
+                Ok(TurnOutput {
+                    full_text,
+                    unsent: None,
+                    delivery_uncertain: true,
+                })
+            } else {
+                let (unsent, delivery_uncertain) = stream.lock().ok().map_or_else(
+                    || (Some(full_text.clone()), false),
+                    |s| {
+                        if s.has_uncertain_delivery() {
+                            (None, true)
+                        } else {
+                            (s.remaining_unsent(&full_text).map(str::to_owned), false)
+                        }
+                    },
+                );
+                Ok(TurnOutput {
+                    full_text,
+                    unsent,
+                    delivery_uncertain,
+                })
+            }
+        }
+        Err(error) => Err(error),
+    };
+    if let Some(message) = message
+        && Instant::now() < ui_deadline
+    {
+        let headline = match &final_outcome {
             Ok(_) => "✅ AGY 작업 완료",
             Err(AgyError::Stopped) => "⏹️ AGY 작업 중단됨",
             Err(_) => "⚠️ AGY 작업 실패",
@@ -710,42 +864,7 @@ async fn with_card(
             );
         }
     }
-    match outcome {
-        Ok((full_text, stream, stream_key)) => {
-            if let Err(error) = flush_stream_final(
-                service.messenger.as_ref(),
-                target,
-                &stream_key,
-                &stream,
-                ui_deadline,
-            )
-            .await
-            {
-                eprintln!(
-                    "agy_live_stream_final_flush_unconfirmed request={} error={error}",
-                    job.id
-                );
-                // Do NOT resend full_text under a second nonce when an earlier live Create
-                // could not be confirmed; keep the durable result in SQLite (NEW-M5).
-                return Ok(TurnOutput {
-                    full_text,
-                    unsent: None,
-                });
-            }
-            let unsent = stream.lock().ok().map_or_else(
-                || Some(full_text.clone()),
-                |s| {
-                    if s.has_uncertain_create() {
-                        None
-                    } else {
-                        s.remaining_unsent(&full_text).map(str::to_owned)
-                    }
-                },
-            );
-            Ok(TurnOutput { full_text, unsent })
-        }
-        Err(error) => Err(error),
-    }
+    final_outcome
 }
 
 /// Runs the job's turn, then each steered follow-up on the same conversation.

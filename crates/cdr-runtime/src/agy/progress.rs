@@ -50,16 +50,33 @@ fn is_sensitive_key_name(key: &str) -> bool {
     .any(|needle| lower.contains(needle))
         || matches!(
             lower.as_str(),
-            "auth" | "authorization" | "proxy-authorization" | "x-api-key" | "x-auth-token" | "bearer"
+            "auth"
+                | "authorization"
+                | "proxy-authorization"
+                | "x-api-key"
+                | "x-auth-token"
+                | "bearer"
+                | "sig"
+                | "signature"
         )
 }
 
+fn is_cookie_header(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "cookie" | "set-cookie")
+}
+
+fn is_auth_scheme(token: &str) -> bool {
+    token.eq_ignore_ascii_case("bearer")
+        || token.eq_ignore_ascii_case("basic")
+        || token.eq_ignore_ascii_case("token")
+}
+
+/// CLI flags that take a secret value as the next argument (R3-L2: never plain English words like `basic`).
 fn is_sensitive_flag(token: &str) -> bool {
     matches!(
         token.to_ascii_lowercase().as_str(),
-        "bearer"
-            | "basic"
-            | "--token"
+        "--token"
             | "--api-key"
             | "--apikey"
             | "--password"
@@ -74,7 +91,10 @@ fn is_sensitive_flag(token: &str) -> bool {
 
 fn looks_like_standalone_secret(raw: &str) -> bool {
     let cleaned = raw.trim_matches(|c: char| {
-        matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | ']' | '[' | '}' | '{')
+        matches!(
+            c,
+            '"' | '\'' | ',' | ';' | ')' | '(' | ']' | '[' | '}' | '{'
+        )
     });
     if (cleaned.starts_with("sk-") && cleaned.len() >= 16)
         || (cleaned.starts_with("ghp_") && cleaned.len() >= 16)
@@ -115,6 +135,43 @@ fn looks_like_standalone_secret(raw: &str) -> bool {
     false
 }
 
+fn looks_like_partial_secret_prefix(raw: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "AIza",
+        "xox",
+        "glpat-",
+        "npm_",
+        "AKIA",
+        "eyJ",
+        "-----BEGIN",
+    ];
+    let cleaned = raw.trim_start_matches(['"', '\'', '(', '[', '{', '=']);
+    if cleaned.is_empty() || cleaned.contains("[REDACTED") {
+        return false;
+    }
+    if PREFIXES.iter().any(|prefix| cleaned.starts_with(prefix)) {
+        return true;
+    }
+    // Hold back partial Discord/JWT token segments containing a dot and long base64 prefix.
+    if let Some((first, rest)) = cleaned.split_once('.')
+        && first.len() >= 20
+        && !rest.is_empty()
+        && first
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+    {
+        return true;
+    }
+    false
+}
+
 fn redact_pem_blocks(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
@@ -125,7 +182,11 @@ fn redact_pem_blocks(input: &str) -> String {
             let tail = &after_begin[end_marker..];
             let block_end = tail
                 .find("-----")
-                .and_then(|first| tail[first + 5..].find("-----").map(|second| first + 5 + second + 5))
+                .and_then(|first| {
+                    tail[first + 5..]
+                        .find("-----")
+                        .map(|second| first + 5 + second + 5)
+                })
                 .map_or(after_begin.len(), |offset| end_marker + offset);
             out.push_str("[REDACTED_KEY]");
             rest = &after_begin[block_end..];
@@ -138,26 +199,64 @@ fn redact_pem_blocks(input: &str) -> String {
     out
 }
 
-fn redact_url_credentials(input: &str) -> String {
+fn redact_query_params(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for (idx, part) in segment.split('&').enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        if let Some((key, val)) = part.split_once('=')
+            && !val.is_empty()
+            && (is_sensitive_key_name(key)
+                || key.eq_ignore_ascii_case("key")
+                || key.eq_ignore_ascii_case("code"))
+        {
+            out.push_str(key);
+            out.push_str("=[REDACTED]");
+        } else {
+            out.push_str(part);
+        }
+    }
+    out
+}
+
+fn redact_url_credentials_and_queries(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(scheme_pos) = rest.find("://") {
         let after_scheme = &rest[scheme_pos + 3..];
-        let auth_end = after_scheme
+        let url_end = after_scheme
             .find(|c: char| {
-                c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | '>' | ']' | ',' | ';')
+                c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '>' | ']' | ',' | ';' | '`')
             })
             .unwrap_or(after_scheme.len());
-        let authority = &after_scheme[..auth_end];
+        let url_body = &after_scheme[..url_end];
+        out.push_str(&rest[..scheme_pos + 3]);
+
+        // Split authority from path/query/fragment.
+        let auth_end = url_body.find(['/', '?', '#']).unwrap_or(url_body.len());
+        let authority = &url_body[..auth_end];
         if let Some(at_pos) = authority.rfind('@') {
-            out.push_str(&rest[..scheme_pos + 3]);
             out.push_str("[REDACTED]@");
             out.push_str(&authority[at_pos + 1..]);
-            rest = &after_scheme[auth_end..];
         } else {
-            out.push_str(&rest[..scheme_pos + 3]);
-            rest = after_scheme;
+            out.push_str(authority);
         }
+        let remainder = &url_body[auth_end..];
+        if let Some(q_pos) = remainder.find(['?', '#']) {
+            out.push_str(&remainder[..=q_pos]);
+            let q_and_frag = &remainder[q_pos + 1..];
+            if let Some(f_pos) = q_and_frag.find('#') {
+                out.push_str(&redact_query_params(&q_and_frag[..f_pos]));
+                out.push('#');
+                out.push_str(&redact_query_params(&q_and_frag[f_pos + 1..]));
+            } else {
+                out.push_str(&redact_query_params(q_and_frag));
+            }
+        } else {
+            out.push_str(remainder);
+        }
+        rest = &after_scheme[url_end..];
     }
     out.push_str(rest);
     out
@@ -188,68 +287,141 @@ fn consume_value_span(slice: &str) -> usize {
         .unwrap_or(slice.len())
 }
 
-fn try_redact_quoted_span(input: &str, idx: usize, out: &mut String) -> Option<usize> {
+/// Structurally scans JSON `"key": value` pairs anywhere in `input`, including
+/// compact whitespace-free objects such as `{"ok":1,"token":"FAKEVALUE"}` (H5).
+fn redact_json_fields(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'"' {
+            let span = consume_value_span(&input[idx..]);
+            let inner_end = if span >= 2 && bytes[idx + span - 1] == b'"' {
+                idx + span - 1
+            } else {
+                idx + span
+            };
+            let inner = &input[idx + 1..inner_end];
+            let after_quote = &input[idx + span..];
+            let trimmed_after = after_quote.trim_start();
+            if is_sensitive_key_name(inner) && trimmed_after.starts_with(':') {
+                let colon_offset = after_quote.len() - trimmed_after.len() + 1;
+                let after_colon = &after_quote[colon_offset..];
+                let ws_after_colon = after_colon.len() - after_colon.trim_start().len();
+                let val_len = consume_value_span(&after_colon[ws_after_colon..]);
+                out.push_str(&input[idx..idx + span + colon_offset + ws_after_colon]);
+                out.push_str("[REDACTED]");
+                idx += span + colon_offset + ws_after_colon + val_len;
+                continue;
+            }
+            out.push_str(&input[idx..idx + span]);
+            idx += span;
+            continue;
+        }
+        let ch = input[idx..].chars().next().expect("valid char boundary");
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
+}
+
+fn try_redact_quoted_span(input: &str, idx: usize, depth: u8, out: &mut String) -> Option<usize> {
     let bytes = input.as_bytes();
     let ch = input[idx..].chars().next()?;
     if !matches!(ch, '"' | '\'') {
         return None;
     }
     let span = consume_value_span(&input[idx..]);
-    let inner_end = if span >= 2 && bytes[idx + span - 1] == bytes[idx] {
+    let has_closing = span >= 2 && bytes[idx + span - 1] == bytes[idx];
+    let inner_end = if has_closing {
         idx + span - 1
     } else {
         idx + span
     };
     let inner = &input[idx + 1..inner_end];
-    if let Some(colon) = inner.find(':') {
+    if let Some(colon) = inner.find(':')
+        && !inner[colon..].starts_with("://")
+    {
         let header_name = inner[..colon].trim();
         if is_sensitive_key_name(header_name) {
-            let val = inner[colon + 1..].trim_start();
-            let scheme = val
-                .split_once(char::is_whitespace)
-                .map(|(s, _)| s)
-                .filter(|s| {
-                    s.eq_ignore_ascii_case("bearer")
-                        || s.eq_ignore_ascii_case("basic")
-                        || s.eq_ignore_ascii_case("token")
-                });
             out.push(ch);
             out.push_str(header_name);
             out.push_str(": ");
-            if let Some(scheme) = scheme {
-                out.push_str(scheme);
-                out.push(' ');
+            if !is_cookie_header(header_name) {
+                let val = inner[colon + 1..].trim_start();
+                if let Some((scheme, rest)) = val.split_once(char::is_whitespace)
+                    && is_auth_scheme(scheme)
+                    && !rest.trim().is_empty()
+                {
+                    out.push_str(scheme);
+                    out.push(' ');
+                }
             }
             out.push_str("[REDACTED]");
-            if inner_end < idx + span {
+            if has_closing {
                 out.push(ch);
             }
             return Some(idx + span);
         }
     }
-    // JSON `"key": "value"` / `"key": value`.
-    let after_quote = &input[idx + span..];
-    let trimmed_after = after_quote.trim_start();
-    if is_sensitive_key_name(inner) && trimmed_after.starts_with(':') {
-        let colon_offset = after_quote.len() - trimmed_after.len() + 1;
-        let after_colon = &after_quote[colon_offset..];
-        let ws_after_colon = after_colon.len() - after_colon.trim_start().len();
-        let val_len = consume_value_span(&after_colon[ws_after_colon..]);
-        out.push_str(&input[idx..idx + span + colon_offset + ws_after_colon]);
-        out.push_str("[REDACTED]");
-        return Some(idx + span + colon_offset + ws_after_colon + val_len);
-    }
-    // Plain quoted string: check if it contains a standalone secret token.
+    out.push(ch);
     if looks_like_standalone_secret(inner) {
-        out.push(ch);
         out.push_str("[REDACTED]");
-        if inner_end < idx + span {
-            out.push(ch);
-        }
+    } else if depth < 2 {
+        // Recursively inspect nested commands inside quotes (`sh -c 'export PASSWORD=...'`, H5).
+        out.push_str(&redact_headers_and_kv(inner, depth + 1));
     } else {
-        out.push_str(&input[idx..idx + span]);
+        out.push_str(inner);
+    }
+    if has_closing {
+        out.push(ch);
     }
     Some(idx + span)
+}
+
+fn redact_header_value_inline(
+    input: &str,
+    mut next: usize,
+    cookie: bool,
+    out: &mut String,
+) -> usize {
+    let rest = &input[next..];
+    let ws_len = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+    out.push_str(&rest[..ws_len]);
+    next += ws_len;
+    if next >= input.len() {
+        return next;
+    }
+    if cookie {
+        // Redact the entire Cookie header value through end-of-line so multiple cookies never leak (H5).
+        let line_len = input[next..]
+            .find(['\n', '\r'])
+            .unwrap_or(input.len() - next);
+        if line_len > 0 {
+            out.push_str("[REDACTED]");
+            next += line_len;
+        }
+        return next;
+    }
+    let val_rest = &input[next..];
+    let next_tok_len = val_rest.find(char::is_whitespace).unwrap_or(val_rest.len());
+    let next_tok = &val_rest[..next_tok_len];
+    if is_auth_scheme(next_tok) {
+        let after_scheme_idx = next + next_tok_len;
+        let after_scheme = &input[after_scheme_idx..];
+        let ws2 = after_scheme.len() - after_scheme.trim_start_matches([' ', '\t']).len();
+        if ws2 > 0 && after_scheme_idx + ws2 < input.len() {
+            out.push_str(next_tok);
+            out.push_str(&after_scheme[..ws2]);
+            next = after_scheme_idx + ws2;
+        }
+    }
+    let val_len = consume_value_span(&input[next..]);
+    if val_len > 0 {
+        out.push_str("[REDACTED]");
+        next += val_len;
+    }
+    next
 }
 
 fn try_redact_unquoted_header_or_kv(
@@ -259,63 +431,40 @@ fn try_redact_unquoted_header_or_kv(
     out: &mut String,
 ) -> Option<usize> {
     let tok_len = tok.len();
-    // Unquoted `Header:` followed by space + value (e.g., `Authorization: Bearer ...`).
+    // Unquoted `Header:` followed by space + value (`Authorization: Bearer ...`, `Cookie: a=1; sid=...`).
     if let Some(key) = tok.strip_suffix(':')
         && is_sensitive_key_name(key)
     {
         out.push_str(tok);
-        let mut next = idx + tok_len;
-        let rest = &input[next..];
-        let ws_len = rest.len() - rest.trim_start_matches([' ', '\t']).len();
-        out.push_str(&rest[..ws_len]);
-        next += ws_len;
-        if next < input.len() {
-            let val_rest = &input[next..];
-            let next_tok_len = val_rest.find(char::is_whitespace).unwrap_or(val_rest.len());
-            let next_tok = &val_rest[..next_tok_len];
-            if next_tok.eq_ignore_ascii_case("bearer")
-                || next_tok.eq_ignore_ascii_case("basic")
-                || next_tok.eq_ignore_ascii_case("token")
-            {
-                out.push_str(next_tok);
-                next += next_tok_len;
-                let after_scheme = &input[next..];
-                let ws2 = after_scheme.len() - after_scheme.trim_start_matches([' ', '\t']).len();
-                out.push_str(&after_scheme[..ws2]);
-                next += ws2;
-            }
-            let val_len = consume_value_span(&input[next..]);
-            if val_len > 0 {
-                out.push_str("[REDACTED]");
-                next += val_len;
-            }
-        }
+        let next = redact_header_value_inline(input, idx + tok_len, is_cookie_header(key), out);
         return Some(next);
     }
-    // `key=value` including quoted multi-word values (`--password="my secret"`).
-    if let Some(eq_pos) = tok.find('=') {
-        let key = &tok[..eq_pos];
-        if is_sensitive_key_name(key) {
-            let val_start = idx + eq_pos + 1;
-            let val_len = consume_value_span(&input[val_start..]);
-            if val_len > 0 {
-                out.push_str(key);
-                out.push_str("=[REDACTED]");
-                return Some(val_start + val_len);
-            }
-        }
-    }
-    // `key:value` without space (e.g., `x-api-key:secret123`).
+    // `Header:Value` without space (`Authorization:Bearer FAKEVALUE`, `X-Api-Key:secret123`).
     if let Some(colon_pos) = tok.find(':')
         && !tok[colon_pos..].starts_with("://")
     {
         let key = &tok[..colon_pos];
         let val_start = idx + colon_pos + 1;
         if is_sensitive_key_name(key) && val_start < input.len() {
+            out.push_str(key);
+            out.push(':');
+            let next = redact_header_value_inline(input, val_start, is_cookie_header(key), out);
+            return Some(next);
+        }
+    }
+    // `key=value` including glued delimiters (`a=1;password=secret`) and quoted values (`--password="my secret"`).
+    if let Some(eq_pos) = tok.find('=') {
+        let before_eq = &tok[..eq_pos];
+        let key_start_rel = before_eq
+            .rfind([';', '&', ',', '(', '{', '['])
+            .map_or(0, |pos| pos + 1);
+        let key = &before_eq[key_start_rel..];
+        if is_sensitive_key_name(key) {
+            let val_start = idx + eq_pos + 1;
             let val_len = consume_value_span(&input[val_start..]);
             if val_len > 0 {
-                out.push_str(key);
-                out.push_str(":[REDACTED]");
+                out.push_str(&tok[..eq_pos]);
+                out.push_str("=[REDACTED]");
                 return Some(val_start + val_len);
             }
         }
@@ -323,11 +472,23 @@ fn try_redact_unquoted_header_or_kv(
     None
 }
 
-fn redact_headers_and_kv(input: &str) -> String {
+fn looks_like_bearer_secret(token: &str) -> bool {
+    let cleaned = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | ']'));
+    cleaned.len() >= 8
+        && (cleaned.bytes().any(|b| b.is_ascii_digit())
+            || cleaned.contains('.')
+            || cleaned.contains('_')
+            || cleaned.contains('-')
+            || (cleaned.bytes().any(|b| b.is_ascii_uppercase())
+                && cleaned.bytes().any(|b| b.is_ascii_lowercase())))
+}
+
+fn redact_headers_and_kv(input: &str, depth: u8) -> String {
     let mut out = String::with_capacity(input.len());
     let mut idx = 0;
     let bytes = input.as_bytes();
     let mut redact_next_arg = false;
+    let mut after_header_flag = false;
     while idx < bytes.len() {
         let ch = input[idx..].chars().next().expect("valid char boundary");
         if ch.is_whitespace() {
@@ -340,21 +501,36 @@ fn redact_headers_and_kv(input: &str) -> String {
             out.push_str("[REDACTED]");
             idx += consumed.max(1);
             redact_next_arg = false;
+            after_header_flag = false;
             continue;
         }
-        if let Some(next_idx) = try_redact_quoted_span(input, idx, &mut out) {
+        if let Some(next_idx) = try_redact_quoted_span(input, idx, depth, &mut out) {
             idx = next_idx;
+            after_header_flag = false;
             continue;
         }
         let tok_len = input[idx..]
             .find(char::is_whitespace)
             .unwrap_or(input.len() - idx);
         let tok = &input[idx..idx + tok_len];
-        if is_sensitive_flag(tok) {
+        let was_header_flag = after_header_flag;
+        after_header_flag = matches!(tok, "-H" | "--header");
+        if is_sensitive_flag(tok) || (was_header_flag && is_auth_scheme(tok)) {
             out.push_str(tok);
             redact_next_arg = true;
             idx += tok_len;
             continue;
+        }
+        if tok.eq_ignore_ascii_case("bearer") {
+            let next_start = idx + tok_len;
+            let rest = input[next_start..].trim_start_matches([' ', '\t']);
+            let next_tok = rest.split_whitespace().next().unwrap_or("");
+            if looks_like_bearer_secret(next_tok) {
+                out.push_str(tok);
+                redact_next_arg = true;
+                idx += tok_len;
+                continue;
+            }
         }
         if let Some(next_idx) = try_redact_unquoted_header_or_kv(input, idx, tok, &mut out) {
             idx = next_idx;
@@ -370,13 +546,35 @@ fn redact_headers_and_kv(input: &str) -> String {
     out
 }
 
-/// Masks secret credentials (tokens, API keys, auth headers, URL userinfo, PEM blocks,
-/// and quoted/unquoted secret flags/kv pairs) while preserving non-secret UX text (H5).
+/// Masks secret credentials (tokens, API keys, auth headers, cookies, URL userinfo & query
+/// secrets, JSON secret fields, PEM blocks, and nested quoted/unquoted flags/kv pairs) while
+/// preserving non-secret UX text (H5, R3-L2).
 #[must_use]
 pub(crate) fn redact_sensitive_text(raw: &str) -> String {
     let no_pem = redact_pem_blocks(raw);
-    let no_url = redact_url_credentials(&no_pem);
-    redact_headers_and_kv(&no_url)
+    let no_url = redact_url_credentials_and_queries(&no_pem);
+    let no_json = redact_json_fields(&no_url);
+    redact_headers_and_kv(&no_json, 0)
+}
+
+/// Applies `redact_sensitive_text` and additionally holds back any trailing incomplete
+/// secret-prefixed token fragment while streaming deltas are still arriving (H5).
+#[must_use]
+pub(crate) fn redact_streaming_text(raw: &str) -> String {
+    let redacted = redact_sensitive_text(raw);
+    if raw.is_empty()
+        || raw.ends_with(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}'))
+    {
+        return redacted;
+    }
+    let split_at = redacted.rfind(char::is_whitespace).map_or(0, |pos| pos + 1);
+    let tail_tok = &redacted[split_at..];
+    if looks_like_partial_secret_prefix(tail_tok) {
+        let mut held = redacted[..split_at].to_owned();
+        held.push_str("[…]");
+        return held;
+    }
+    redacted
 }
 
 pub(crate) fn format_elapsed(duration: Duration) -> String {
@@ -408,6 +606,7 @@ pub(crate) struct Card {
     active_tools: HashMap<String, Tool>,
     completed_tools: VecDeque<Tool>,
     total_tools: usize,
+    steer_generation: u64,
     thought_tokens: Option<u64>,
     steer: Option<String>,
 }
@@ -472,6 +671,7 @@ impl Card {
             active_tools: HashMap::new(),
             completed_tools: VecDeque::new(),
             total_tools: 0,
+            steer_generation: 0,
             thought_tokens: None,
             steer: None,
         }
@@ -508,9 +708,13 @@ impl Card {
     ) {
         let now = Instant::now();
         self.last_activity = now;
-        let bounded_id = bound_tool_id(id);
-        let bounded_name = name.map(|v| head(&v, MAX_STORED_TOOL_NAME));
-        let bounded_title = title.map(|v| head(&v, MAX_STORED_TOOL_TITLE));
+        let bounded_id = if self.steer_generation == 0 {
+            bound_tool_id(id)
+        } else {
+            bound_tool_id(&format!("g{}:{id}", self.steer_generation))
+        };
+        let bounded_name = name.map(|v| head(&redact_sensitive_text(&v), MAX_STORED_TOOL_NAME));
+        let bounded_title = title.map(|v| head(&redact_sensitive_text(&v), MAX_STORED_TOOL_TITLE));
         if let Some(tool) = self.active_tools.get_mut(&bounded_id) {
             if let Some(value) = bounded_name {
                 tool.name = value;
@@ -581,7 +785,9 @@ impl Card {
                     break;
                 };
                 if let Some(mut evicted) = self.active_tools.remove(&oldest_key) {
-                    evicted.finished.get_or_insert_with(|| now.saturating_duration_since(evicted.started));
+                    evicted
+                        .finished
+                        .get_or_insert_with(|| now.saturating_duration_since(evicted.started));
                     self.push_completed_tool(evicted);
                 }
             }
@@ -642,16 +848,19 @@ impl Card {
     }
 
     /// A steered follow-up turn starts; its new thinking replaces the old and
-    /// any unfinished active tools from the interrupted turn are retired (L6).
+    /// any unfinished active tools from the interrupted turn are retired with
+    /// explicit `interrupted` status and isolated steer-generation keys (L6).
     pub fn steer(&mut self, prompt: &str) {
         let now = Instant::now();
         let mut stale: Vec<Tool> = self.active_tools.drain().map(|(_, tool)| tool).collect();
         stale.sort_by_key(|tool| tool.seq);
         for mut tool in stale {
+            tool.status = "interrupted".into();
             tool.finished
                 .get_or_insert_with(|| now.saturating_duration_since(tool.started));
             self.push_completed_tool(tool);
         }
+        self.steer_generation = self.steer_generation.saturating_add(1);
         self.steer = Some(head(&redact_sensitive_text(prompt), 80));
         self.thought.clear();
         self.last_activity = now;
@@ -669,6 +878,7 @@ impl Card {
             let icon = match tool.status.as_str() {
                 "completed" => "✅",
                 "failed" => "❌",
+                "interrupted" => "⏹️",
                 _ => "⏳",
             };
             let what = match (tool.name.is_empty(), tool.title.is_empty()) {
@@ -691,7 +901,8 @@ impl Card {
     }
 
     pub fn running(&self) -> String {
-        let mut text = if self.label.is_empty() {
+        let safe_label = redact_sensitive_text(&self.label);
+        let mut text = if safe_label.is_empty() {
             format!(
                 "🧠 {} 추론 및 작업 중… ({} · 활동 {} 전)",
                 self.subject,
@@ -702,7 +913,7 @@ impl Card {
             format!(
                 "🧠 {} 추론 및 작업 중… ({} · {} · 활동 {} 전)",
                 self.subject,
-                self.label,
+                safe_label,
                 format_elapsed(self.started.elapsed()),
                 format_elapsed(self.last_activity.elapsed()),
             )
@@ -710,7 +921,7 @@ impl Card {
         if let Some(steer) = &self.steer {
             let _ = write!(text, "\n🔄 방향 전환 반영 중: \"{steer}\"");
         }
-        let redacted_thought = redact_sensitive_text(&self.thought);
+        let redacted_thought = redact_streaming_text(&self.thought);
         let thought = tail(&redacted_thought, THOUGHT_TAIL);
         if thought.is_empty() {
             text.push_str("\n💭 생각 중…");
@@ -727,7 +938,8 @@ impl Card {
 
     /// The final card, e.g. `finished("✅ AGY 작업 완료")`.
     pub fn finished(&self, headline: &str) -> String {
-        let mut text = if self.label.is_empty() {
+        let safe_label = redact_sensitive_text(&self.label);
+        let mut text = if safe_label.is_empty() {
             format!(
                 "{headline} ({} · 도구 {}회",
                 format_elapsed(self.started.elapsed()),
@@ -736,7 +948,7 @@ impl Card {
         } else {
             format!(
                 "{headline} ({} · {} · 도구 {}회",
-                self.label,
+                safe_label,
                 format_elapsed(self.started.elapsed()),
                 self.total_tools
             )
@@ -778,6 +990,7 @@ pub(super) struct LiveStream {
     active_end: usize,
     next_segment_index: usize,
     uncertain_create: Option<StreamOp>,
+    uncertain_edit: Option<StreamOp>,
     segment_started: Option<Instant>,
     disabled: bool,
 }
@@ -804,6 +1017,7 @@ impl LiveStream {
             active_end: 0,
             next_segment_index: 0,
             uncertain_create: None,
+            uncertain_edit: None,
             segment_started: None,
             disabled: false,
         }
@@ -819,8 +1033,18 @@ impl LiveStream {
         self.uncertain_create.take()
     }
 
-    pub fn has_uncertain_create(&self) -> bool {
-        self.uncertain_create.is_some()
+    pub fn mark_edit_inflight(&mut self, op: &StreamOp) {
+        if matches!(op, StreamOp::Edit { .. }) {
+            self.uncertain_edit = Some(op.clone());
+        }
+    }
+
+    pub fn take_uncertain_edit(&mut self) -> Option<StreamOp> {
+        self.uncertain_edit.take()
+    }
+
+    pub fn has_uncertain_delivery(&self) -> bool {
+        self.uncertain_create.is_some() || self.uncertain_edit.is_some()
     }
 
     /// Records one ACP update; returns `true` when the streamer may have work.
@@ -954,7 +1178,10 @@ impl LiveStream {
     }
 
     pub fn record_success(&mut self, op: &StreamOp, created_id: Option<u64>, now: Instant) {
-        self.uncertain_create = None;
+        match op {
+            StreamOp::Create { .. } => self.uncertain_create = None,
+            StreamOp::Edit { .. } => self.uncertain_edit = None,
+        }
         let (text, seal, next_byte) = match op {
             StreamOp::Create {
                 segment_index,
@@ -962,7 +1189,8 @@ impl LiveStream {
                 seal,
                 next_byte,
             } => {
-                self.next_segment_index = self.next_segment_index.max(segment_index.saturating_add(1));
+                self.next_segment_index =
+                    self.next_segment_index.max(segment_index.saturating_add(1));
                 (text, *seal, *next_byte)
             }
             StreamOp::Edit {
@@ -989,18 +1217,24 @@ impl LiveStream {
     /// The active live Discord message was deleted (404): roll confirmed byte
     /// offset back to `committed_end` so final delivery resends the lost prefix (M9).
     pub fn record_active_deleted(&mut self) {
+        self.uncertain_edit = None;
         self.active_message = None;
         self.active_text.clear();
         self.active_end = self.committed_end;
         self.disabled = true;
     }
 
-    /// Earliest instant at which `next_op(..., false)` may have work.
+    /// Earliest instant at which `next_op(..., false)` or uncertain-delivery
+    /// reconciliation may have work (NEW-M5, R3-M4).
     pub fn next_wake(
         &self,
         last_stream_edit: Option<Instant>,
         edit_interval: Duration,
     ) -> Option<Instant> {
+        let throttle = last_stream_edit.map_or_else(Instant::now, |at| at + edit_interval);
+        if self.has_uncertain_delivery() {
+            return Some(throttle);
+        }
         if self.disabled || self.committed_end >= self.all_received.len() {
             return None;
         }
@@ -1021,7 +1255,6 @@ impl LiveStream {
         {
             return None;
         }
-        let throttle = last_stream_edit.map_or_else(Instant::now, |at| at + edit_interval);
         if segment_sealed || slice.chars().count() > STREAM_LIMIT || self.active_message.is_some() {
             Some(throttle)
         } else {
@@ -1412,7 +1645,10 @@ mod tests {
         );
         // Active message 9002 was deleted on Discord (404): resend full text from committed_end (M9).
         stream.record_active_deleted();
-        assert_eq!(stream.remaining_unsent("앞부분 뒷부분"), Some("앞부분 뒷부분"));
+        assert_eq!(
+            stream.remaining_unsent("앞부분 뒷부분"),
+            Some("앞부분 뒷부분")
+        );
     }
 
     #[test]
@@ -1438,9 +1674,141 @@ mod tests {
             );
         }
         assert!(card.active_tools.len() <= MAX_ACTIVE_TOOLS);
-        assert!(card.active_tools.keys().all(|k| k.chars().count() <= MAX_STORED_TOOL_ID));
+        assert!(
+            card.active_tools
+                .keys()
+                .all(|k| k.chars().count() <= MAX_STORED_TOOL_ID)
+        );
         card.steer("new turn with --password=\"top secret\"");
         assert!(card.active_tools.is_empty());
-        assert!(!card.running().contains("top secret"));
+        let after_steer = card.running();
+        assert!(!after_steer.contains("top secret"));
+        assert!(
+            after_steer.contains("⏹️"),
+            "retired tools must show interrupted status: {after_steer}"
+        );
+
+        // L6: reusing the same tool ID after steer creates a new entry instead of mutating retired history.
+        card.upsert_tool(
+            "same-id",
+            Some("cmd".into()),
+            Some("first".into()),
+            Some("in_progress".into()),
+            None,
+        );
+        card.steer("second steer");
+        card.upsert_tool(
+            "same-id",
+            Some("cmd".into()),
+            Some("second".into()),
+            Some("completed".into()),
+            None,
+        );
+        let done = card.finished("✅ 완료");
+        assert!(done.contains("⏹️ cmd · first"), "{done}");
+        assert!(done.contains("✅ cmd · second"), "{done}");
+    }
+
+    #[test]
+    fn redaction_covers_all_round3_counterexamples_and_mid_delta_holdback() {
+        // Every Round 3 H5 counterexample must redact completely without breaking R3-L2 UX text.
+        let cases = [
+            (
+                r#"curl "https://example.invalid/?token=FAKEVALUE""#,
+                "FAKEVALUE",
+            ),
+            (r#"{"ok":1,"token":"FAKEVALUE"}"#, "FAKEVALUE"),
+            ("Authorization:Bearer FAKEVALUE", "FAKEVALUE"),
+            ("Cookie: a=A; sid=FAKEVALUE", "FAKEVALUE"),
+            ("sh -c 'export PASSWORD=FAKEVALUE'", "FAKEVALUE"),
+        ];
+        for (input, secret) in cases {
+            let out = redact_sensitive_text(input);
+            assert!(
+                !out.contains(secret),
+                "leaked `{secret}` in `{out}` from `{input}`"
+            );
+        }
+        // R3-L2: plain English search query must NOT be redacted.
+        assert_eq!(
+            redact_sensitive_text("basic rust tutorial"),
+            "basic rust tutorial"
+        );
+        assert_eq!(
+            redact_sensitive_text("bearer token guide"),
+            "bearer token guide"
+        );
+        assert_eq!(
+            redact_sensitive_text("curl -H Basic dXNlcjpwYXNz"),
+            "curl -H Basic [REDACTED]"
+        );
+
+        // Label masking in both running() and finished().
+        let mut card = Card::new("model-x token=LABELSECRET".into());
+        assert!(!card.running().contains("LABELSECRET"));
+        assert!(!card.finished("✅ 완료").contains("LABELSECRET"));
+
+        // Per-delta streaming check: mid-delta partial secret prefix must never leak on running().
+        let deltas = [
+            "inspecting sk-proj-",
+            "PARTIAL123",
+            "4567890 ",
+            "and eyJhbGciOiJI",
+            "UzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            ".SIGSECRET999 ",
+        ];
+        for delta in deltas {
+            card.append_thought(delta);
+            let live = card.running();
+            assert!(!live.contains("PARTIAL123"), "mid-delta leak: {live}");
+            assert!(!live.contains("eyJhbGci"), "mid-delta JWT leak: {live}");
+            assert!(!live.contains("SIGSECRET999"), "JWT sig leak: {live}");
+        }
+        let final_live = card.running();
+        assert!(final_live.contains("[REDACTED]"), "{final_live}");
+    }
+
+    #[test]
+    fn uncertain_edit_and_create_arm_reconciliation_and_clear_on_outcome() {
+        let mut stream = LiveStream::new();
+        let t0 = Instant::now();
+        stream.apply(
+            &json!({"sessionUpdate":"agent_message_chunk","content":{"text":"첫 문단"}}),
+            t0,
+        );
+        let create = stream.next_op(t0 + STREAM_START_DELAY, false).unwrap();
+        stream.mark_create_inflight(&create);
+        stream.record_failure();
+        assert!(stream.has_uncertain_delivery());
+        // Even while disabled, next_wake returns a retry instant so reconciliation runs mid-turn.
+        assert!(stream.next_wake(None, Duration::from_secs(1)).is_some());
+        let recovered_create = stream.take_uncertain_create().unwrap();
+        assert_eq!(recovered_create, create);
+        stream.record_success(&recovered_create, Some(9010), t0 + Duration::from_secs(2));
+        assert!(!stream.has_uncertain_delivery());
+
+        // Now simulate an Edit that becomes uncertain mid-flight (R3-M4).
+        let mut stream2 = LiveStream::new();
+        stream2.apply(
+            &json!({"sessionUpdate":"agent_message_chunk","content":{"text":"초안"}}),
+            t0,
+        );
+        let op_c = stream2.next_op(t0 + STREAM_START_DELAY, false).unwrap();
+        stream2.record_success(&op_c, Some(9011), t0 + STREAM_START_DELAY);
+        stream2.apply(
+            &json!({"sessionUpdate":"agent_message_chunk","content":{"text":" 추가본"}}),
+            t0 + Duration::from_secs(2),
+        );
+        let op_e = stream2.next_op(t0 + Duration::from_secs(4), false).unwrap();
+        assert!(matches!(op_e, StreamOp::Edit { message: 9011, .. }));
+        stream2.mark_edit_inflight(&op_e);
+        stream2.record_failure();
+        assert!(stream2.has_uncertain_delivery());
+        assert!(stream2.next_wake(None, Duration::from_secs(1)).is_some());
+        let pending_edit = stream2.take_uncertain_edit().unwrap();
+        assert_eq!(pending_edit, op_e);
+        stream2.record_success(&pending_edit, None, t0 + Duration::from_secs(5));
+        assert!(!stream2.has_uncertain_delivery());
+        assert_eq!(stream2.remaining_unsent("초안 추가본"), None);
     }
 }

@@ -1,10 +1,10 @@
 use super::{AgyError, Result};
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use twilight_http::Client;
-use twilight_model::{channel::message::AllowedMentions, id::Id};
 use twilight_model::{
     application::interaction::Interaction, http::interaction::InteractionResponse,
 };
+use twilight_model::{channel::message::AllowedMentions, id::Id};
 
 pub(super) type SendFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 pub(super) type ProgressFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<u64>>> + Send + 'a>>;

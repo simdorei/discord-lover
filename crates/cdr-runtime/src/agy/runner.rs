@@ -29,6 +29,32 @@ const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
 type Settings = (Option<String>, Option<String>);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AppliedField {
+    Unknown,
+    Default,
+    Explicit(String),
+}
+
+impl AppliedField {
+    fn from_desired(value: Option<&str>) -> Self {
+        match value {
+            Some(v) => Self::Explicit(v.to_owned()),
+            None => Self::Default,
+        }
+    }
+
+    fn needs_default_reset(&self, desired: &Self) -> bool {
+        matches!(desired, Self::Default) && !matches!(self, Self::Default)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AppliedSettings {
+    model: AppliedField,
+    level: AppliedField,
+}
+
 pub(super) fn acp_arguments(config: &AgyConfig) -> Vec<String> {
     let mut args = vec!["acp".into(), "--stdio".into()];
     for project in &config.projects {
@@ -53,9 +79,8 @@ pub(super) struct Acp {
     pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
     sessions: Mutex<HashMap<String, mpsc::Sender<Value>>>,
     loaded: Mutex<HashSet<String>>,
-    /// `(model, thought_level)` last sent per session, so `!model`/`!thinking`
-    /// reach an already-loaded session without repeating RPCs every turn.
-    applied: Mutex<HashMap<String, Settings>>,
+    /// Confirmed `(model, thought_level)` per session, distinguishing `Default` from `Unknown` (M15).
+    applied: Mutex<HashMap<String, AppliedSettings>>,
     /// Live CLI default `(model, thought_level)` observed from ACP `session/new`.
     default_settings: Mutex<Settings>,
     /// Workspaces granted by `--add-dir` when this server was launched.
@@ -334,7 +359,7 @@ async fn connect(
 
 #[allow(
     clippy::too_many_lines,
-    reason = "per-field model and thought_level resolution and RPC confirmation stay together so applied cache updates remain atomic"
+    reason = "per-field model and thought_level resolution, pre-RPC invalidation, and immediate confirmation stay atomic"
 )]
 async fn apply_session_settings(
     acp: &Acp,
@@ -342,17 +367,24 @@ async fn apply_session_settings(
     session: &str,
     catalog: Option<&ModelCatalog>,
 ) -> Result<()> {
-    let desired: Settings = (
-        config.model.clone().filter(|m| !m.is_empty()),
-        config.thought_level.clone(),
-    );
+    let desired_model =
+        AppliedField::from_desired(config.model.as_deref().filter(|m| !m.is_empty()));
+    let desired_level = AppliedField::from_desired(config.thought_level.as_deref());
+    let desired = AppliedSettings {
+        model: desired_model.clone(),
+        level: desired_level.clone(),
+    };
     let previous = lock(&acp.applied)?.get(session).cloned();
     if previous.as_ref() == Some(&desired) {
         return Ok(());
     }
-    let (prev_model, prev_level) = previous.unwrap_or((None, None));
-    let reset_model = desired.0.is_none() && prev_model.is_some();
-    let reset_level = desired.1.is_none() && prev_level.is_some();
+    // New session starts at server defaults; resumed session removed its entry so previous is None.
+    let prev = previous.unwrap_or(AppliedSettings {
+        model: AppliedField::Default,
+        level: AppliedField::Default,
+    });
+    let reset_model = prev.model.needs_default_reset(&desired.model);
+    let reset_level = prev.level.needs_default_reset(&desired.level);
     let (mut default_model, mut default_level) = lock(&acp.default_settings)?.clone();
     let need_model = reset_model && default_model.is_none();
     let need_level = reset_level && default_level.is_none();
@@ -377,15 +409,25 @@ async fn apply_session_settings(
             }
         }
     }
-    let mut applied_model = prev_model.clone();
+    let mut current = prev.clone();
     let mut model_changed = false;
-    if desired.0 != prev_model {
-        let model_to_send = desired
-            .0
-            .as_deref()
-            .or_else(|| reset_model.then_some(default_model.as_deref()).flatten());
+    if desired.model != current.model {
+        let model_to_send = match &desired.model {
+            AppliedField::Explicit(m) => Some(m.as_str()),
+            AppliedField::Default if reset_model => default_model.as_deref(),
+            AppliedField::Default | AppliedField::Unknown => None,
+        };
         match model_to_send {
             Some(model) => {
+                // M15: mark session unconfirmed BEFORE RPC so mid-flight cancellation never
+                // leaves stale `(old_model, old_level)` cached.
+                lock(&acp.applied)?.insert(
+                    session.to_owned(),
+                    AppliedSettings {
+                        model: AppliedField::Unknown,
+                        level: AppliedField::Unknown,
+                    },
+                );
                 match acp
                     .call(
                         "session/set_model",
@@ -394,10 +436,28 @@ async fn apply_session_settings(
                     .await
                 {
                     Ok(_) => {
-                        applied_model.clone_from(&desired.0);
+                        current.model = desired.model.clone();
                         model_changed = true;
+                        // Persist confirmed new model with unconfirmed effort immediately so
+                        // cancellation during set_config_option still remembers the new model.
+                        let post_model_level =
+                            if matches!(desired.level, AppliedField::Default) && !reset_level {
+                                AppliedField::Default
+                            } else {
+                                AppliedField::Unknown
+                            };
+                        current.level = post_model_level.clone();
+                        lock(&acp.applied)?.insert(
+                            session.to_owned(),
+                            AppliedSettings {
+                                model: current.model.clone(),
+                                level: post_model_level,
+                            },
+                        );
                     }
                     Err(error) => {
+                        current.model = prev.model.clone();
+                        lock(&acp.applied)?.insert(session.to_owned(), current.clone());
                         eprintln!("agy_set_model_failed model={model} error={error}");
                     }
                 }
@@ -406,25 +466,32 @@ async fn apply_session_settings(
                 eprintln!("agy_reset_model_default_unknown session={session}");
             }
             None => {
-                applied_model = None;
+                current.model = AppliedField::Default;
             }
         }
     }
-    // M15: when the model changes, an explicit effort override must be re-applied on
-    // the new model, and a failed re-apply must invalidate the cached effort so the
-    // next turn retries instead of caching the old model's level as applied.
-    let mut applied_level = prev_level.clone();
-    let level_dirty = desired.1 != prev_level || (model_changed && desired.1.is_some());
+    let level_dirty = desired.level != current.level
+        || (model_changed && matches!(desired.level, AppliedField::Explicit(_)));
     if level_dirty {
-        // Models that encode the level in their ID (e.g. claude-opus-5-5-high)
-        // reject this option; unconfirmed overrides remain uncached so a later
-        // turn or model change can retry cleanly.
-        let level_to_send = desired
-            .1
-            .as_deref()
-            .or_else(|| reset_level.then_some(default_level.as_deref()).flatten());
+        let level_to_send = match &desired.level {
+            AppliedField::Explicit(level) => Some(level.as_str()),
+            AppliedField::Default
+                if reset_level || matches!(current.level, AppliedField::Unknown) =>
+            {
+                default_level.as_deref()
+            }
+            AppliedField::Default | AppliedField::Unknown => None,
+        };
         match level_to_send {
             Some(level) => {
+                // Mark effort unknown before RPC so cancellation mid-RPC forces a retry.
+                lock(&acp.applied)?.insert(
+                    session.to_owned(),
+                    AppliedSettings {
+                        model: current.model.clone(),
+                        level: AppliedField::Unknown,
+                    },
+                );
                 match acp
                     .call(
                         "session/set_config_option",
@@ -433,12 +500,14 @@ async fn apply_session_settings(
                     .await
                 {
                     Ok(_) => {
-                        applied_level.clone_from(&desired.1);
+                        current.level = desired.level.clone();
                     }
                     Err(error) => {
-                        if model_changed && desired.1.is_some() {
-                            applied_level = None;
-                        }
+                        current.level = if model_changed {
+                            AppliedField::Unknown
+                        } else {
+                            prev.level.clone()
+                        };
                         eprintln!("agy_set_thought_level_failed level={level} error={error}");
                     }
                 }
@@ -447,11 +516,11 @@ async fn apply_session_settings(
                 eprintln!("agy_reset_thought_level_default_unknown session={session}");
             }
             None => {
-                applied_level = None;
+                current.level = AppliedField::Default;
             }
         }
     }
-    lock(&acp.applied)?.insert(session.to_owned(), (applied_model, applied_level));
+    lock(&acp.applied)?.insert(session.to_owned(), current);
     Ok(())
 }
 

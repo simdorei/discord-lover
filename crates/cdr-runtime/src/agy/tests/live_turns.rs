@@ -242,3 +242,33 @@ async fn interim_message_streams_live_before_tools_finish_without_duplicate_fina
     shutdown.send(true).unwrap();
     worker.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn normal_off_draining_lets_already_accepted_job_complete() {
+    let support::Fixture {
+        temp,
+        service,
+        receiver,
+        messages,
+        thread,
+        ..
+    } = fixture().await;
+    service.config.write().unwrap().executable = stub(temp.path(), false);
+    // Accept one job, then trigger normal Off (`close_admission()` without `stop_all()`).
+    service
+        .handle_message(&message(1, thread, "first"), Some(50))
+        .await
+        .unwrap();
+    service.close_admission().await;
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    let worker = tokio::spawn(worker::run(Arc::clone(&service), receiver, shutdown_rx));
+    // R3-M2: the already-accepted job MUST finish cleanly instead of being cancelled.
+    until("the answer after normal off", || {
+        answered(&messages, thread, "첫 답변 pid=")
+    })
+    .await;
+    let saved = service.store.last_result(thread).await.unwrap().unwrap();
+    assert_eq!(saved.0, "completed");
+    shutdown.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+}

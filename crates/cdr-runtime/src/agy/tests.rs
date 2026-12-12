@@ -298,7 +298,10 @@ async fn model_and_thinking_commands_update_live_config_session_and_settings_fil
     // validation before mutating in-memory state.
     send(12, f.thread, "!thinking max").await;
     assert!(reply().starts_with("AGY 추론 수준을 max(으)로 변경했습니다."));
-    assert_eq!(f.service.config().unwrap().thought_level.as_deref(), Some("max"));
+    assert_eq!(
+        f.service.config().unwrap().thought_level.as_deref(),
+        Some("max")
+    );
     assert_eq!(saved().thought_level.as_deref(), Some("max"));
     let invalid = f
         .service

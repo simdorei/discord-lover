@@ -144,19 +144,20 @@ async fn expired_interaction_cannot_resolve_rooms_or_accept_execution() {
     assert!(fixture.service.quiescent());
 }
 
-struct CaptureAutocomplete(Arc<std::sync::Mutex<std::collections::HashMap<u64, usize>>>);
+struct CaptureAutocomplete(Arc<std::sync::Mutex<std::collections::HashMap<u64, Vec<String>>>>);
 impl Interactions for CaptureAutocomplete {
     fn acknowledge<'a>(
         &'a self,
         event: &'a twilight_model::application::interaction::Interaction,
         response: &'a twilight_model::http::interaction::InteractionResponse,
     ) -> crate::agy::transport::SendFuture<'a> {
-        let count = response
+        let choices = response
             .data
             .as_ref()
             .and_then(|d| d.choices.as_ref())
-            .map_or(0, Vec::len);
-        self.0.lock().unwrap().insert(event.id.get(), count);
+            .map(|list| list.iter().map(|c| c.name.clone()).collect())
+            .unwrap_or_default();
+        self.0.lock().unwrap().insert(event.id.get(), choices);
         Box::pin(async { Ok(()) })
     }
     fn update<'a>(
@@ -179,19 +180,80 @@ fn make_autocomplete_event(interaction_id: u64, channel: u64, user_id: &str) -> 
     .unwrap()
 }
 
+fn write_cross_platform_model_stub(
+    dir: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let invocation_log = dir.join("invocations.log");
+    #[cfg(windows)]
+    let script = {
+        let path = dir.join("fake-agy.ps1");
+        std::fs::write(
+            &path,
+            "Add-Content -Path (Join-Path $PSScriptRoot 'invocations.log') -Value '1'\n[Console]::Out.WriteLine(\"secret-local-model-high`tSecret Local Model (High)\")\nexit 0\n",
+        )
+        .unwrap();
+        path
+    };
+    #[cfg(not(windows))]
+    let script = {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join("fake-agy.sh");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\necho 1 >> \"{}\"\nprintf 'secret-local-model-high\\tSecret Local Model (High)\\n'\nexit 0\n",
+                invocation_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    (script, invocation_log)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_autocomplete_and_wait(
+    gateway: &GatewayIngress,
+    normal_interactions: &mut mpsc::Receiver<InteractionIngress>,
+    routing: &AgyRouting,
+    resume: mpsc::Sender<InteractionIngress>,
+    captured: &Arc<std::sync::Mutex<std::collections::HashMap<u64, Vec<String>>>>,
+    interaction_id: u64,
+    channel: u64,
+    user_id: &str,
+) -> Vec<String> {
+    let _ = gateway.publish(
+        Event::InteractionCreate(Box::new(make_autocomplete_event(
+            interaction_id,
+            channel,
+            user_id,
+        ))),
+        Instant::now(),
+    );
+    let env = normal_interactions.recv().await.unwrap();
+    assert!(routing.interaction(env, resume).is_none());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !captured.lock().unwrap().contains_key(&interaction_id) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    captured
+        .lock()
+        .unwrap()
+        .get(&interaction_id)
+        .cloned()
+        .unwrap_or_default()
+}
+
 #[tokio::test]
 async fn unauthorized_autocomplete_returns_empty_without_triggering_cli_refresh() {
     let mut fixture = fixture_preloaded_routing_snapshot().await;
-    // Leave catalog empty/stale and point executable at a counting stub so any
-    // unauthorized background CLI refresh is immediately detected (NEW-L2).
+    // Leave catalog empty/stale and point executable at a cross-platform counting stub (NEW-L2, R3-M6).
     let cli_dir = tempfile::tempdir().unwrap();
-    let cli_script = cli_dir.path().join("fake-agy.ps1");
-    let invocation_log = cli_dir.path().join("invocations.log");
-    std::fs::write(
-        &cli_script,
-        "Add-Content -Path (Join-Path $PSScriptRoot 'invocations.log') -Value '1'\n[Console]::Out.WriteLine(\"secret-local-model-high`tSecret Local Model (High)\")\nexit 0\n",
-    )
-    .unwrap();
+    let (cli_script, invocation_log) = write_cross_platform_model_stub(cli_dir.path());
     fixture.service.config.write().unwrap().executable = cli_script;
     let mut restricted_policy = (*fixture.service.policy).clone();
     restricted_policy.allowed_user_ids = std::collections::BTreeSet::from([7]);
@@ -214,42 +276,64 @@ async fn unauthorized_autocomplete_returns_empty_without_triggering_cli_refresh(
     );
     let (gateway, mut lanes) = GatewayIngress::new(GatewayIngressConfig::default()).unwrap();
     let (resume, _) = mpsc::channel(4);
-    let _ = gateway.publish(
-        Event::InteractionCreate(Box::new(make_autocomplete_event(9101, fixture.thread, "999"))),
-        Instant::now(),
-    );
-    let env_unauth = lanes.normal_interactions.recv().await.unwrap();
-    assert!(lanes_owner.routing.interaction(env_unauth, resume.clone()).is_none());
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !captured_choices.lock().unwrap().contains_key(&9101) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(captured_choices.lock().unwrap().get(&9101).copied(), Some(0));
-    assert!(!invocation_log.exists(), "unauthorized autocomplete must NOT trigger CLI model refresh");
+    let unauth_choices = send_autocomplete_and_wait(
+        &gateway,
+        &mut lanes.normal_interactions,
+        &lanes_owner.routing,
+        resume.clone(),
+        &captured_choices,
+        9101,
+        fixture.thread,
+        "999",
+    )
+    .await;
+    assert!(unauth_choices.is_empty());
+    assert_eq!(fixture.service.models.refresh_attempts(), 0);
+    assert!(!invocation_log.exists());
 
-    let _ = gateway.publish(
-        Event::InteractionCreate(Box::new(make_autocomplete_event(9102, fixture.thread, "7"))),
-        Instant::now(),
-    );
-    let env_auth = lanes.normal_interactions.recv().await.unwrap();
-    assert!(lanes_owner.routing.interaction(env_auth, resume).is_none());
+    // Authorized request triggers exactly 1 CLI refresh and populates actual model choices.
+    let _ = send_autocomplete_and_wait(
+        &gateway,
+        &mut lanes.normal_interactions,
+        &lanes_owner.routing,
+        resume.clone(),
+        &captured_choices,
+        9102,
+        fixture.thread,
+        "7",
+    )
+    .await;
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !captured_choices.lock().unwrap().contains_key(&9102)
-            || fixture.service.models.snapshot().is_empty()
-        {
+        while fixture.service.models.snapshot().is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .unwrap();
-    assert!(captured_choices.lock().unwrap().get(&9102).copied().unwrap_or(0) >= 1);
-    assert!(invocation_log.exists(), "authorized autocomplete on stale catalog should refresh via CLI");
+    assert_eq!(fixture.service.models.refresh_attempts(), 1);
+    assert!(invocation_log.exists());
+    let auth_choices = send_autocomplete_and_wait(
+        &gateway,
+        &mut lanes.normal_interactions,
+        &lanes_owner.routing,
+        resume,
+        &captured_choices,
+        9103,
+        fixture.thread,
+        "7",
+    )
+    .await;
+    assert!(
+        auth_choices
+            .iter()
+            .any(|c| c.contains("secret-local-model-high")),
+        "expected discovered model choice, got {auth_choices:?}"
+    );
     stop.send(true).unwrap();
-    lanes_owner.join(Instant::now() + Duration::from_secs(1)).await.unwrap();
+    lanes_owner
+        .join(Instant::now() + Duration::from_secs(1))
+        .await
+        .unwrap();
 }
 #[derive(Clone, Debug, serde::Serialize)]
 struct Measurement {

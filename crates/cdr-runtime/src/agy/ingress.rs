@@ -685,7 +685,7 @@ impl AgyRuntime {
             let _ = write!(text, "\n마지막 상태: {state}");
             if matches!(
                 state.as_str(),
-                "failed" | "interrupted" | "delivery_failed" | "stopped"
+                "failed" | "interrupted" | "delivery_failed" | "delivery_uncertain" | "stopped"
             ) {
                 let _ = write!(text, "\n{result}");
             }
