@@ -138,6 +138,10 @@ fn check_store_eligibility(path: &Path, inputs: &PathInputs) -> Result<(), Runti
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "enforces cache-first verification, npm prefix trust, Store eligibility, and bundle integrity before probing"
+)]
 fn pinned(
     path: &Path,
     inputs: &PathInputs,
@@ -160,6 +164,7 @@ fn pinned(
         }
     })?;
     let require_host = requires_host(path);
+    let original_in_cache = super::artifact::is_path_inside_npm_cache(path, &inputs.root);
     let original_is_npm = is_npm_vendor_codex(path) || npm_vendor_root(path).is_some();
     let path = cdr_windows_native::resolved_file_path(&version_lease)
         .map_err(|e| failed(e.to_string()))?;
@@ -174,25 +179,48 @@ fn pinned(
         return Err(failed(format!("empty_executable_stub: {}", path.display())));
     }
     let require_host = require_host || requires_host(&path);
+    let in_cache =
+        original_in_cache || super::artifact::is_path_inside_npm_cache(&path, &inputs.root);
+    if in_cache {
+        // H1 + NEW-M3: ANY explicit pin inside `.cdr-codex-npm-cache` (even if `codex-package.json`
+        // was removed or replaced by a directory) MUST complete full cache-locked marker, inventory,
+        // manifest, and artifact-hash verification BEFORE `probe_version()` is ever executed.
+        let (artifacts, _npm_leases, bundle_dir, marker_key) =
+            super::artifact::observe_and_verify_pinned_staged_bundle(
+                &path,
+                &inputs.root,
+                deadline,
+            )?;
+        let version = probe_version(&path, deadline)?;
+        let probed_key =
+            super::artifact::bundle_cache_key_for_selection(&bundle_dir, &version, &artifacts)?;
+        if probed_key != marker_key {
+            return Err(failed(
+                "pinned staged npm bundle probed version does not match ownership key",
+            ));
+        }
+        return Ok(CodexSelection {
+            schema_version: 1,
+            path,
+            source: PathSource::Environment,
+            version,
+            candidates: vec![],
+            artifacts,
+            is_npm_bundle: true,
+        });
+    }
     let is_npm_bundle =
         original_is_npm || is_npm_vendor_codex(&path) || npm_vendor_root(&path).is_some();
     if is_npm_bundle {
         // H1 + NEW-M3: explicit npm pins MUST pass the exact same trust verification as
-        // automatic discovery (trusted OS/user npm prefix OR verified runtime npm cache root).
-        let trusted_vendor_root = if let Some(staged_dir) =
-            super::artifact::staged_cache_bundle_dir(&path, &inputs.root)
-        {
-            staged_dir
-        } else {
-            let (_, vendor_root) =
-                super::discovery::trusted_npm_vendor_info(&path).ok_or_else(|| {
-                    failed(format!(
-                        "npm_bundle_outside_trusted_prefix: {}",
-                        path.display()
-                    ))
-                })?;
-            vendor_root
-        };
+        // automatic discovery (trusted OS/user npm prefix) BEFORE `probe_version()`.
+        let (_, trusted_vendor_root) = super::discovery::trusted_npm_vendor_info(&path)
+            .ok_or_else(|| {
+                failed(format!(
+                    "npm_bundle_outside_trusted_prefix: {}",
+                    path.display()
+                ))
+            })?;
         let (artifacts, _npm_leases) =
             super::artifact::observe_npm_bundle_locked(&path, &trusted_vendor_root, deadline)?;
         let version = probe_version(&path, deadline)?;
@@ -235,12 +263,32 @@ fn collect_candidates(
     inputs: &PathInputs,
     store_only: bool,
 ) -> Result<Vec<(PathBuf, PathSource, Option<super::NpmCandidate>)>, RuntimePathError> {
-    let mut candidates: Vec<_> = inputs
-        .local_app_candidates
-        .iter()
-        .filter(|p| !store_only || official_store_executable(p))
-        .map(|p| (p.clone(), source(p, PathSource::LocalAppBin), None))
-        .collect();
+    let mut candidates = Vec::new();
+    if !store_only {
+        // M2: evaluate ALL npm candidates FIRST (before local_app/sandbox/generic PATH) so
+        // hardlinks shared between a generic directory and an npm vendor bundle always preserve
+        // npm trust classification and companion verification instead of being shadowed.
+        candidates.extend(
+            inputs
+                .npm_candidates
+                .iter()
+                .map(|npm| (npm.executable.clone(), PathSource::Path, Some(npm.clone()))),
+        );
+        candidates.extend(
+            inputs
+                .path_candidates
+                .iter()
+                .filter(|p| is_npm_vendor_codex(p) || npm_vendor_root(p).is_some())
+                .map(|p| (p.clone(), source(p, PathSource::Path), None)),
+        );
+    }
+    candidates.extend(
+        inputs
+            .local_app_candidates
+            .iter()
+            .filter(|p| !store_only || official_store_executable(p))
+            .map(|p| (p.clone(), source(p, PathSource::LocalAppBin), None)),
+    );
     if !store_only {
         let sandbox = home.join(".sandbox-bin/codex.exe");
         match fs::metadata(&sandbox) {
@@ -253,18 +301,11 @@ fn collect_candidates(
             }
             _ => {}
         }
-        // M2: place verified npm candidates BEFORE generic PATH entries so deduplication
-        // always preserves npm classification and trusted vendor metadata.
-        candidates.extend(
-            inputs
-                .npm_candidates
-                .iter()
-                .map(|npm| (npm.executable.clone(), PathSource::Path, Some(npm.clone()))),
-        );
         candidates.extend(
             inputs
                 .path_candidates
                 .iter()
+                .filter(|p| !(is_npm_vendor_codex(p) || npm_vendor_root(p).is_some()))
                 .map(|p| (p.clone(), source(p, PathSource::Path), None)),
         );
     }

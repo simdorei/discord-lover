@@ -58,6 +58,10 @@ pub struct NpmCandidate {
     pub trusted_prefix: PathBuf,
 }
 
+const fn default_require_store_eligibility() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PathInputs {
     pub root: PathBuf,
@@ -68,7 +72,7 @@ pub struct PathInputs {
     pub npm_candidates: Vec<NpmCandidate>,
     #[serde(default)]
     pub eligible_store_executables: Option<std::collections::BTreeSet<String>>,
-    #[serde(default)]
+    #[serde(default = "default_require_store_eligibility")]
     pub require_store_eligibility: bool,
 }
 
@@ -87,7 +91,7 @@ impl PathInputs {
             path_candidates,
             npm_candidates: Vec::new(),
             eligible_store_executables: None,
-            require_store_eligibility: false,
+            require_store_eligibility: true,
         }
     }
 }

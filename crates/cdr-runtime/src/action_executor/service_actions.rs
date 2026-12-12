@@ -700,6 +700,10 @@ impl<B: TurnBackend> ActionExecutor<B> {
         Ok(immediate(text))
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "coordinates blocking preview discovery, drift-checked config factory, RAII pending cleanup, and autocomplete refresh"
+    )]
     pub(super) async fn restart_codex(&self) -> Result<ActionResult, ActionError> {
         let server = self.server.as_ref().ok_or(ActionError::MissingAppServer)?;
         let Some(reload) = &self.codex_reload else {
@@ -1079,6 +1083,10 @@ mod reload_tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "covers matching contract, distinct DB mismatch, capability junction, empty capability, env drift, and missing/dir DB"
+    )]
     fn armed_env_compatibility_blocks_drifted_env_and_allows_matching_env() {
         let dir = tempfile::tempdir().unwrap();
         let env_path = dir.path().join(".env");

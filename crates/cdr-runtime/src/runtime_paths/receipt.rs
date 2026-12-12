@@ -146,6 +146,26 @@ async fn write_inner(
 /// runtime process identity (R3-M1).
 pub fn persist(root: &Path, record: &str) -> Result<String, AppServerError> {
     let record: serde_json::Value = serde_json::from_str(record)?;
+    // R3-M1: validate incoming receipt schema, identity, and generation BEFORE touching disk
+    // so malformed/incomplete incoming payloads can never overwrite a valid newer receipt.
+    if record
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        != Some(1)
+    {
+        return Err(AppServerError::StartupHeld(
+            "receipt_incoming_invalid_schema".into(),
+        ));
+    }
+    let incoming_runtime = record
+        .get("runtime_process_identity")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| AppServerError::StartupHeld("receipt_incoming_missing_identity".into()))?;
+    let incoming_gen = record
+        .get("generation")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| AppServerError::StartupHeld("receipt_incoming_missing_generation".into()))?;
     let lock_path = root.join(".codex_discord_rust.codex-selection.lock");
     let lock = std::fs::OpenOptions::new()
         .create(true)
@@ -169,10 +189,6 @@ pub fn persist(root: &Path, record: &str) -> Result<String, AppServerError> {
         }
     }
     let target = root.join(".codex_discord_rust.codex-selection.json");
-    let incoming_runtime = record
-        .get("runtime_process_identity")
-        .and_then(serde_json::Value::as_str);
-    let incoming_gen = record.get("generation").and_then(serde_json::Value::as_u64);
     match std::fs::read(&target) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
@@ -188,12 +204,11 @@ pub fn persist(root: &Path, record: &str) -> Result<String, AppServerError> {
             let existing_runtime = existing
                 .get("runtime_process_identity")
                 .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.trim().is_empty())
                 .ok_or_else(|| {
                     AppServerError::StartupHeld("receipt_existing_missing_identity".into())
                 })?;
-            if let (Some(incoming_runtime), Some(incoming_gen)) = (incoming_runtime, incoming_gen)
-                && existing_runtime == incoming_runtime
-            {
+            if existing_runtime == incoming_runtime {
                 let existing_gen = existing
                     .get("generation")
                     .and_then(serde_json::Value::as_u64)
@@ -315,5 +330,38 @@ mod tests {
                 .to_string()
                 .contains("receipt_existing_missing_identity")
         );
+
+        // R3-M1: malformed/incomplete incoming receipt payloads MUST fail closed without
+        // overwriting an existing valid generation-11 receipt.
+        std::fs::write(&target, &gen11).unwrap();
+        for (bad_payload, expected_err) in [
+            ("{}", "receipt_incoming_invalid_schema"),
+            (
+                r#"{"schema_version":2,"runtime_process_identity":"pid:77:start:500","generation":12}"#,
+                "receipt_incoming_invalid_schema",
+            ),
+            (
+                r#"{"schema_version":1,"generation":12}"#,
+                "receipt_incoming_missing_identity",
+            ),
+            (
+                r#"{"schema_version":1,"runtime_process_identity":"   ","generation":12}"#,
+                "receipt_incoming_missing_identity",
+            ),
+            (
+                r#"{"schema_version":1,"runtime_process_identity":"pid:77:start:500"}"#,
+                "receipt_incoming_missing_generation",
+            ),
+        ] {
+            let err = persist(root.path(), bad_payload)
+                .expect_err("incomplete incoming receipt must be rejected");
+            assert!(
+                err.to_string().contains(expected_err),
+                "payload `{bad_payload}` expected `{expected_err}`, got: {err}"
+            );
+        }
+        let still_gen11: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
+        assert_eq!(still_gen11["generation"], 11);
     }
 }

@@ -339,17 +339,39 @@ impl ResidentAppServer {
                 let mut config = tokio::task::spawn_blocking(move || factory(id))
                     .await
                     .map_err(|error| {
-                        self.clear_pending_config_id(id);
-                        self.state.cancel_config_restart(id);
+                        self.discard_or_restore_pending_config(id);
                         AppServerError::StartupHeld(format!("config reload join failed: {error}"))
                     })?
                     .inspect_err(|_| {
-                        self.clear_pending_config_id(id);
-                        self.state.cancel_config_restart(id);
+                        self.discard_or_restore_pending_config(id);
                     })?;
                 config.startup_deadline = None;
                 Ok((config, Some(id)))
             }
+        }
+    }
+
+    fn discard_or_restore_pending_config(&self, failed_id: u64) {
+        let restored_id = {
+            let mut cfg = self.config.lock().expect("resident config lock");
+            if cfg.pending.as_ref().is_some_and(|p| p.id == failed_id) {
+                let dropped = cfg.pending.take();
+                drop(dropped);
+                if let Some(prev) = cfg.fallback_pending.pop() {
+                    let prev_id = prev.id;
+                    cfg.pending = Some(prev);
+                    Some(prev_id)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(restored_id) = restored_id {
+            self.state.restore_config_restart(failed_id, restored_id);
+        } else {
+            self.state.cancel_config_restart(failed_id);
         }
     }
 
@@ -363,6 +385,7 @@ impl ResidentAppServer {
             let dropped = cfg.pending.take();
             drop(dropped);
         }
+        cfg.fallback_pending.clear();
         cfg.committed_id = expected_id;
         std::mem::replace(&mut cfg.active, committed)
     }
@@ -373,6 +396,7 @@ impl ResidentAppServer {
             let dropped = cfg.pending.take();
             drop(dropped);
         }
+        cfg.fallback_pending.retain(|entry| entry.id != expected_id);
     }
 
     fn unneeded_restart(

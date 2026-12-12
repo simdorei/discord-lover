@@ -87,12 +87,26 @@ fn is_valid_uuid_prefixed_name(name: &str, prefix: &str) -> bool {
         .is_some_and(|rest| uuid::Uuid::parse_str(rest).is_ok())
 }
 
+fn is_valid_safe_version(version: &str) -> bool {
+    if super::version::Version::parse(version).is_some() {
+        return true;
+    }
+    // `bundle_cache_key` maps SemVer `+build` metadata to `_build`.
+    if let Some((base, build)) = version.split_once('_')
+        && !base.contains('_')
+        && !build.contains('_')
+        && super::version::Version::parse(&format!("{base}+{build}")).is_some()
+    {
+        return true;
+    }
+    false
+}
+
 fn is_valid_cache_key_format(cache_key: &str) -> bool {
     let Some((version, hex16)) = cache_key.rsplit_once('-') else {
         return false;
     };
-    !version.is_empty()
-        && version.as_bytes()[0].is_ascii_digit()
+    is_valid_safe_version(version)
         && version
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
@@ -112,8 +126,12 @@ fn is_valid_bundle_dir_name_for_key(dir_name: &str, cache_key: &str) -> bool {
     dir_name
         .strip_prefix(cache_key)
         .and_then(|rest| rest.strip_prefix('~'))
-        .and_then(|slot| slot.parse::<usize>().ok())
-        .is_some_and(|slot| (1..=MAX_CORRUPT_FALLBACK_SLOTS).contains(&slot))
+        .is_some_and(|raw_slot| {
+            raw_slot.len() == 1
+                && raw_slot
+                    .parse::<usize>()
+                    .is_ok_and(|slot| (1..=MAX_CORRUPT_FALLBACK_SLOTS).contains(&slot))
+        })
 }
 
 fn write_cache_owner_marker(
@@ -137,45 +155,37 @@ fn write_cache_owner_marker(
     })
 }
 
-fn verify_cache_owner_marker(
+fn read_verified_cache_owner_key(
     dir: &Path,
     expected_kind: &str,
     expected_cache_key: Option<&str>,
-) -> bool {
-    let Some(actual_name) = dir_entry_name(dir) else {
-        return false;
-    };
+) -> Option<String> {
+    let actual_name = dir_entry_name(dir)?;
     if is_reparse_point(dir) {
-        return false;
+        return None;
     }
     let marker_path = dir.join(NPM_CACHE_MARKER);
     if is_reparse_point(&marker_path) {
-        return false;
+        return None;
     }
-    let Ok(bytes) = std::fs::read(&marker_path) else {
-        return false;
-    };
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return false;
-    };
+    let bytes = std::fs::read(&marker_path).ok()?;
+    let val = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
     if val.get("protocol").and_then(serde_json::Value::as_str) != Some(NPM_CACHE_PROTOCOL) {
-        return false;
+        return None;
     }
     if val.get("kind").and_then(serde_json::Value::as_str) != Some(expected_kind) {
-        return false;
+        return None;
     }
     if val.get("dir_name").and_then(serde_json::Value::as_str) != Some(actual_name.as_str()) {
-        return false;
+        return None;
     }
-    let Some(cache_key) = val.get("cache_key").and_then(serde_json::Value::as_str) else {
-        return false;
-    };
+    let cache_key = val.get("cache_key").and_then(serde_json::Value::as_str)?;
     if let Some(expected_key) = expected_cache_key
         && cache_key != expected_key
     {
-        return false;
+        return None;
     }
-    match expected_kind {
+    let valid = match expected_kind {
         "bundle" => is_valid_bundle_dir_name_for_key(&actual_name, cache_key),
         "staging" => {
             is_valid_uuid_prefixed_name(&actual_name, ".staging-")
@@ -186,7 +196,16 @@ fn verify_cache_owner_marker(
                 && is_valid_cache_key_format(cache_key)
         }
         _ => false,
-    }
+    };
+    valid.then(|| cache_key.to_owned())
+}
+
+fn verify_cache_owner_marker(
+    dir: &Path,
+    expected_kind: &str,
+    expected_cache_key: Option<&str>,
+) -> bool {
+    read_verified_cache_owner_key(dir, expected_kind, expected_cache_key).is_some()
 }
 
 /// Fail-closed in-use check: walks every regular file in `dir` and verifies exclusive
@@ -482,27 +501,105 @@ fn bundle_cache_key(version: &str, expected_rel: &[(PathBuf, &ArtifactFile)]) ->
     format!("{safe_version}-{}", &digest[..16])
 }
 
-pub(super) fn staged_cache_bundle_dir(exe_path: &Path, root: &Path) -> Option<PathBuf> {
-    let canon_cache_root = verified_cache_root(root).ok()?;
+/// Detects whether `path` targets the runtime's `.cdr-codex-npm-cache` tree even if
+/// `codex-package.json` was removed or tampered with (H1, NEW-M3).
+pub(super) fn is_path_inside_npm_cache(path: &Path, root: &Path) -> bool {
+    let normalized = super::helpers::normalized_slash_lower(path);
+    if normalized.contains("/.cdr-codex-npm-cache/") {
+        return true;
+    }
+    verified_cache_root(root)
+        .is_ok_and(|canon_cache_root| super::discovery::path_within_root(&canon_cache_root, path))
+}
+
+fn rel_artifacts_for_bundle<'a>(
+    bundle_dir: &Path,
+    artifacts: &'a [ArtifactFile],
+) -> Result<Vec<(PathBuf, &'a ArtifactFile)>, RuntimePathError> {
+    artifacts
+        .iter()
+        .map(|artifact| {
+            let rel = artifact
+                .path
+                .strip_prefix(bundle_dir)
+                .map_err(|_| failed("staged npm artifact outside bundle root"))?;
+            Ok((rel.to_owned(), artifact))
+        })
+        .collect()
+}
+
+pub(super) fn bundle_cache_key_for_selection(
+    bundle_dir: &Path,
+    version: &str,
+    artifacts: &[ArtifactFile],
+) -> Result<String, RuntimePathError> {
+    let expected_rel = rel_artifacts_for_bundle(bundle_dir, artifacts)?;
+    Ok(bundle_cache_key(version, &expected_rel))
+}
+
+/// Verifies an explicitly pinned staged npm cache bundle UNDER `.cdr-npm-cache.lock` BEFORE
+/// `probe_version()` is ever permitted to run (H1, NEW-M3).
+pub(super) fn observe_and_verify_pinned_staged_bundle(
+    exe_path: &Path,
+    root: &Path,
+    deadline: Instant,
+) -> Result<(Vec<ArtifactFile>, Vec<File>, PathBuf, String), RuntimePathError> {
+    let canon_cache_root = verified_cache_root(root)?;
     if !super::discovery::path_within_root(&canon_cache_root, exe_path) {
-        return None;
+        return Err(failed(format!(
+            "pinned npm cache path escaped runtime cache root: {}",
+            exe_path.display()
+        )));
     }
-    let bin_dir = exe_path.parent()?;
-    if !bin_dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("bin"))
-    {
-        return None;
-    }
-    let bundle_dir = bin_dir.parent()?;
+    let bin_dir = exe_path
+        .parent()
+        .filter(|dir| {
+            dir.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("bin"))
+        })
+        .ok_or_else(|| failed("pinned staged npm bundle missing bin directory"))?;
+    let bundle_dir = bin_dir
+        .parent()
+        .ok_or_else(|| failed("pinned staged npm bundle missing bundle directory"))?;
     if bundle_dir
         .parent()
         .is_none_or(|p| !cdr_windows_native::same_resolved_path(p, &canon_cache_root))
+        || is_reparse_point(bundle_dir)
     {
-        return None;
+        return Err(failed(
+            "pinned staged npm bundle has invalid cache directory layout",
+        ));
     }
-    verify_cache_owner_marker(bundle_dir, "bundle", None).then(|| bundle_dir.to_owned())
+    let _cache_lock = acquire_cache_lock(&canon_cache_root, deadline)?;
+    let marker_key = read_verified_cache_owner_key(bundle_dir, "bundle", None)
+        .ok_or_else(|| failed("pinned staged npm bundle ownership marker mismatch"))?;
+    let (marker_version, _) = marker_key
+        .rsplit_once('-')
+        .ok_or_else(|| failed("pinned staged npm bundle ownership key malformed"))?;
+    let (artifacts, leases) = observe_npm_bundle_locked(exe_path, bundle_dir, deadline)?;
+    let expected_rel = rel_artifacts_for_bundle(bundle_dir, &artifacts)?;
+    match check_staged_dir_inventory(bundle_dir, &expected_rel) {
+        InventoryStatus::Exact => {}
+        InventoryStatus::UnexpectedFiles => {
+            return Err(failed(
+                "pinned staged npm bundle contains unexpected files and failed full integrity check",
+            ));
+        }
+        InventoryStatus::Corrupt => {
+            return Err(failed(
+                "pinned staged npm bundle failed full integrity check",
+            ));
+        }
+        InventoryStatus::ObservationFailed(error) => return Err(error),
+    }
+    let computed_key = bundle_cache_key(marker_version, &expected_rel);
+    if computed_key != marker_key {
+        return Err(failed(
+            "pinned staged npm bundle artifact hash does not match ownership key",
+        ));
+    }
+    Ok((artifacts, leases, bundle_dir.to_owned(), marker_key))
 }
 
 fn verify_pinned_staged_bundle(
@@ -529,17 +626,7 @@ fn verify_pinned_staged_bundle(
             "pinned staged npm bundle has invalid cache directory layout",
         ));
     }
-    let expected_rel: Vec<(PathBuf, &ArtifactFile)> = selection
-        .artifacts
-        .iter()
-        .map(|artifact| {
-            let rel = artifact
-                .path
-                .strip_prefix(bundle_dir)
-                .map_err(|_| failed("pinned staged npm artifact outside bundle root"))?;
-            Ok((rel.to_owned(), artifact))
-        })
-        .collect::<Result<_, RuntimePathError>>()?;
+    let expected_rel = rel_artifacts_for_bundle(bundle_dir, &selection.artifacts)?;
     let _cache_lock = acquire_cache_lock(canon_cache_root, deadline)?;
     let cache_key = bundle_cache_key(&selection.version, &expected_rel);
     if !verify_cache_owner_marker(bundle_dir, "bundle", Some(&cache_key)) {
@@ -561,7 +648,7 @@ fn verify_pinned_staged_bundle(
                 is_npm_bundle: true,
             }))
         }
-        StagedDirStatus::Corrupt => Err(failed(
+        StagedDirStatus::Corrupt | StagedDirStatus::UnexpectedFiles => Err(failed(
             "pinned staged npm bundle failed full integrity check",
         )),
         StagedDirStatus::ObservationFailed(error) => Err(error),
@@ -657,6 +744,9 @@ pub(super) fn stage_npm_vendor_bundle(
                         primary_corrupt = true;
                     }
                 }
+                // NEW-H1: NEVER quarantine or delete a cache slot containing unexpected extra files
+                // (could be user-kept files); leave it untouched and use a deterministic fallback slot.
+                StagedDirStatus::UnexpectedFiles => {}
                 StagedDirStatus::ObservationFailed(error) => return Err(error),
             }
         }
@@ -794,35 +884,35 @@ fn resolve_staged_artifacts(
         .collect()
 }
 
-enum StagedDirStatus {
-    Valid(Vec<ArtifactFile>),
+enum InventoryStatus {
+    Exact,
+    UnexpectedFiles,
     Corrupt,
     ObservationFailed(RuntimePathError),
 }
 
-/// Verifies every expected artifact inside `target_dir` AND rejects any unexpected
-/// unobserved helper files left behind in the warm cache (NEW-M3), while strictly
-/// distinguishing confirmed corruption from transient I/O or timeout observation failures (NEW-H1).
-#[allow(
-    clippy::too_many_lines,
-    reason = "distinguishes confirmed corruption from observation failures across directory scan and artifact hashing"
-)]
-fn verify_staged_dir(
+enum StagedDirStatus {
+    Valid(Vec<ArtifactFile>),
+    Corrupt,
+    UnexpectedFiles,
+    ObservationFailed(RuntimePathError),
+}
+
+fn check_staged_dir_inventory(
     target_dir: &Path,
     expected_rel: &[(PathBuf, &ArtifactFile)],
-    deadline: Instant,
-) -> StagedDirStatus {
+) -> InventoryStatus {
     match std::fs::symlink_metadata(target_dir) {
         Ok(meta) => {
             if !meta.is_dir() || is_reparse_point(target_dir) {
-                return StagedDirStatus::Corrupt;
+                return InventoryStatus::Corrupt;
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return StagedDirStatus::Corrupt;
+            return InventoryStatus::Corrupt;
         }
         Err(error) => {
-            return StagedDirStatus::ObservationFailed(failed(format!(
+            return InventoryStatus::ObservationFailed(failed(format!(
                 "cannot observe staged npm dir {}: {error}",
                 target_dir.display()
             )));
@@ -842,7 +932,7 @@ fn verify_staged_dir(
         let entries = match std::fs::read_dir(&current) {
             Ok(entries) => entries,
             Err(error) => {
-                return StagedDirStatus::ObservationFailed(failed(format!(
+                return InventoryStatus::ObservationFailed(failed(format!(
                     "cannot enumerate staged npm dir {}: {error}",
                     current.display()
                 )));
@@ -852,7 +942,7 @@ fn verify_staged_dir(
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
-                    return StagedDirStatus::ObservationFailed(failed(format!(
+                    return InventoryStatus::ObservationFailed(failed(format!(
                         "cannot read staged npm entry in {}: {error}",
                         current.display()
                     )));
@@ -860,12 +950,12 @@ fn verify_staged_dir(
             };
             let path = entry.path();
             if is_reparse_point(&path) {
-                return StagedDirStatus::Corrupt;
+                return InventoryStatus::Corrupt;
             }
             let meta = match std::fs::symlink_metadata(&path) {
                 Ok(meta) => meta,
                 Err(error) => {
-                    return StagedDirStatus::ObservationFailed(failed(format!(
+                    return InventoryStatus::ObservationFailed(failed(format!(
                         "cannot stat staged npm entry {}: {error}",
                         path.display()
                     )));
@@ -875,18 +965,37 @@ fn verify_staged_dir(
                 stack.push(path);
             } else if meta.is_file() {
                 let Ok(rel) = path.strip_prefix(target_dir) else {
-                    return StagedDirStatus::Corrupt;
+                    return InventoryStatus::Corrupt;
                 };
                 let norm = rel
                     .to_string_lossy()
                     .replace('\\', "/")
                     .to_ascii_lowercase();
                 if !expected_norm.contains(&norm) {
-                    return StagedDirStatus::Corrupt;
+                    return InventoryStatus::UnexpectedFiles;
                 }
             } else {
-                return StagedDirStatus::Corrupt;
+                return InventoryStatus::Corrupt;
             }
+        }
+    }
+    InventoryStatus::Exact
+}
+
+/// Verifies every expected artifact inside `target_dir` AND rejects any unexpected
+/// unobserved files left behind in the warm cache (NEW-M3), while strictly separating
+/// unexpected files (never auto-deleted) and transient I/O errors from confirmed corruption (NEW-H1).
+fn verify_staged_dir(
+    target_dir: &Path,
+    expected_rel: &[(PathBuf, &ArtifactFile)],
+    deadline: Instant,
+) -> StagedDirStatus {
+    match check_staged_dir_inventory(target_dir, expected_rel) {
+        InventoryStatus::Exact => {}
+        InventoryStatus::UnexpectedFiles => return StagedDirStatus::UnexpectedFiles,
+        InventoryStatus::Corrupt => return StagedDirStatus::Corrupt,
+        InventoryStatus::ObservationFailed(error) => {
+            return StagedDirStatus::ObservationFailed(error);
         }
     }
     let mut verified = Vec::with_capacity(expected_rel.len());
@@ -1010,6 +1119,85 @@ fn copy_npm_stage_files(
     Ok(())
 }
 
+/// Verifies that a directory inside `.cdr-codex-npm-cache` is cryptographically bound to its
+/// marker `cache_key` AND contains ZERO unexpected files before recursive pruning is ever allowed (NEW-H1).
+fn verify_prunable_owned_bundle(dir: &Path) -> bool {
+    let Some(marker_key) = read_verified_cache_owner_key(dir, "bundle", None) else {
+        return false;
+    };
+    let Some((marker_version, _)) = marker_key.rsplit_once('-') else {
+        return false;
+    };
+    if is_bundle_in_use(dir) {
+        return false;
+    }
+    let exe_path = dir.join("bin/codex.exe");
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    let Ok((artifacts, leases)) = observe_npm_bundle_locked(&exe_path, dir, deadline) else {
+        return false;
+    };
+    let Ok(expected_rel) = rel_artifacts_for_bundle(dir, &artifacts) else {
+        return false;
+    };
+    let exact_inventory = matches!(
+        check_staged_dir_inventory(dir, &expected_rel),
+        InventoryStatus::Exact
+    );
+    let computed_key = bundle_cache_key(marker_version, &expected_rel);
+    drop(leases);
+    exact_inventory && computed_key == marker_key
+}
+
+/// Verifies an abandoned `.staging-*` or `.corrupt-*` directory contains ONLY recognized
+/// CDR bundle files (never arbitrary user files such as `diary.txt`) and no reparse points (NEW-H1).
+fn is_safe_prunable_temp_dir(dir: &Path, kind: &str) -> bool {
+    if !verify_cache_owner_marker(dir, kind, None) || is_bundle_in_use(dir) {
+        return false;
+    }
+    let mut stack = vec![dir.to_owned()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let path = entry.path();
+            if is_reparse_point(&path) {
+                return false;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                return false;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let Ok(rel) = path.strip_prefix(dir) else {
+                    return false;
+                };
+                let norm = rel
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .to_ascii_lowercase();
+                let recognized = norm == NPM_CACHE_MARKER.to_ascii_lowercase()
+                    || norm == "codex-package.json"
+                    || norm == "bin/codex.exe"
+                    || norm == "bin/codex-code-mode-host.exe"
+                    || norm.ends_with("/codex-command-runner.exe")
+                    || norm.ends_with("/codex-windows-sandbox-setup.exe")
+                    || norm.ends_with("/rg.exe");
+                if !recognized {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn prune_old_npm_cache(cache_root: &Path, keep: &Path) {
     let Ok(entries) = std::fs::read_dir(cache_root) else {
         return;
@@ -1027,18 +1215,15 @@ fn prune_old_npm_cache(cache_root: &Path, keep: &Path) {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        // NEW-L1: reclaim expired abandoned staging/corrupt directories strictly verified by
-        // UUID name format, matching marker kind/dir_name/cache_key, and exclusive non-use.
+        // NEW-L1 / NEW-H1: reclaim expired abandoned staging/corrupt directories strictly verified
+        // by UUID name format, matching marker, recognized-files-only inventory, and exclusive non-use.
         if is_valid_uuid_prefixed_name(&name, ".staging-") {
             let expired = meta
                 .modified()
                 .ok()
                 .and_then(|modified| modified.elapsed().ok())
                 .is_some_and(|age| age >= STALE_STAGING_AGE);
-            if expired
-                && verify_cache_owner_marker(&path, "staging", None)
-                && !is_bundle_in_use(&path)
-            {
+            if expired && is_safe_prunable_temp_dir(&path, "staging") {
                 let _ = std::fs::remove_dir_all(&path);
             }
             continue;
@@ -1049,16 +1234,14 @@ fn prune_old_npm_cache(cache_root: &Path, keep: &Path) {
                 .ok()
                 .and_then(|modified| modified.elapsed().ok())
                 .is_some_and(|age| age >= STALE_STAGING_AGE);
-            if expired
-                && verify_cache_owner_marker(&path, "corrupt", None)
-                && !is_bundle_in_use(&path)
-            {
+            if expired && is_safe_prunable_temp_dir(&path, "corrupt") {
                 let _ = std::fs::remove_dir_all(&path);
             }
             continue;
         }
-        // NEW-H1: never delete directories that lack CDR's bound ownership marker or are still in use.
-        if !verify_cache_owner_marker(&path, "bundle", None) || is_bundle_in_use(&path) {
+        // NEW-H1: NEVER prune any directory whose manifest + artifacts + recomputed cache key +
+        // exact file inventory are not cryptographically bound to CDR's ownership marker.
+        if !verify_prunable_owned_bundle(&path) {
             continue;
         }
         let modified = meta.modified().ok();
@@ -1066,7 +1249,7 @@ fn prune_old_npm_cache(cache_root: &Path, keep: &Path) {
     }
     owned_bundles.sort_by_key(|right| std::cmp::Reverse(right.0));
     for (_, old_dir) in owned_bundles.into_iter().skip(2) {
-        if verify_cache_owner_marker(&old_dir, "bundle", None) && !is_bundle_in_use(&old_dir) {
+        if verify_prunable_owned_bundle(&old_dir) {
             let _ = std::fs::remove_dir_all(old_dir);
         }
     }
@@ -1110,12 +1293,43 @@ pub(super) fn lease(
     files: &[ArtifactFile],
     deadline: Instant,
 ) -> Result<Vec<Arc<File>>, RuntimePathError> {
-    // NEW-H1: serialize staged-bundle lease acquisition with staging/pruning using the same
-    // `.cdr-npm-cache.lock`, failing closed if a cache path cannot observe/acquire its lock.
+    // NEW-H1 + NEW-M3: serialize staged-bundle lease acquisition with staging/pruning using the
+    // same `.cdr-npm-cache.lock`, and re-verify exact directory inventory so no unexpected helper
+    // was injected between discovery and launch.
     let _cache_lock = if let Some(first) = files.first()
         && let Some(cache_root) = cache_root_for_staged_artifact(&first.path)?
     {
-        Some(acquire_cache_lock(&cache_root, deadline)?)
+        let lock = acquire_cache_lock(&cache_root, deadline)?;
+        let bundle_dir = first
+            .path
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| failed("staged npm lease path missing bundle root"))?;
+        if bundle_dir
+            .parent()
+            .is_none_or(|p| !cdr_windows_native::same_resolved_path(p, &cache_root))
+            || !verify_cache_owner_marker(bundle_dir, "bundle", None)
+        {
+            return Err(failed(
+                "staged npm lease bundle failed ownership verification",
+            ));
+        }
+        let expected_rel = rel_artifacts_for_bundle(bundle_dir, files)?;
+        match check_staged_dir_inventory(bundle_dir, &expected_rel) {
+            InventoryStatus::Exact => {}
+            InventoryStatus::UnexpectedFiles => {
+                return Err(failed(
+                    "artifact_unexpected_files: staged npm bundle modified before lease",
+                ));
+            }
+            InventoryStatus::Corrupt => {
+                return Err(failed(
+                    "artifact_corrupt: staged npm bundle layout invalid before lease",
+                ));
+            }
+            InventoryStatus::ObservationFailed(error) => return Err(error),
+        }
+        Some(lock)
     } else {
         None
     };
@@ -1147,64 +1361,147 @@ pub(super) fn lease(
 mod tests {
     use super::*;
 
+    fn create_real_cached_bundle(
+        cache: &Path,
+        version: &str,
+        payload_tag: &str,
+    ) -> (PathBuf, String, Vec<ArtifactFile>) {
+        let target = if cfg!(target_arch = "aarch64") {
+            "aarch64-pc-windows-msvc"
+        } else {
+            "x86_64-pc-windows-msvc"
+        };
+        let temp_dir = cache.join(format!(".tmp-build-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(temp_dir.join("bin")).unwrap();
+        std::fs::create_dir_all(temp_dir.join("codex-resources")).unwrap();
+        std::fs::write(
+            temp_dir.join("bin/codex.exe"),
+            format!("exe-{version}-{payload_tag}"),
+        )
+        .unwrap();
+        std::fs::write(
+            temp_dir.join("bin/codex-code-mode-host.exe"),
+            format!("host-{version}-{payload_tag}"),
+        )
+        .unwrap();
+        std::fs::write(
+            temp_dir.join("codex-resources/codex-command-runner.exe"),
+            format!("runner-{version}-{payload_tag}"),
+        )
+        .unwrap();
+        std::fs::write(
+            temp_dir.join("codex-resources/codex-windows-sandbox-setup.exe"),
+            format!("sandbox-{version}-{payload_tag}"),
+        )
+        .unwrap();
+        std::fs::write(
+            temp_dir.join("codex-package.json"),
+            format!(
+                r#"{{"layoutVersion":1,"version":"{version}","target":"{target}","variant":"codex","entrypoint":"bin/codex.exe","resourcesDir":"codex-resources"}}"#
+            ),
+        )
+        .unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let (arts, leases) =
+            observe_npm_bundle_locked(&temp_dir.join("bin/codex.exe"), &temp_dir, deadline)
+                .unwrap();
+        let rel = rel_artifacts_for_bundle(&temp_dir, &arts).unwrap();
+        let key = bundle_cache_key(version, &rel);
+        drop(leases);
+        let final_dir = cache.join(&key);
+        std::fs::rename(&temp_dir, &final_dir).unwrap();
+        write_cache_owner_marker(&final_dir, &key, &key, "bundle").unwrap();
+        let (final_arts, final_leases) =
+            observe_npm_bundle_locked(&final_dir.join("bin/codex.exe"), &final_dir, deadline)
+                .unwrap();
+        drop(final_leases);
+        (final_dir, key, final_arts)
+    }
+
     #[test]
-    fn prune_deletes_oldest_owned_bundle_while_protecting_forged_notes_and_in_use() {
+    fn prune_deletes_only_cryptographically_bound_owned_bundles_and_protects_forged_dirs() {
+        assert!(!is_valid_cache_key_format("1notes-0123456789abcdef"));
+        assert!(!is_valid_cache_key_format("notes"));
+        assert!(is_valid_cache_key_format("0.177.0-0123456789abcdef"));
+        assert!(is_valid_cache_key_format(
+            "0.177.0-alpha.1-0123456789abcdef"
+        ));
+        assert!(!is_valid_bundle_dir_name_for_key(
+            "0.177.0-0123456789abcdef~01",
+            "0.177.0-0123456789abcdef"
+        ));
+        assert!(!is_valid_bundle_dir_name_for_key(
+            "0.177.0-0123456789abcdef~+1",
+            "0.177.0-0123456789abcdef"
+        ));
+        assert!(is_valid_bundle_dir_name_for_key(
+            "0.177.0-0123456789abcdef~1",
+            "0.177.0-0123456789abcdef"
+        ));
+
         let root = tempfile::tempdir().unwrap();
         let cache = root.path().join(".cdr-codex-npm-cache");
         std::fs::create_dir_all(&cache).unwrap();
 
-        // Positive control: 3 deletable owned bundles besides `keep` so `.skip(2)` MUST delete 1.
-        let keep = cache.join("0.177.3-aaaaaaaaaaaaaaaa");
-        let b1 = cache.join("0.177.2-bbbbbbbbbbbbbbbb");
-        let b2 = cache.join("0.177.1-cccccccccccccccc");
-        let b3 = cache.join("0.177.0-eeeeeeeeeeeeeeee");
-        let in_use = cache.join("0.176.0-dddddddddddddddd");
-        let forged_mismatch = cache.join("user-unrelated-dir");
-        let forged_notes = cache.join("notes");
-        for (dir, key) in [
-            (&b3, "0.177.0-eeeeeeeeeeeeeeee"),
-            (&b2, "0.177.1-cccccccccccccccc"),
-            (&b1, "0.177.2-bbbbbbbbbbbbbbbb"),
-            (&keep, "0.177.3-aaaaaaaaaaaaaaaa"),
-            (&in_use, "0.176.0-dddddddddddddddd"),
-        ] {
-            std::fs::create_dir_all(dir.join("bin")).unwrap();
-            std::fs::write(dir.join("bin/codex.exe"), b"exe").unwrap();
-            write_cache_owner_marker(dir, &dir_entry_name(dir).unwrap(), key, "bundle").unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        // Forged marker copied from another directory (dir_name mismatch!).
-        std::fs::create_dir_all(&forged_mismatch).unwrap();
-        std::fs::write(forged_mismatch.join("important.txt"), b"keep").unwrap();
+        // Positive control: 3 real cryptographically bound owned bundles besides `keep`.
+        let (b3, _, _) = create_real_cached_bundle(&cache, "0.177.0", "b3");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let (b2, _, _) = create_real_cached_bundle(&cache, "0.177.1", "b2");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let (b1, _, _) = create_real_cached_bundle(&cache, "0.177.2", "b1");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let (keep, _, _) = create_real_cached_bundle(&cache, "0.177.3", "keep");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let (in_use, _, _) = create_real_cached_bundle(&cache, "0.176.0", "inuse");
+
+        // NEW-H1: forged directory with VALID cache-key format & matching marker + user diary.txt!
+        let forged_valid_key = cache.join("0.177.0-eeeeeeeeeeeeeeee");
+        std::fs::create_dir_all(&forged_valid_key).unwrap();
+        std::fs::write(forged_valid_key.join("diary.txt"), b"personal data").unwrap();
         write_cache_owner_marker(
-            &forged_mismatch,
-            "0.177.2-bbbbbbbbbbbbbbbb",
-            "0.177.2-bbbbbbbbbbbbbbbb",
+            &forged_valid_key,
+            "0.177.0-eeeeeeeeeeeeeeee",
+            "0.177.0-eeeeeeeeeeeeeeee",
             "bundle",
         )
         .unwrap();
-        // Forged marker matching its own non-cache-key directory name ("notes") MUST be rejected.
-        std::fs::create_dir_all(&forged_notes).unwrap();
-        std::fs::write(forged_notes.join("diary.txt"), b"keep").unwrap();
-        write_cache_owner_marker(&forged_notes, "notes", "notes", "bundle").unwrap();
 
-        // Hold a real FILE_SHARE_READ lease on `in_use`.
+        // NEW-L1: forged directory with non-semver key `1notes-0123456789abcdef` + diary.txt!
+        let forged_bad_semver = cache.join("1notes-0123456789abcdef");
+        std::fs::create_dir_all(&forged_bad_semver).unwrap();
+        std::fs::write(forged_bad_semver.join("diary.txt"), b"keep").unwrap();
+        write_cache_owner_marker(
+            &forged_bad_semver,
+            "1notes-0123456789abcdef",
+            "1notes-0123456789abcdef",
+            "bundle",
+        )
+        .unwrap();
+
+        // Real bundle that gained a user file `diary.txt` MUST NOT be auto-deleted either!
+        let (bundle_with_user_file, _, _) = create_real_cached_bundle(&cache, "0.175.0", "user");
+        std::fs::write(bundle_with_user_file.join("diary.txt"), b"keep").unwrap();
+
         let _lease = open_locked_file(&in_use.join("bin/codex.exe")).unwrap();
         prune_old_npm_cache(&cache, &keep);
 
         let surviving_deletables = [&b1, &b2, &b3].iter().filter(|d| d.exists()).count();
         assert_eq!(
             surviving_deletables, 2,
-            "positive control: prune must actually delete 1 of the 3 deletable owned bundles"
+            "positive control: prune must delete 1 of the 3 cryptographically bound owned bundles"
         );
         assert!(keep.join("bin/codex.exe").is_file());
         assert!(
-            forged_mismatch.join("important.txt").is_file(),
-            "forged mismatch marker dir must never be deleted"
+            forged_valid_key.join("diary.txt").is_file(),
+            "valid-format forged marker dir with diary.txt must NEVER be deleted"
         );
         assert!(
-            forged_notes.join("diary.txt").is_file(),
-            "non-cache-key `notes` dir must never be deleted"
+            forged_bad_semver.join("diary.txt").is_file(),
+            "non-semver forged dir must NEVER be deleted"
+        );
+        assert!(
+            bundle_with_user_file.join("diary.txt").is_file(),
+            "owned bundle containing unexpected user file must NEVER be auto-deleted"
         );
         assert!(
             in_use.join("bin/codex.exe").is_file(),
@@ -1213,41 +1510,17 @@ mod tests {
     }
 
     #[test]
-    fn warm_cache_rejects_unobserved_extra_helper_and_distinguishes_timeout_observation_failure() {
+    fn warm_cache_preserves_unexpected_files_on_fallback_and_rejects_pinned_or_leased_tampering() {
         let root = tempfile::tempdir().unwrap();
         let cache = root.path().join(".cdr-codex-npm-cache");
-        let dir = cache.join("0.177.3-1234567890abcdef");
-        std::fs::create_dir_all(dir.join("bin")).unwrap();
-        let exe = dir.join("bin/codex.exe");
-        std::fs::write(&exe, b"codex").unwrap();
-        let mut f = open_locked_file(&exe).unwrap();
-        let art = fingerprint(
-            &exe,
-            &mut f,
-            Instant::now() + std::time::Duration::from_secs(5),
-        )
-        .unwrap();
-        drop(f);
-        let expected = vec![(PathBuf::from("bin/codex.exe"), &art)];
-        let actual_key = bundle_cache_key("0.177.3", &expected);
-        let exact_dir = cache.join(&actual_key);
-        std::fs::rename(&dir, &exact_dir).unwrap();
-        let exact_exe = exact_dir.join("bin/codex.exe");
-        let mut f2 = open_locked_file(&exact_exe).unwrap();
-        let art2 = fingerprint(
-            &exact_exe,
-            &mut f2,
-            Instant::now() + std::time::Duration::from_secs(5),
-        )
-        .unwrap();
-        drop(f2);
-        write_cache_owner_marker(&exact_dir, &actual_key, &actual_key, "bundle").unwrap();
-        let expected2 = vec![(PathBuf::from("bin/codex.exe"), &art2)];
+        std::fs::create_dir_all(&cache).unwrap();
+        let (exact_dir, actual_key, arts) = create_real_cached_bundle(&cache, "0.177.3", "warm");
+        let expected = rel_artifacts_for_bundle(&exact_dir, &arts).unwrap();
 
         assert!(matches!(
             verify_staged_dir(
                 &exact_dir,
-                &expected2,
+                &expected,
                 Instant::now() + std::time::Duration::from_secs(5)
             ),
             StagedDirStatus::Valid(_)
@@ -1256,99 +1529,160 @@ mod tests {
         assert!(matches!(
             verify_staged_dir(
                 &exact_dir,
-                &expected2,
+                &expected,
                 Instant::now()
                     .checked_sub(std::time::Duration::from_secs(1))
                     .unwrap()
             ),
             StagedDirStatus::ObservationFailed(_)
         ));
-        // Inject an unexpected unobserved helper file -> Corrupt AND pinned staged check rejects!
+        // Inject an unexpected file -> UnexpectedFiles (NOT Corrupt!), never deleted on staging,
+        // and BOTH pinned pre-probe verification AND lease acquisition fail closed!
         std::fs::create_dir_all(exact_dir.join("codex-path")).unwrap();
         std::fs::write(exact_dir.join("codex-path/rg.exe"), b"stale").unwrap();
         assert!(matches!(
             verify_staged_dir(
                 &exact_dir,
-                &expected2,
+                &expected,
                 Instant::now() + std::time::Duration::from_secs(5)
             ),
-            StagedDirStatus::Corrupt
+            StagedDirStatus::UnexpectedFiles
         ));
-        let pinned_selection = super::super::selection::CodexSelection {
-            schema_version: 1,
-            path: exact_exe,
-            source: super::super::PathSource::Environment,
-            version: "0.177.3".into(),
-            candidates: vec![],
-            artifacts: vec![art2],
-            is_npm_bundle: true,
-        };
-        let err = stage_npm_vendor_bundle(
-            &pinned_selection,
+        let pin_err = observe_and_verify_pinned_staged_bundle(
+            &exact_dir.join("bin/codex.exe"),
             root.path(),
             Instant::now() + std::time::Duration::from_secs(5),
         )
-        .expect_err("pinned staged cache bundle with extra helper must be rejected");
-        assert!(err.to_string().contains("failed full integrity check"));
+        .expect_err("pre-probe pinned staged verification must reject unexpected files");
+        assert!(
+            pin_err.to_string().contains("unexpected files"),
+            "{pin_err}"
+        );
+        let lease_err = lease(&arts, Instant::now() + std::time::Duration::from_secs(5))
+            .expect_err("lease must reject staged bundle with unexpected extra files");
+        assert!(
+            lease_err.to_string().contains("artifact_unexpected_files"),
+            "{lease_err}"
+        );
+        // Verify non-pinned re-staging leaves primary slot untouched and uses fallback slot ~1!
+        let src_dir = root.path().join("src-vendor");
+        std::fs::create_dir_all(src_dir.join("bin")).unwrap();
+        std::fs::create_dir_all(src_dir.join("codex-resources")).unwrap();
+        for (rel, _) in &expected {
+            std::fs::copy(exact_dir.join(rel), src_dir.join(rel)).unwrap();
+        }
+        let (src_arts, src_leases) = observe_npm_bundle_locked(
+            &src_dir.join("bin/codex.exe"),
+            &src_dir,
+            Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        drop(src_leases);
+        let src_selection = super::super::selection::CodexSelection {
+            schema_version: 1,
+            path: src_dir.join("bin/codex.exe"),
+            source: super::super::PathSource::Path,
+            version: "0.177.3".into(),
+            candidates: vec![],
+            artifacts: src_arts,
+            is_npm_bundle: true,
+        };
+        let staged = stage_npm_vendor_bundle(
+            &src_selection,
+            root.path(),
+            Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(
+            staged
+                .path
+                .to_string_lossy()
+                .contains(&format!("{actual_key}~1")),
+            "expected fallback slot ~1, got {}",
+            staged.path.display()
+        );
+        assert!(
+            exact_dir.join("codex-path/rg.exe").is_file(),
+            "primary slot with unexpected file must NEVER be auto-deleted"
+        );
     }
 
     #[test]
-    fn concurrent_lease_and_prune_serialize_via_shared_cache_lock() {
-        use std::sync::Barrier;
+    fn concurrent_lease_and_prune_actually_block_on_shared_cache_lock_in_both_orders() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicBool, Ordering},
+        };
 
         let root = tempfile::tempdir().unwrap();
         let cache = root.path().join(".cdr-codex-npm-cache");
         std::fs::create_dir_all(&cache).unwrap();
-        let keep = cache.join("0.177.3-aaaaaaaaaaaaaaaa");
-        let b1 = cache.join("0.177.2-bbbbbbbbbbbbbbbb");
-        let b2 = cache.join("0.177.1-cccccccccccccccc");
-        let target = cache.join("0.176.0-dddddddddddddddd");
-        for (dir, key) in [
-            (&target, "0.176.0-dddddddddddddddd"),
-            (&b2, "0.177.1-cccccccccccccccc"),
-            (&b1, "0.177.2-bbbbbbbbbbbbbbbb"),
-            (&keep, "0.177.3-aaaaaaaaaaaaaaaa"),
-        ] {
-            std::fs::create_dir_all(dir.join("bin")).unwrap();
-            std::fs::write(dir.join("bin/codex.exe"), b"exe-bytes").unwrap();
-            write_cache_owner_marker(dir, &dir_entry_name(dir).unwrap(), key, "bundle").unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let target_exe = target.join("bin/codex.exe");
-        let mut f = open_locked_file(&target_exe).unwrap();
-        let art = fingerprint(
-            &target_exe,
-            &mut f,
-            Instant::now() + std::time::Duration::from_secs(5),
-        )
-        .unwrap();
-        drop(f);
+        let (target, _, target_arts) = create_real_cached_bundle(&cache, "0.176.0", "t");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let (_b2, _, _) = create_real_cached_bundle(&cache, "0.177.1", "b2");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let (_b1, _, _) = create_real_cached_bundle(&cache, "0.177.2", "b1");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let (keep, _, _) = create_real_cached_bundle(&cache, "0.177.3", "k");
 
-        // Hold the cache lock, let a lease thread queue on the lock while another thread waits
-        // at a barrier; release the lock so lease acquires FIRST, then prune runs under lock and
-        // MUST preserve the newly-leased target bundle.
-        let barrier = Arc::new(Barrier::new(2));
-        let b_worker = Arc::clone(&barrier);
-        let arts = vec![art];
-        let lease_thread = std::thread::spawn(move || {
-            b_worker.wait();
-            lease(&arts, Instant::now() + std::time::Duration::from_secs(5))
-        });
-        let held_lock =
+        // Order A: while main holds `.cdr-npm-cache.lock`, `lease()` MUST genuinely block until
+        // lock release (proving serialization does NOT rely solely on open file handles).
+        let lease_done = Arc::new(AtomicBool::new(false));
+        let lease_done_worker = Arc::clone(&lease_done);
+        let lease_barrier = Arc::new(Barrier::new(2));
+        let lease_barrier_worker = Arc::clone(&lease_barrier);
+        let arts_a = target_arts.clone();
+        let held_a =
             acquire_cache_lock(&cache, Instant::now() + std::time::Duration::from_secs(5)).unwrap();
-        barrier.wait();
-        std::thread::sleep(std::time::Duration::from_millis(40));
-        drop(held_lock);
+        let lease_thread = std::thread::spawn(move || {
+            lease_barrier_worker.wait();
+            let res = lease(&arts_a, Instant::now() + std::time::Duration::from_secs(5));
+            lease_done_worker.store(true, Ordering::Release);
+            res
+        });
+        lease_barrier.wait();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(
+            !lease_done.load(Ordering::Acquire),
+            "lease MUST remain blocked while .cdr-npm-cache.lock is held"
+        );
+        drop(held_a);
         let active_leases = lease_thread
             .join()
             .unwrap()
             .expect("lease must succeed once lock releases");
-        let _prune_lock =
+        assert!(lease_done.load(Ordering::Acquire));
+
+        // Order B: while main holds `.cdr-npm-cache.lock`, prune thread MUST genuinely block on
+        // the same lock, and once released MUST preserve the leased `target` bundle.
+        let prune_done = Arc::new(AtomicBool::new(false));
+        let prune_done_worker = Arc::clone(&prune_done);
+        let prune_barrier = Arc::new(Barrier::new(2));
+        let prune_barrier_worker = Arc::clone(&prune_barrier);
+        let cache_b = cache.clone();
+        let keep_b = keep.clone();
+        let held_b =
             acquire_cache_lock(&cache, Instant::now() + std::time::Duration::from_secs(5)).unwrap();
-        prune_old_npm_cache(&cache, &keep);
+        let prune_thread = std::thread::spawn(move || {
+            prune_barrier_worker.wait();
+            let _lock =
+                acquire_cache_lock(&cache_b, Instant::now() + std::time::Duration::from_secs(5))
+                    .unwrap();
+            prune_old_npm_cache(&cache_b, &keep_b);
+            prune_done_worker.store(true, Ordering::Release);
+        });
+        prune_barrier.wait();
+        std::thread::sleep(std::time::Duration::from_millis(120));
         assert!(
-            target_exe.is_file(),
-            "newly leased bundle must survive subsequent prune"
+            !prune_done.load(Ordering::Acquire),
+            "prune MUST remain blocked while .cdr-npm-cache.lock is held"
+        );
+        drop(held_b);
+        prune_thread.join().unwrap();
+        assert!(prune_done.load(Ordering::Acquire));
+        assert!(
+            target.join("bin/codex.exe").is_file(),
+            "leased bundle must survive serialized prune"
         );
         drop(active_leases);
     }

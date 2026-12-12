@@ -53,6 +53,16 @@ impl ResidentState {
         }
     }
 
+    pub(in crate::manager) fn restore_config_restart(&self, failed_id: u64, restored_id: u64) {
+        let mut state = self.inner.lock().expect("resident state lock");
+        if state.close_state == ResidentCloseState::Open
+            && state.restart_reason == RestartReason::ConfigOnly(failed_id)
+        {
+            state.restart_reason = RestartReason::ConfigOnly(restored_id);
+            self.set_restart_pending_locked(&mut state, true);
+        }
+    }
+
     pub(in crate::manager) fn restart_pending_for(&self, expected_generation: u64) -> bool {
         let state = self.inner.lock().expect("resident state lock");
         state.close_state == ResidentCloseState::Open

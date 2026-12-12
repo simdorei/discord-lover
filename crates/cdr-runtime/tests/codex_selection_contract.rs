@@ -29,7 +29,33 @@ fn bundle(root: &Path, label: &str, version: &str, host: bool, stamp: u64) -> Pa
 }
 
 fn inputs(root: &Path, candidates: Vec<PathBuf>) -> PathInputs {
-    PathInputs::new(root.to_owned(), root.join("home"), candidates, Vec::new())
+    inputs_with_eligible_store(root, candidates, &[])
+}
+
+fn inputs_with_eligible_store(
+    root: &Path,
+    candidates: Vec<PathBuf>,
+    eligible_store: &[&Path],
+) -> PathInputs {
+    let mut input = PathInputs::new(root.to_owned(), root.join("home"), candidates, Vec::new());
+    if !eligible_store.is_empty() {
+        let mut set = std::collections::BTreeSet::new();
+        for path in eligible_store {
+            let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let norm = resolved
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_lowercase();
+            let stripped = norm
+                .strip_prefix("//?/")
+                .or_else(|| norm.strip_prefix("//./"))
+                .unwrap_or(&norm)
+                .to_owned();
+            set.insert(stripped);
+        }
+        input.eligible_store_executables = Some(set);
+    }
+    input
 }
 
 #[test]
@@ -308,7 +334,7 @@ fn missing_official_store_pin_rebinds_only_to_registered_official_package() {
     let environment = BTreeMap::from([("CODEX_EXE".into(), missing.display().to_string())]);
     let paths = RuntimePaths::resolve(
         &environment,
-        &inputs(root.path(), vec![local, latest.clone()]),
+        &inputs_with_eligible_store(root.path(), vec![local, latest.clone()], &[&latest]),
     )
     .unwrap();
     assert_eq!(paths.codex_exe, latest);
@@ -324,10 +350,22 @@ fn automatic_store_mode_does_not_select_an_unrelated_higher_version() {
     let environment = BTreeMap::from([("CODEX_EXE".into(), "auto".into())]);
     let paths = RuntimePaths::resolve(
         &environment,
-        &inputs(root.path(), vec![local, latest.clone()]),
+        &inputs_with_eligible_store(root.path(), vec![local, latest.clone()], &[&latest]),
     )
     .unwrap();
     assert_eq!(paths.codex_exe, latest);
+}
+
+#[test]
+fn unverified_store_package_fails_closed_by_default_on_direct_resolve() {
+    let root = tempfile::tempdir().unwrap();
+    let store_exe = packaged_codex(root.path(), "26.1111.9664.0", "0.169.1");
+    let err = RuntimePaths::resolve(&BTreeMap::new(), &inputs(root.path(), vec![store_exe]))
+        .expect_err("direct RuntimePaths::resolve must enforce Store eligibility by default (M5)");
+    assert!(
+        err.to_string().contains("store_eligibility_unverified"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]
@@ -340,7 +378,10 @@ fn removed_non_official_or_unreadable_pin_must_not_be_rebound() {
         root.path().join("WindowsApps/OpenAI.Codex_26.1106.6628.0_x64__2p2nqsd0c76g0/app/resources/codex.exe"),
     ] {
         let env = BTreeMap::from([("CODEX_EXE".into(), bad_path.display().to_string())]);
-        let result = RuntimePaths::resolve(&env, &inputs(root.path(), vec![latest.clone()]));
+        let result = RuntimePaths::resolve(
+            &env,
+            &inputs_with_eligible_store(root.path(), vec![latest.clone()], &[&latest]),
+        );
         assert!(result.is_err(), "untrusted path must not be rebound: {}", bad_path.display());
     }
 }
@@ -351,7 +392,11 @@ fn existing_official_store_pin_remains_an_explicit_pin() {
     let old = packaged_codex(root.path(), "26.1106.6628.0", "0.167.0");
     let latest = packaged_codex(root.path(), "26.1111.9664.0", "0.169.1");
     let environment = BTreeMap::from([("CODEX_EXE".into(), old.display().to_string())]);
-    let paths = RuntimePaths::resolve(&environment, &inputs(root.path(), vec![latest])).unwrap();
+    let paths = RuntimePaths::resolve(
+        &environment,
+        &inputs_with_eligible_store(root.path(), vec![latest.clone()], &[&old, &latest]),
+    )
+    .unwrap();
     assert_eq!(paths.codex_exe, old);
 }
 
@@ -373,16 +418,13 @@ fn empty_msix_dir_zero_byte_host_and_family_alias_do_not_break_selection() {
     fs::create_dir_all(family_alias.parent().unwrap()).unwrap();
     fs::write(&family_alias, b"alias").unwrap();
 
-    let paths = RuntimePaths::resolve(
-        &BTreeMap::new(),
-        &PathInputs::new(
-            root.path().to_owned(),
-            root.path().join("home"),
-            vec![missing_msix, broken_host, healthy.clone()],
-            vec![family_alias],
-        ),
-    )
-    .unwrap();
+    let mut store_inputs = inputs_with_eligible_store(
+        root.path(),
+        vec![missing_msix, broken_host.clone(), healthy.clone()],
+        &[&broken_host, &healthy],
+    );
+    store_inputs.path_candidates = vec![family_alias];
+    let paths = RuntimePaths::resolve(&BTreeMap::new(), &store_inputs).unwrap();
     assert_eq!(paths.codex_exe, healthy);
     assert_eq!(paths.codex_exe_source, PathSource::StorePackage);
 
@@ -392,7 +434,7 @@ fn empty_msix_dir_zero_byte_host_and_family_alias_do_not_break_selection() {
     fs::write(&stub, b"").unwrap();
     let err = RuntimePaths::resolve(
         &BTreeMap::from([("CODEX_EXE".into(), stub.display().to_string())]),
-        &inputs(root.path(), vec![healthy]),
+        &inputs_with_eligible_store(root.path(), vec![healthy.clone()], &[&healthy]),
     )
     .unwrap_err();
     assert!(err.to_string().contains("empty_executable_stub"), "{err}");

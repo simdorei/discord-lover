@@ -4,21 +4,50 @@ use std::{
     os::windows::io::AsRawHandle,
     path::{Path, PathBuf},
 };
-use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+use windows_sys::Win32::{
+    Foundation::{ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, GetLastError},
+    Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    },
 };
 
-/// Returns the NTFS/ReFS kernel file object identity `(volume_serial, file_index)`
-/// for an already-opened handle so hardlinks to the same file deduplicate accurately.
-pub fn file_object_id(file: &File) -> Result<(u32, u64), NativeError> {
+/// Returns the NTFS/ReFS 128-bit kernel file object identity `(volume_serial, file_id_128)`
+/// via `GetFileInformationByHandleEx(FileIdInfo)` so hardlinks deduplicate accurately on both
+/// NTFS and `ReFS` (falls back to 64-bit `BY_HANDLE_FILE_INFORMATION` only on filesystems where
+/// `FileIdInfo` is unsupported).
+pub fn file_object_id(file: &File) -> Result<(u64, [u8; 16]), NativeError> {
+    // SAFETY: FILE_ID_INFO is a plain-old-data Win32 struct.
+    let mut info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    let size = u32::try_from(std::mem::size_of::<FILE_ID_INFO>())
+        .map_err(|_| NativeError::InvalidInput("FILE_ID_INFO size exceeds u32".into()))?;
+    // SAFETY: `file` is a valid open handle and `info` is valid writable storage of `size` bytes.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if ok != 0 {
+        return Ok((info.VolumeSerialNumber, info.FileId.Identifier));
+    }
+    // SAFETY: GetLastError has no safety preconditions.
+    let last_err = unsafe { GetLastError() };
+    if last_err != ERROR_INVALID_PARAMETER && last_err != ERROR_NOT_SUPPORTED {
+        return Err(api_error("GetFileInformationByHandleEx(FileIdInfo)"));
+    }
     // SAFETY: BY_HANDLE_FILE_INFORMATION is a plain-old-data Win32 struct.
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: `file` is a valid open handle and `info` is valid writable storage.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
+    let mut legacy: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` is a valid open handle and `legacy` is valid writable storage.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut legacy) } == 0 {
         return Err(api_error("GetFileInformationByHandle"));
     }
-    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    Ok((info.dwVolumeSerialNumber, index))
+    let mut id = [0_u8; 16];
+    id[..4].copy_from_slice(&legacy.nFileIndexLow.to_le_bytes());
+    id[4..8].copy_from_slice(&legacy.nFileIndexHigh.to_le_bytes());
+    Ok((u64::from(legacy.dwVolumeSerialNumber), id))
 }
 
 /// Resolve the retained object, not a second lookup of its mutable input path.

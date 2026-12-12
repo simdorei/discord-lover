@@ -390,3 +390,71 @@ async fn supervisor_recovers_same_generation_after_cancelled_deferred_factory() 
         .expect("supervisor panicked");
     server.close().await.expect("close resident");
 }
+
+#[tokio::test]
+async fn failing_deferred_factory_b_restores_prior_deferred_request_a() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let initial = helper_config();
+    let copied_exe = dir
+        .path()
+        .join(initial.executable.file_name().expect("helper file name"));
+    std::fs::copy(&initial.executable, &copied_exe).expect("copy helper binary");
+
+    let server = ResidentAppServer::start(initial)
+        .await
+        .expect("start resident");
+    let admitted = server
+        .state
+        .admit_request(None)
+        .expect("admit live operation");
+
+    // Both A and B are deferred while admission is held (NEW-M4).
+    let mut cfg_a = helper_config();
+    cfg_a.executable = copied_exe.clone();
+    assert!(
+        !timeout(
+            TEST_TIMEOUT,
+            server.force_restart_with_config_if_quiescent(cfg_a),
+        )
+        .await
+        .expect("request A timed out")
+        .expect("request A must defer")
+    );
+    assert!(
+        !timeout(
+            TEST_TIMEOUT,
+            server.force_restart_with_factory_if_quiescent(std::sync::Arc::new(|_id| {
+                Err(crate::AppServerError::StartupHeld(
+                    "deferred request B drift".to_owned(),
+                ))
+            })),
+        )
+        .await
+        .expect("request B timed out")
+        .expect("request B must also defer while admitted")
+    );
+    drop(admitted);
+
+    // First poll runs deferred B's factory, which fails -> MUST restore deferred A and keep
+    // restart_pending = true so the next poll executes A to generation 2!
+    let err_b = timeout(TEST_TIMEOUT, server.restart_if_quiescent())
+        .await
+        .expect("B poll timed out")
+        .expect_err("deferred B factory must fail");
+    assert!(matches!(err_b, crate::AppServerError::StartupHeld(_)));
+    assert_eq!(server.generation(), 1);
+    assert!(
+        server.lifecycle_snapshot().await.restart_pending,
+        "failing deferred B must restore prior deferred A"
+    );
+
+    let restarted_a = timeout(TEST_TIMEOUT, server.restart_if_quiescent())
+        .await
+        .expect("A poll timed out")
+        .expect("restored deferred A must succeed");
+    assert!(restarted_a);
+    assert_eq!(server.generation(), 2);
+    assert_eq!(server.current_executable(), copied_exe);
+    assert!(server.active_pending_config_ids().is_empty());
+    server.close().await.expect("close resident");
+}

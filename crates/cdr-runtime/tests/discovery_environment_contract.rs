@@ -634,4 +634,130 @@ fn windows_npm_external_junction_path_duplicate_and_missing_manifest_never_probe
         !stderr_pin.contains("193") && !stderr_pin.contains("Win32"),
         "untrusted explicit npm pin must NEVER be probed: {stderr_pin}"
     );
+
+    // Case 4 (H1 / NEW-M3): Explicit pin inside `.cdr-codex-npm-cache` whose manifest was deleted
+    // MUST NEVER downgrade to generic executable probing (0 executions of non-PE canary!).
+    let cache_bundle = fixture
+        .root
+        .path()
+        .join(".cdr-codex-npm-cache/0.199.0-0123456789abcdef");
+    fs::create_dir_all(cache_bundle.join("bin")).unwrap();
+    fs::create_dir_all(cache_bundle.join("codex-resources")).unwrap();
+    fs::write(
+        cache_bundle.join("bin/codex.exe"),
+        b"NON_PE_CANARY_MUST_NEVER_BE_EXECUTED",
+    )
+    .unwrap();
+    fs::write(cache_bundle.join("bin/codex-code-mode-host.exe"), b"host").unwrap();
+    fs::write(
+        cache_bundle.join("codex-resources/codex-command-runner.exe"),
+        b"runner",
+    )
+    .unwrap();
+    fs::write(
+        cache_bundle.join("codex-resources/codex-windows-sandbox-setup.exe"),
+        b"sandbox",
+    )
+    .unwrap();
+    fs::write(
+        cache_bundle.join(".cdr-npm-cache-owner.json"),
+        r#"{"protocol":"cdr-npm-cache-v1","kind":"bundle","dir_name":"0.199.0-0123456789abcdef","cache_key":"0.199.0-0123456789abcdef"}"#,
+    )
+    .unwrap();
+    let mut cache_pin_env = fixture.environment();
+    cache_pin_env.insert(
+        "CODEX_EXE".into(),
+        text(&cache_bundle.join("bin/codex.exe")),
+    );
+    let out_cache_no_manifest = fixture.admin(&cache_pin_env);
+    assert!(!out_cache_no_manifest.status.success());
+    let stderr_cache_nm = String::from_utf8_lossy(&out_cache_no_manifest.stderr);
+    assert!(
+        !stderr_cache_nm.contains("193") && !stderr_cache_nm.contains("Win32"),
+        "pinned cache bundle missing manifest must NEVER be probed: {stderr_cache_nm}"
+    );
+
+    // Case 5 (NEW-M3): Pinned cache bundle WITH valid manifest + marker BUT an unexpected extra
+    // helper file MUST be rejected BEFORE probing (0 executions of non-PE canary!).
+    fs::write(
+        cache_bundle.join("codex-package.json"),
+        format!(
+            r#"{{"layoutVersion":1,"version":"0.199.0","target":"{}","variant":"codex","entrypoint":"bin/codex.exe","resourcesDir":"codex-resources"}}"#,
+            target.1
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(cache_bundle.join("codex-path")).unwrap();
+    fs::write(cache_bundle.join("codex-path/extra.exe"), b"rogue").unwrap();
+    let out_cache_extra = fixture.admin(&cache_pin_env);
+    assert!(!out_cache_extra.status.success());
+    let stderr_cache_ex = String::from_utf8_lossy(&out_cache_extra.stderr);
+    assert!(
+        stderr_cache_ex.contains("unexpected files"),
+        "pinned cache bundle with extra helper must fail inventory check before probing, got: {stderr_cache_ex}"
+    );
+    assert!(
+        !stderr_cache_ex.contains("193") && !stderr_cache_ex.contains("Win32"),
+        "pinned cache bundle with extra helper must NEVER be probed: {stderr_cache_ex}"
+    );
+
+    // Case 6 (M2): Hardlink from local_app (lacking host!) to a healthy npm bundle MUST NOT
+    // shadow the npm candidate; npm candidate runs first, passes verification, and stages cleanly.
+    let m2_fixture = Fixture::new();
+    let m2_roaming = m2_fixture.root.path().join("m2-roaming");
+    let m2_local = m2_fixture.root.path().join("m2-local");
+    let m2_vendor = m2_roaming
+        .join("npm/node_modules/@openai/codex/node_modules/@openai")
+        .join(target.0)
+        .join("vendor")
+        .join(target.1);
+    fs::create_dir_all(m2_vendor.join("bin")).unwrap();
+    fs::create_dir_all(m2_vendor.join("codex-resources")).unwrap();
+    let m2_npm_exe = m2_vendor.join("bin/codex.exe");
+    fs::copy(env!("CARGO_BIN_EXE_cdr-offline-soak"), &m2_npm_exe).unwrap();
+    fs::write(m2_npm_exe.with_file_name("probe-version.txt"), "0.198.0").unwrap();
+    fs::write(m2_vendor.join("bin/codex-code-mode-host.exe"), b"host").unwrap();
+    fs::write(
+        m2_vendor.join("codex-resources/codex-command-runner.exe"),
+        b"runner",
+    )
+    .unwrap();
+    fs::write(
+        m2_vendor.join("codex-resources/codex-windows-sandbox-setup.exe"),
+        b"sandbox",
+    )
+    .unwrap();
+    fs::write(
+        m2_vendor.join("codex-package.json"),
+        format!(
+            r#"{{"layoutVersion":1,"version":"0.198.0","target":"{}","variant":"codex","entrypoint":"bin/codex.exe","resourcesDir":"codex-resources"}}"#,
+            target.1
+        ),
+    )
+    .unwrap();
+    let hardlink_dir = m2_local.join("OpenAI/Codex/bin/hardlinked");
+    fs::create_dir_all(&hardlink_dir).unwrap();
+    fs::hard_link(&m2_npm_exe, hardlink_dir.join("codex.exe")).unwrap();
+    let mut m2_env = m2_fixture.environment();
+    m2_env.insert("APPDATA".into(), text(&m2_roaming));
+    m2_env.insert("LOCALAPPDATA".into(), text(&m2_local));
+    m2_env.insert("CODEX_EXE".into(), String::new());
+    let m2_out = m2_fixture.admin(&m2_env);
+    assert!(
+        m2_out.status.success(),
+        "hardlinked local_app copy must not shadow healthy npm bundle: {}",
+        String::from_utf8_lossy(&m2_out.stderr)
+    );
+    let m2_selected = String::from_utf8(m2_out.stdout).unwrap();
+    let m2_selected_path = Path::new(m2_selected.trim());
+    assert!(
+        m2_selected_path.starts_with(m2_fixture.root.path().join(".cdr-codex-npm-cache")),
+        "expected staged npm cache path under root, got {}",
+        m2_selected_path.display()
+    );
+    assert!(
+        m2_selected.contains("0.198.0-"),
+        "expected staged 0.198.0 npm bundle, got {m2_selected}"
+    );
+    assert!(m2_selected_path.is_file());
 }

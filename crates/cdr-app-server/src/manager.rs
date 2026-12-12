@@ -92,6 +92,7 @@ pub(super) struct PendingConfig {
 pub(super) struct ResidentConfig {
     pub(super) active: AppServerConfig,
     pub(super) pending: Option<PendingConfig>,
+    pub(super) fallback_pending: Vec<PendingConfig>,
     pub(super) next_pending_id: u64,
     pub(super) committed_id: u64,
 }
@@ -101,6 +102,7 @@ impl ResidentConfig {
         Self {
             active,
             pending: None,
+            fallback_pending: Vec::new(),
             next_pending_id: 1,
             committed_id: 0,
         }
@@ -113,8 +115,12 @@ impl ResidentConfig {
     }
 
     pub(super) fn stage_with_id(&mut self, id: u64, source: PendingConfigSource) {
-        let replaced = self.pending.replace(PendingConfig { id, source });
-        drop(replaced);
+        if let Some(prev) = self.pending.replace(PendingConfig { id, source }) {
+            self.fallback_pending.push(prev);
+            while self.fallback_pending.len() > 16 {
+                let _ = self.fallback_pending.remove(0);
+            }
+        }
     }
 
     pub(super) fn stage(&mut self, source: PendingConfigSource) -> u64 {
@@ -219,6 +225,19 @@ impl ResidentAppServer {
             .lock()
             .expect("resident config lock")
             .committed_id
+    }
+
+    /// Returns all currently active pending/fallback config commit IDs (used to prune failed or
+    /// superseded selection records deterministically, L2).
+    #[must_use]
+    pub fn active_pending_config_ids(&self) -> Vec<u64> {
+        let cfg = self.config.lock().expect("resident config lock");
+        let mut ids = Vec::with_capacity(cfg.fallback_pending.len() + 1);
+        if let Some(pending) = &cfg.pending {
+            ids.push(pending.id);
+        }
+        ids.extend(cfg.fallback_pending.iter().map(|entry| entry.id));
+        ids
     }
 
     #[must_use]
