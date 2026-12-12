@@ -27,6 +27,8 @@ pub struct CodexSelection {
     pub version: String,
     pub candidates: Vec<CandidateObservation>,
     pub artifacts: Vec<super::artifact::ArtifactFile>,
+    #[serde(default)]
+    pub is_npm_bundle: bool,
 }
 
 impl CodexSelection {
@@ -150,8 +152,9 @@ fn pinned(path: &Path, deadline: Instant) -> Result<CodexSelection, RuntimePathE
         }
         return Err(error);
     }
+    let is_npm_bundle = is_npm_vendor_codex(&path);
     let version = probe_version(&path, deadline)?;
-    let artifacts = super::artifact::observe(&path, require_host, deadline)?;
+    let artifacts = super::artifact::observe(&path, require_host, is_npm_bundle, deadline)?;
     Ok(CodexSelection {
         schema_version: 1,
         path,
@@ -159,6 +162,7 @@ fn pinned(path: &Path, deadline: Instant) -> Result<CodexSelection, RuntimePathE
         version,
         candidates: vec![],
         artifacts,
+        is_npm_bundle,
     })
 }
 
@@ -166,17 +170,17 @@ fn collect_candidates(
     home: &Path,
     inputs: &PathInputs,
     store_only: bool,
-) -> Result<Vec<(PathBuf, PathSource)>, RuntimePathError> {
+) -> Result<Vec<(PathBuf, PathSource, Option<super::NpmCandidate>)>, RuntimePathError> {
     let mut candidates: Vec<_> = inputs
         .local_app_candidates
         .iter()
         .filter(|p| !store_only || official_store_executable(p))
-        .map(|p| (p.clone(), source(p, PathSource::LocalAppBin)))
+        .map(|p| (p.clone(), source(p, PathSource::LocalAppBin), None))
         .collect();
     if !store_only {
         let sandbox = home.join(".sandbox-bin/codex.exe");
         match fs::metadata(&sandbox) {
-            Ok(meta) if meta.is_file() => candidates.push((sandbox, PathSource::SandboxBin)),
+            Ok(meta) if meta.is_file() => candidates.push((sandbox, PathSource::SandboxBin, None)),
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 return Err(failed(format!(
                     "cannot observe {}: {error}",
@@ -189,12 +193,22 @@ fn collect_candidates(
             inputs
                 .path_candidates
                 .iter()
-                .map(|p| (p.clone(), source(p, PathSource::Path))),
+                .map(|p| (p.clone(), source(p, PathSource::Path), None)),
+        );
+        candidates.extend(
+            inputs
+                .npm_candidates
+                .iter()
+                .map(|npm| (npm.executable.clone(), PathSource::Path, Some(npm.clone()))),
         );
     }
     Ok(candidates)
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "automatic candidate evaluation keeps final-handle trust verification, Store eligibility, bundle checks, and downgrade holds atomic"
+)]
 fn automatic(
     home: &Path,
     inputs: &PathInputs,
@@ -207,7 +221,8 @@ fn automatic(
     let mut seen = std::collections::BTreeSet::new();
     let mut version_leases = Vec::new();
     let mut alias = false;
-    for (path, source) in candidates {
+    let mut incomplete_npm_unknown_version = false;
+    for (path, source, npm_meta) in candidates {
         if !seen.insert(normalize(&path)) {
             continue;
         }
@@ -215,7 +230,7 @@ fn automatic(
             alias = true;
             continue;
         }
-        let require_host = requires_host(&path);
+        let require_host = requires_host(&path) || npm_meta.is_some();
         let version_lease = match super::artifact::open_locked_file(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -236,6 +251,26 @@ fn automatic(
         };
         let path = cdr_windows_native::resolved_file_path(&version_lease)
             .map_err(|e| failed(e.to_string()))?;
+        let norm_path = normalize(&path);
+        let stripped_norm = norm_path
+            .strip_prefix("//?/")
+            .or_else(|| norm_path.strip_prefix("//./"))
+            .unwrap_or(&norm_path);
+        // M5: apply Store eligibility to the FINAL resolved target of every candidate
+        // (including .sandbox-bin and junctions).
+        if !windows_alias(&path)
+            && stripped_norm.contains("/windowsapps/openai.codex_")
+            && let Some(eligible) = &inputs.eligible_store_executables
+            && !eligible.contains(stripped_norm)
+        {
+            observations.push(CandidateObservation {
+                path,
+                source: PathSource::StorePackage,
+                version: None,
+                rejection: Some("ineligible_store_package".into()),
+            });
+            continue;
+        }
         if version_lease
             .metadata()
             .map_err(|e| failed(format!("cannot observe {}: {e}", path.display())))?
@@ -244,13 +279,67 @@ fn automatic(
         {
             return Err(failed(format!("empty_executable_stub: {}", path.display())));
         }
+        let is_npm = npm_meta.is_some() || is_npm_vendor_codex(&path);
+        // H1: verify final resolved handle stays strictly inside the trusted npm vendor root
+        // and complete bundle exists BEFORE executing probe_version.
+        if let Some(npm) = &npm_meta
+            && (!super::discovery::path_within_root(&npm.trusted_prefix, &npm.trusted_vendor_root)
+                || !super::discovery::path_within_root(&npm.trusted_vendor_root, &path))
+        {
+            observations.push(CandidateObservation {
+                path,
+                source,
+                version: None,
+                rejection: Some("npm_bundle_outside_trusted_prefix".into()),
+            });
+            continue;
+        }
         let require_host = require_host || requires_host(&path);
         version_leases.push(version_lease);
+        if is_npm
+            && let Err(bundle_error) = complete_bundle_at(&path, true)
+        {
+            // NEW-M2: do not execute an incomplete npm binary; read version safely from
+            // manifest if available, otherwise hold automatic downgrade.
+            let declared_version = npm_vendor_root(&path)
+                .and_then(|root| super::discovery::read_npm_vendor_manifest(&root))
+                .and_then(|manifest| manifest.version)
+                .filter(|raw| Version::parse(raw).is_some());
+            let rejection = Some(bundle_error.to_string());
+            let obs_index = observations.len();
+            observations.push(CandidateObservation {
+                path: path.clone(),
+                source,
+                version: declared_version.clone(),
+                rejection: rejection.clone(),
+            });
+            if let Some(version) = declared_version
+                && let Some(parsed) = Version::parse(&version)
+            {
+                ranked.push((
+                    parsed,
+                    path,
+                    source,
+                    version,
+                    rejection,
+                    true,
+                    true,
+                    obs_index,
+                ));
+            } else {
+                incomplete_npm_unknown_version = true;
+            }
+            continue;
+        }
         let version = probe_version(&path, deadline)?;
         let parsed = Version::parse(&version).ok_or_else(|| failed("invalid semantic version"))?;
-        let rejection = complete_bundle_at(&path, require_host)
-            .err()
-            .map(|e| e.to_string());
+        let rejection = if is_npm {
+            None
+        } else {
+            complete_bundle_at(&path, require_host)
+                .err()
+                .map(|e| e.to_string())
+        };
         let obs_index = observations.len();
         observations.push(CandidateObservation {
             path: path.clone(),
@@ -265,8 +354,15 @@ fn automatic(
             version,
             rejection,
             require_host,
+            is_npm,
             obs_index,
         ));
+    }
+    if incomplete_npm_unknown_version {
+        return Err(failed(format!(
+            "incomplete npm Codex installation found without verifiable version; automatic downgrade held: {}",
+            serde_json::to_string(&observations).unwrap_or_default()
+        )));
     }
     ranked.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
     let Some(highest) = ranked.first().map(|v| v.0.clone()) else {
@@ -276,11 +372,11 @@ fn automatic(
             RuntimePathError::ExecutableNotFound
         });
     };
-    for (parsed, path, source, version, rejection, require_host, obs_index) in ranked {
+    for (parsed, path, source, version, rejection, require_host, is_npm, obs_index) in ranked {
         if parsed != highest || rejection.is_some() {
             continue;
         }
-        match super::artifact::observe(&path, require_host, deadline) {
+        match super::artifact::observe(&path, require_host, is_npm, deadline) {
             Ok(artifacts) => {
                 return Ok(CodexSelection {
                     schema_version: 1,
@@ -289,6 +385,7 @@ fn automatic(
                     version,
                     candidates: observations,
                     artifacts,
+                    is_npm_bundle: is_npm,
                 });
             }
             Err(error) => {

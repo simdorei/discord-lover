@@ -330,7 +330,7 @@ pub fn run(path: &Path) -> Result<String, String> {
         Err(error) => return Err(error.to_string()),
     };
     if let Some(selection) = paths.codex_selection.as_ref()
-        && super::selection::is_npm_vendor_codex(&selection.path)
+        && (selection.is_npm_bundle || super::selection::is_npm_vendor_codex(&selection.path))
     {
         let staged = super::artifact::stage_npm_vendor_bundle(selection, &paths.root, deadline)
             .map_err(|e| e.to_string())?;
@@ -534,20 +534,25 @@ fn parse_store_packages(stdout: &[u8]) -> Result<Vec<PathBuf>, String> {
     Ok(paths)
 }
 
+fn normalized_store_key(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let norm = super::helpers::normalized_slash_lower(&resolved);
+    norm.strip_prefix("//?/")
+        .or_else(|| norm.strip_prefix("//./"))
+        .unwrap_or(&norm)
+        .to_owned()
+}
+
 fn filter_ineligible_store_candidates(
     inputs: &mut super::PathInputs,
     eligible_store: &[PathBuf],
 ) {
-    let eligible: std::collections::HashSet<String> = eligible_store
+    let eligible: std::collections::BTreeSet<String> = eligible_store
         .iter()
-        .map(|path| {
-            let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-            super::helpers::normalized_slash_lower(&resolved)
-        })
+        .map(|path| normalized_store_key(path))
         .collect();
     let keep = |candidate: &PathBuf| {
-        let resolved = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.clone());
-        let norm = super::helpers::normalized_slash_lower(&resolved);
+        let norm = normalized_store_key(candidate);
         if !super::helpers::is_windowsapps_execution_alias(candidate)
             && norm.contains("/windowsapps/openai.codex_")
         {
@@ -558,6 +563,7 @@ fn filter_ineligible_store_candidates(
     };
     inputs.path_candidates.retain(keep);
     inputs.local_app_candidates.retain(keep);
+    inputs.eligible_store_executables = Some(eligible);
 }
 
 fn store_packages(deadline: Instant) -> Result<Vec<PathBuf>, String> {

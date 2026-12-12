@@ -77,7 +77,7 @@ pub struct ResidentLifecycleSnapshot {
 }
 
 pub(super) type ConfigFactory =
-    Arc<dyn Fn() -> Result<AppServerConfig, AppServerError> + Send + Sync>;
+    Arc<dyn Fn(u64) -> Result<AppServerConfig, AppServerError> + Send + Sync>;
 
 pub(super) enum PendingConfigSource {
     Direct(AppServerConfig),
@@ -93,6 +93,7 @@ pub(super) struct ResidentConfig {
     pub(super) active: AppServerConfig,
     pub(super) pending: Option<PendingConfig>,
     pub(super) next_pending_id: u64,
+    pub(super) committed_id: u64,
 }
 
 impl ResidentConfig {
@@ -101,6 +102,7 @@ impl ResidentConfig {
             active,
             pending: None,
             next_pending_id: 1,
+            committed_id: 0,
         }
     }
 
@@ -203,13 +205,35 @@ impl ResidentAppServer {
     }
 
     #[must_use]
+    pub fn committed_config_id(&self) -> u64 {
+        self.config
+            .lock()
+            .expect("resident config lock")
+            .committed_id
+    }
+
+    #[must_use]
     pub fn executable_snapshot(&self) -> (u64, std::path::PathBuf) {
+        let (generation, exe, _) = self.executable_lease_snapshot();
+        (generation, exe)
+    }
+
+    #[must_use]
+    pub fn executable_lease_snapshot(
+        &self,
+    ) -> (u64, std::path::PathBuf, Vec<Arc<std::fs::File>>) {
         loop {
             let before = self.state.generation();
-            let exe = self.current_executable();
+            let (exe, leases) = {
+                let cfg = self.config.lock().expect("resident config lock");
+                (
+                    cfg.active.executable.clone(),
+                    cfg.active.retained_executable_files.clone(),
+                )
+            };
             let after = self.state.generation();
             if before == after {
-                return (before, exe);
+                return (before, exe, leases);
             }
         }
     }

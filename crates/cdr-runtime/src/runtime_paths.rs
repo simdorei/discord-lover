@@ -51,12 +51,23 @@ pub struct RuntimePaths {
     pub codex_selection: Option<selection::CodexSelection>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct NpmCandidate {
+    pub executable: PathBuf,
+    pub trusted_vendor_root: PathBuf,
+    pub trusted_prefix: PathBuf,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PathInputs {
     pub root: PathBuf,
     pub user_home: PathBuf,
     pub local_app_candidates: Vec<PathBuf>,
     pub path_candidates: Vec<PathBuf>,
+    #[serde(default)]
+    pub npm_candidates: Vec<NpmCandidate>,
+    #[serde(default)]
+    pub eligible_store_executables: Option<std::collections::BTreeSet<String>>,
 }
 
 impl PathInputs {
@@ -72,6 +83,8 @@ impl PathInputs {
             user_home,
             local_app_candidates,
             path_candidates,
+            npm_candidates: Vec::new(),
+            eligible_store_executables: None,
         }
     }
 }

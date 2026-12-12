@@ -173,3 +173,36 @@ async fn old_client_cleanup_failure_drops_pending_config_so_supervisor_keeps_act
     assert_eq!(server.current_executable(), initial_exe);
     server.close().await.expect("close resident");
 }
+
+#[tokio::test]
+async fn failing_factory_leaves_healthy_live_server_untouched_and_unsealed() {
+    let initial = helper_config();
+    let server = ResidentAppServer::start(initial)
+        .await
+        .expect("start resident");
+    let before = server.lifecycle_snapshot().await;
+    assert_eq!(before.generation, 1);
+    assert!(before.healthy);
+
+    let err = timeout(
+        TEST_TIMEOUT,
+        server.force_restart_with_factory_if_quiescent(std::sync::Arc::new(|_id| {
+            Err(crate::AppServerError::StartupHeld(
+                "preview drift detected".to_owned(),
+            ))
+        })),
+    )
+    .await
+    .expect("factory failure timed out")
+    .expect_err("failing factory must return Err");
+    assert!(matches!(err, crate::AppServerError::StartupHeld(_)));
+
+    // Old server must remain generation 1, healthy, unsealed, and able to serve requests (NEW-M4).
+    let after = server.lifecycle_snapshot().await;
+    assert_eq!(after.generation, 1);
+    assert_eq!(after.process_id, before.process_id);
+    assert!(after.healthy);
+    assert!(!after.restart_pending);
+    assert_eq!(server.committed_config_id(), 0);
+    server.close().await.expect("close resident");
+}

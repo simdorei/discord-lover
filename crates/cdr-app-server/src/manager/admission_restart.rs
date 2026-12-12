@@ -34,6 +34,22 @@ impl ResidentState {
             && state.restart_pending
     }
 
+    pub(in crate::manager) fn can_restart_now(
+        &self,
+        expected_generation: Option<u64>,
+        force_override: bool,
+    ) -> Result<Option<bool>, AppServerError> {
+        let state = self.inner.lock().expect("resident state lock");
+        if state.close_state == ResidentCloseState::Terminal
+            || expected_generation.is_some_and(|expected| expected != state.generation)
+            || (!force_override && !state.restart_pending)
+        {
+            return Ok(None);
+        }
+        let client = state.client.as_ref().ok_or(AppServerError::Closed)?;
+        Ok(Some(client.is_quiescent_hint()))
+    }
+
     pub(in crate::manager) fn restart_candidate(
         &self,
         expected_generation: Option<u64>,

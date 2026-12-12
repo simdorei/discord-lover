@@ -63,6 +63,10 @@ impl ResidentAppServer {
         Ok(outcome == RestartOutcome::Restarted)
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "quiescent restart coordinates pending-config guards, pre-seal launch config resolution, cleanup, and atomic installation in one sequence"
+    )]
     async fn restart_if_quiescent_using<F, Fut, BeforeInstall>(
         &self,
         expected_generation: Option<u64>,
@@ -78,6 +82,7 @@ impl ResidentAppServer {
         BeforeInstall: FnOnce(&AppServerClient, &ResidentForwarders),
     {
         let _guard = self.restart_lock.lock().await;
+        let force_override = override_config.is_some();
         let mut pending_guard = if let Some(source) = override_config {
             let source = match source {
                 PendingConfigSource::Direct(mut config) => {
@@ -87,7 +92,6 @@ impl ResidentAppServer {
                 PendingConfigSource::Factory(factory) => PendingConfigSource::Factory(factory),
             };
             let id = self.config.lock().expect("resident config lock").stage(source);
-            self.state.request_restart();
             Some(PendingConfigGuard::new(self, id))
         } else {
             if let Some(outcome) = self.unneeded_restart(expected_generation, forced_generation) {
@@ -96,15 +100,42 @@ impl ResidentAppServer {
             None
         };
         if !self.prepare_replacement_using(&mut cleanup).await? {
+            if force_override {
+                self.state.request_restart();
+            }
             if let Some(guard) = pending_guard.as_mut() {
                 guard.disarm();
             }
             return Ok(RestartOutcome::Deferred);
         }
+        match self.state.can_restart_now(expected_generation, force_override)? {
+            None => return Ok(RestartOutcome::Settled),
+            Some(false) => {
+                if force_override {
+                    self.state.request_restart();
+                }
+                if let Some(guard) = pending_guard.as_mut() {
+                    guard.disarm();
+                }
+                return Ok(RestartOutcome::Deferred);
+            }
+            Some(true) => {}
+        }
+        // Resolve replacement config BEFORE sealing or stopping the live healthy server (NEW-M4).
+        let (launch_config, pending_id) = self.resolve_launch_config().await?;
+        let mut active_pending_guard = match (pending_guard.take(), pending_id) {
+            (Some(guard), _) => Some(guard),
+            (None, Some(id)) => Some(PendingConfigGuard::new(self, id)),
+            (None, None) => None,
+        };
+        if force_override {
+            self.state.request_restart();
+        }
         let old = match self.state.restart_candidate(expected_generation)? {
             RestartCandidate::NotPending => return Ok(RestartOutcome::Settled),
             RestartCandidate::Busy => {
-                if let Some(guard) = pending_guard.as_mut() {
+                drop(launch_config);
+                if let Some(guard) = active_pending_guard.as_mut() {
                     guard.disarm();
                 }
                 return Ok(RestartOutcome::Deferred);
@@ -116,12 +147,6 @@ impl ResidentAppServer {
         let old_generation = self.state.generation();
         cleanup(old.clone()).await?;
         self.settle_exited_idle_owner(&old, old_generation)?;
-        let (launch_config, pending_id) = self.resolve_launch_config().await?;
-        let mut active_pending_guard = match (pending_guard.take(), pending_id) {
-            (Some(guard), _) => Some(guard),
-            (None, Some(id)) => Some(PendingConfigGuard::new(self, id)),
-            (None, None) => None,
-        };
         let generation_rx = self.forwarder_generation.subscribe();
         let mut recorded_cleanup = None;
         let replacement_start =
@@ -264,7 +289,7 @@ impl ResidentAppServer {
             Selected::Active(config) => Ok((config, None)),
             Selected::Direct(id, config) => Ok((config, Some(id))),
             Selected::Factory(id, factory) => {
-                let mut config = tokio::task::spawn_blocking(move || factory())
+                let mut config = tokio::task::spawn_blocking(move || factory(id))
                     .await
                     .map_err(|error| {
                         self.clear_pending_config_id(id);
@@ -287,6 +312,7 @@ impl ResidentAppServer {
             let dropped = cfg.pending.take();
             drop(dropped);
         }
+        cfg.committed_id = expected_id;
         std::mem::replace(&mut cfg.active, committed)
     }
 
@@ -398,7 +424,7 @@ impl ResidentAppServer {
     pub async fn force_restart_with_factory_if_quiescent(
         &self,
         factory: std::sync::Arc<
-            dyn Fn() -> Result<AppServerConfig, AppServerError> + Send + Sync,
+            dyn Fn(u64) -> Result<AppServerConfig, AppServerError> + Send + Sync,
         >,
     ) -> Result<bool, AppServerError> {
         let outcome = self

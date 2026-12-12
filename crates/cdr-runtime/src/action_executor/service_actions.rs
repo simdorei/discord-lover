@@ -22,7 +22,7 @@ pub(super) struct CodexSelectionState {
 
 #[cfg(windows)]
 pub(super) struct PendingCodexSelection {
-    pub(super) staged_from_generation: u64,
+    pub(super) commit_id: u64,
     pub(super) selection: Option<crate::runtime_paths::selection::CodexSelection>,
     pub(super) paths: crate::runtime_paths::RuntimePaths,
 }
@@ -30,14 +30,15 @@ pub(super) struct PendingCodexSelection {
 #[cfg(windows)]
 impl CodexSelectionState {
     fn sync_with_server(&mut self, server: &cdr_app_server::ResidentAppServer) {
-        let (generation, active_exe) = server.executable_snapshot();
-        if let Some(pending) = &self.pending
-            && generation > pending.staged_from_generation
-            && same_normalized_path(&pending.paths.codex_exe, &active_exe)
-        {
-            let committed = self.pending.take().expect("validated pending selection");
-            self.active_selection = committed.selection;
-            self.active_paths = Some(committed.paths);
+        let committed_id = server.committed_config_id();
+        if let Some(pending) = &self.pending {
+            if committed_id == pending.commit_id && pending.commit_id != 0 {
+                let committed = self.pending.take().expect("validated pending selection");
+                self.active_selection = committed.selection;
+                self.active_paths = Some(committed.paths);
+            } else if committed_id > pending.commit_id {
+                self.pending = None;
+            }
         }
     }
 }
@@ -79,7 +80,7 @@ impl CodexReloadContext {
     }
 
     pub(crate) fn reload_environment(&self) -> Result<BTreeMap<String, String>, ActionError> {
-        verify_armed_env_compatibility(&self.root, &self.env_path)?;
+        let verified_env_text = read_verified_env_text(&self.root, &self.env_path)?;
         let mut env = self.base_environment.clone();
         env.retain(|key, _| {
             !key.eq_ignore_ascii_case("CODEX_EXE") && !key.eq_ignore_ascii_case("CODEX_HOME")
@@ -88,8 +89,9 @@ impl CodexReloadContext {
             env.insert("CODEX_EXE".into(), process_exe.clone());
         }
         let mut file_env = BTreeMap::new();
-        crate::startup::merge_env_file(&mut file_env, &self.env_path)
-            .map_err(|error| ActionError::Invalid(error.to_string()))?;
+        if let Some(text) = verified_env_text {
+            crate::config::merge_env_text(&mut file_env, &text);
+        }
         if let Some((_, value)) = file_env
             .into_iter()
             .find(|(key, _)| key.trim_start_matches('\u{feff}').eq_ignore_ascii_case("CODEX_EXE"))
@@ -143,23 +145,114 @@ impl CodexReloadContext {
     }
 }
 
-fn sha256_file_lower(path: &Path) -> Result<String, ActionError> {
-    let bytes = std::fs::read(path).map_err(|error| {
+const MAX_COMPATIBILITY_REQUIRED_BYTES: usize = 128;
+const MAX_COMPATIBILITY_CONTRACT_BYTES: usize = 16 * 1024;
+const MAX_ENV_FILE_BYTES: usize = 256 * 1024;
+
+fn read_bounded_bytes(path: &Path, limit: usize) -> Result<Vec<u8>, ActionError> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).map_err(|error| {
         ActionError::Invalid(format!(
             "compatibility 계약 검증 중 파일을 읽을 수 없습니다 ({}): {error}",
             path.display()
         ))
     })?;
-    Ok(hex::encode(Sha256::digest(&bytes)))
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            ActionError::Invalid(format!(
+                "compatibility 계약 검증 중 파일 읽기 실패 ({}): {error}",
+                path.display()
+            ))
+        })?;
+    if bytes.len() > limit {
+        return Err(ActionError::Invalid(format!(
+            "파일 크기가 상한({limit}B)을 초과했습니다: {}",
+            path.display()
+        )));
+    }
+    Ok(bytes)
 }
 
-fn verify_armed_env_compatibility(root: &Path, env_path: &Path) -> Result<(), ActionError> {
+fn sha256_bytes_lower(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn sha256_file_stream_lower(path: &Path) -> Result<String, ActionError> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).map_err(|error| {
+        ActionError::Invalid(format!(
+            "compatibility 계약 파일 해시 검증 실패 ({}): {error}",
+            path.display()
+        ))
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0_u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|error| {
+            ActionError::Invalid(format!(
+                "compatibility 계약 파일 읽기 실패 ({}): {error}",
+                path.display()
+            ))
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn comparable_path(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = resolved.to_string_lossy().replace('\\', "/");
+    let stripped = text
+        .strip_prefix("//?/")
+        .or_else(|| text.strip_prefix("//./"))
+        .unwrap_or(&text);
+    stripped.trim_end_matches('/').to_ascii_lowercase()
+}
+
+fn require_contract_path_binding(
+    contract: &serde_json::Value,
+    field: &str,
+    expected: &Path,
+) -> Result<(), ActionError> {
+    let raw = contract
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ActionError::Invalid(format!("compatibility.json에 {field}가 없습니다.")))?;
+    let declared = Path::new(raw);
+    if !declared.is_absolute() || comparable_path(declared) != comparable_path(expected) {
+        return Err(ActionError::Invalid(format!(
+            "compatibility.json의 {field} 바인딩이 실제 런타임 경로와 불일치합니다."
+        )));
+    }
+    Ok(())
+}
+
+/// Reads `.env` once and, when the root is armed with launch compatibility files,
+/// verifies all watchdog bindings and hashes against the exact same bytes (H2).
+#[allow(
+    clippy::too_many_lines,
+    reason = "single-read compatibility contract validation and env verification stay atomic to eliminate TOCTOU"
+)]
+fn read_verified_env_text(root: &Path, env_path: &Path) -> Result<Option<String>, ActionError> {
     let required_path = root.join(".codex_discord_rust.compatibility.required");
     let contract_path = root.join(".codex_discord_rust.compatibility.json");
     let required_exists = required_path.exists();
     let contract_exists = contract_path.exists();
     if !required_exists && !contract_exists {
-        return Ok(());
+        return match std::fs::read_to_string(env_path) {
+            Ok(text) => Ok(Some(text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(ActionError::Invalid(format!(
+                "could not read environment file {}: {error}",
+                env_path.display()
+            ))),
+        };
     }
     if !required_exists || !contract_exists {
         return Err(ActionError::Invalid(
@@ -167,27 +260,76 @@ fn verify_armed_env_compatibility(root: &Path, env_path: &Path) -> Result<(), Ac
                 .into(),
         ));
     }
-    let expected_contract_sha = std::fs::read_to_string(&required_path)
-        .map_err(|error| {
-            ActionError::Invalid(format!(
-                "compatibility.required를 읽을 수 없습니다: {error}"
-            ))
-        })?
+    let required_bytes = read_bounded_bytes(&required_path, MAX_COMPATIBILITY_REQUIRED_BYTES)?;
+    let expected_contract_sha = String::from_utf8(required_bytes)
+        .map_err(|_| ActionError::Invalid("compatibility.required가 UTF-8이 아닙니다.".into()))?
         .trim()
         .to_ascii_lowercase();
-    let actual_contract_sha = sha256_file_lower(&contract_path)?;
-    if actual_contract_sha != expected_contract_sha {
+    let contract_bytes = read_bounded_bytes(&contract_path, MAX_COMPATIBILITY_CONTRACT_BYTES)?;
+    if sha256_bytes_lower(&contract_bytes) != expected_contract_sha {
         return Err(ActionError::Invalid(
             "compatibility.json 해시가 .required와 일치하지 않아 !restart_codex를 중단했습니다."
                 .into(),
         ));
     }
-    let contract_bytes = std::fs::read(&contract_path).map_err(|error| {
-        ActionError::Invalid(format!("compatibility.json을 읽을 수 없습니다: {error}"))
-    })?;
     let contract: serde_json::Value = serde_json::from_slice(&contract_bytes).map_err(|error| {
         ActionError::Invalid(format!("compatibility.json 파싱 실패: {error}"))
     })?;
+    if contract.get("protocol").and_then(serde_json::Value::as_str) != Some("cdr-runtime-launch-v1")
+    {
+        return Err(ActionError::Invalid(
+            "compatibility.json protocol이 cdr-runtime-launch-v1이 아닙니다.".into(),
+        ));
+    }
+    require_contract_path_binding(&contract, "root", root)?;
+    require_contract_path_binding(&contract, "environment_path", env_path)?;
+    for abs_field in ["candidate_path", "database_path", "capability_path"] {
+        let raw = contract
+            .get(abs_field)
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                ActionError::Invalid(format!("compatibility.json에 {abs_field}가 없습니다."))
+            })?;
+        if !Path::new(raw).is_absolute() {
+            return Err(ActionError::Invalid(format!(
+                "compatibility.json의 {abs_field}는 절대 경로여야 합니다."
+            )));
+        }
+    }
+    let current_exe = std::env::current_exe().map_err(|error| {
+        ActionError::Invalid(format!("현재 런타임 경로를 확인할 수 없습니다: {error}"))
+    })?;
+    require_contract_path_binding(&contract, "candidate_path", &current_exe)?;
+    let expected_candidate_sha = contract
+        .get("candidate_sha256")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| {
+            ActionError::Invalid("compatibility.json에 candidate_sha256이 없습니다.".into())
+        })?;
+    if sha256_file_stream_lower(&current_exe)? != expected_candidate_sha {
+        return Err(ActionError::Invalid(
+            "실행 중인 바이너리가 compatibility.json의 candidate_sha256과 불일치합니다.".into(),
+        ));
+    }
+    let cap_path = Path::new(
+        contract
+            .get("capability_path")
+            .and_then(serde_json::Value::as_str)
+            .expect("verified capability_path"),
+    );
+    let expected_cap_sha = contract
+        .get("capability_sha256")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| {
+            ActionError::Invalid("compatibility.json에 capability_sha256이 없습니다.".into())
+        })?;
+    if sha256_file_stream_lower(cap_path)? != expected_cap_sha {
+        return Err(ActionError::Invalid(
+            "capability 파일이 compatibility.json의 capability_sha256과 불일치합니다.".into(),
+        ));
+    }
     let expected_env_sha = contract
         .get("environment_sha256")
         .and_then(serde_json::Value::as_str)
@@ -195,22 +337,40 @@ fn verify_armed_env_compatibility(root: &Path, env_path: &Path) -> Result<(), Ac
         .ok_or_else(|| {
             ActionError::Invalid("compatibility.json에 environment_sha256이 없습니다.".into())
         })?;
-    let actual_env_sha = sha256_file_lower(env_path)?;
-    if actual_env_sha != expected_env_sha {
+    let env_bytes = read_bounded_bytes(env_path, MAX_ENV_FILE_BYTES)?;
+    if sha256_bytes_lower(&env_bytes) != expected_env_sha {
         return Err(ActionError::Invalid(
             "라이브 .env가 armed launch compatibility 계약(environment_sha256)과 불일치합니다. \
              .env를 직접 수정하면 다음 watchdog 재기동이 차단되므로 maintenance 절차로 계약을 갱신한 뒤 재시작하세요."
                 .into(),
         ));
     }
-    Ok(())
+    let env_text = String::from_utf8(env_bytes)
+        .map_err(|_| ActionError::Invalid(".env 파일이 올바른 UTF-8이 아닙니다.".into()))?;
+    Ok(Some(env_text))
 }
 
-#[cfg(windows)]
-fn same_normalized_path(left: &Path, right: &Path) -> bool {
-    left.to_string_lossy()
-        .replace('\\', "/")
-        .eq_ignore_ascii_case(&right.to_string_lossy().replace('\\', "/"))
+#[derive(Clone, Eq, PartialEq)]
+struct PreviewCodexIdentity {
+    codex_exe: String,
+    #[cfg(windows)]
+    version: Option<String>,
+    #[cfg(windows)]
+    primary_sha256: Option<String>,
+}
+
+fn preview_identity(paths: &crate::runtime_paths::RuntimePaths) -> PreviewCodexIdentity {
+    PreviewCodexIdentity {
+        codex_exe: comparable_path(&paths.codex_exe),
+        #[cfg(windows)]
+        version: paths.codex_selection.as_ref().map(|s| s.version.clone()),
+        #[cfg(windows)]
+        primary_sha256: paths
+            .codex_selection
+            .as_ref()
+            .and_then(|s| s.artifacts.first())
+            .map(|a| a.sha256.clone()),
+    }
 }
 
 impl<B: TurnBackend> ActionExecutor<B> {
@@ -244,9 +404,9 @@ impl<B: TurnBackend> ActionExecutor<B> {
                     .flatten()
             });
             if snapshot.healthy
-                && observed
-                    .as_ref()
-                    .is_some_and(|process| same_normalized_path(&process.executable_path, &selection.path))
+                && observed.as_ref().is_some_and(|process| {
+                    comparable_path(&process.executable_path) == comparable_path(&selection.path)
+                })
             {
                 use std::fmt::Write;
                 let _ = write!(
@@ -383,29 +543,35 @@ impl<B: TurnBackend> ActionExecutor<B> {
         let preview_paths = tokio::task::spawn_blocking(move || preview_reload.discover_preview())
             .await
             .map_err(|error| ActionError::Invalid(format!("Codex 재탐색 작업 실패: {error}")))??;
+        let expected_identity = preview_identity(&preview_paths);
         let summary = format_codex_target(&preview_paths);
-        let generation_before = server.generation();
         let factory_reload = Arc::clone(reload);
         #[cfg(windows)]
         let selection_state = Arc::clone(&self.codex_selection_state);
         let factory: Arc<
-            dyn Fn() -> Result<cdr_app_server::AppServerConfig, cdr_app_server::AppServerError>
+            dyn Fn(u64) -> Result<cdr_app_server::AppServerConfig, cdr_app_server::AppServerError>
                 + Send
                 + Sync,
-        > = Arc::new(move || {
+        > = Arc::new(move |commit_id| {
             let (config, paths) = factory_reload
                 .discover_app_server_config()
                 .map_err(|error| cdr_app_server::AppServerError::StartupHeld(error.to_string()))?;
+            if preview_identity(&paths) != expected_identity {
+                return Err(cdr_app_server::AppServerError::StartupHeld(
+                    "Codex binary changed while restart was queued; rerun !restart_codex to confirm the new target."
+                        .to_owned(),
+                ));
+            }
             #[cfg(windows)]
             if let Ok(mut guard) = selection_state.lock() {
                 guard.pending = Some(PendingCodexSelection {
-                    staged_from_generation: generation_before,
+                    commit_id,
                     selection: paths.codex_selection.clone(),
                     paths,
                 });
             }
             #[cfg(not(windows))]
-            let _ = (generation_before, paths);
+            let _ = (commit_id, paths);
             Ok(config)
         });
         let restart_result = server
@@ -428,6 +594,7 @@ impl<B: TurnBackend> ActionExecutor<B> {
             Err(error) => {
                 #[cfg(windows)]
                 if let Ok(mut guard) = self.codex_selection_state.lock() {
+                    guard.sync_with_server(server);
                     guard.pending = None;
                 }
                 Err(error.into())
@@ -476,19 +643,21 @@ impl<B: TurnBackend> ActionExecutor<B> {
     pub(crate) async fn refresh_codex_receipt_best_effort(
         &self,
         server: &cdr_app_server::ResidentAppServer,
-    ) {
+    ) -> bool {
         let snapshot = self.codex_selection_state.lock().ok().and_then(|mut guard| {
             guard.sync_with_server(server);
             guard.active_paths.clone()
         });
         let Some(paths) = snapshot else {
-            return;
+            return false;
         };
         let deadline = std::time::Instant::now() + cdr_app_server::APP_SERVER_STARTUP_TIMEOUT;
-        if let Err(error) =
-            crate::runtime_paths::receipt::write_best_effort(&paths, server, deadline).await
-        {
-            eprintln!("codex_selection_receipt_refresh_failed: {error}");
+        match crate::runtime_paths::receipt::write_best_effort(&paths, server, deadline).await {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("codex_selection_receipt_refresh_failed: {error}");
+                false
+            }
         }
     }
 
@@ -731,18 +900,31 @@ mod reload_tests {
         let dir = tempfile::tempdir().unwrap();
         let env_path = dir.path().join(".env");
         let codex_home = dir.path().join("home");
+        let cap_path = dir.path().join("capabilities.json");
+        let db_path = dir.path().join("discord_mirror.sqlite");
+        let exe_path = std::env::current_exe().unwrap();
         std::fs::write(&env_path, "CODEX_EXE=\n").unwrap();
-        let env_sha = super::sha256_file_lower(&env_path).unwrap();
+        std::fs::write(&cap_path, "{}\n").unwrap();
+        let env_sha = super::sha256_file_stream_lower(&env_path).unwrap();
+        let cap_sha = super::sha256_file_stream_lower(&cap_path).unwrap();
+        let exe_sha = super::sha256_file_stream_lower(&exe_path).unwrap();
 
         let contract_path = dir.path().join(".codex_discord_rust.compatibility.json");
         let required_path = dir.path().join(".codex_discord_rust.compatibility.required");
         let contract = serde_json::json!({
             "protocol": "cdr-runtime-launch-v1",
+            "root": dir.path(),
+            "candidate_path": exe_path,
+            "candidate_sha256": exe_sha,
+            "environment_path": env_path,
             "environment_sha256": env_sha,
+            "capability_path": cap_path,
+            "capability_sha256": cap_sha,
+            "database_path": db_path,
         })
         .to_string();
         std::fs::write(&contract_path, &contract).unwrap();
-        let contract_sha = super::sha256_file_lower(&contract_path).unwrap();
+        let contract_sha = super::sha256_file_stream_lower(&contract_path).unwrap();
         std::fs::write(&required_path, format!("{contract_sha}\n")).unwrap();
 
         let ctx = CodexReloadContext::new(
@@ -754,7 +936,7 @@ mod reload_tests {
         )
         .with_process_codex_exe(None);
 
-        // Matching armed .env passes cleanly.
+        // Matching armed .env and watchdog contract bindings pass cleanly.
         assert!(ctx.reload_environment().is_ok());
 
         // Direct unverified edit to armed .env fails closed (H2).

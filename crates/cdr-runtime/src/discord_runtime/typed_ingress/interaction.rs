@@ -69,6 +69,7 @@ pub(super) struct DiscordInteractionHandler {
     qa_enabled: bool,
     resources: InteractionResources,
     settings_resolver: crate::settings_binding::SettingsTargetResolver,
+    generation_rx: watch::Receiver<u64>,
     agy: Option<crate::agy::routing::AgyRouting>,
 }
 
@@ -79,6 +80,7 @@ impl DiscordInteractionHandler {
             qa_enabled: context.config.qa_commands,
             resources: context.interaction.clone(),
             settings_resolver: context.executor.settings_resolver(),
+            generation_rx: context.server.subscribe_generation(),
             agy: context.agy.clone(),
         }
     }
@@ -163,13 +165,20 @@ impl InteractionHandler for DiscordInteractionHandler {
                 &mut policy,
                 &handler.resources.ingress_db,
             )?;
+            let live_generation = *handler.generation_rx.borrow();
             let autocomplete = handler
                 .resources
                 .autocomplete
                 .read()
                 .map_or_else(
                     |_| Arc::new(AutocompleteCatalog::default()),
-                    |g| Arc::clone(&g.catalog),
+                    |g| {
+                        if live_generation > 0 && g.generation != live_generation {
+                            Arc::new(AutocompleteCatalog::default())
+                        } else {
+                            Arc::clone(&g.catalog)
+                        }
+                    },
                 );
             let dispatcher = InteractionDispatcher::new(
                 api,

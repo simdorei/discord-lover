@@ -1,7 +1,7 @@
 //! Independent best-effort live progress card worker for Discord-originated Codex turns.
 //! Subscribes to `ResidentAppServer` notifications without touching `completion_worker`,
 //! `delivery_outbox`, `commentary_outbox`, or `session_mirror`.
-use crate::agy::progress::Card;
+use crate::agy::progress::{Card, redact_sensitive_text};
 use cdr_app_server::{
     Notification, ResidentAppServer, ResidentNotificationEvent, extract_thread_id, extract_turn_id,
     outcomes::{TurnStatus, parse_turn_completion},
@@ -39,9 +39,11 @@ const STARTING_CONFIRM_RETRY: Duration = Duration::from_millis(250);
 const STALE_RECONCILE_AGE: Duration = Duration::from_mins(1);
 const MAX_TRACKED_TURNS: usize = 64;
 const MAX_IGNORED_TURNS: usize = 128;
-const MAX_CLEANUP_QUEUE: usize = 128;
+const MAX_CLEANUP_QUEUE: usize = 256;
 const MAX_CLEANUP_ATTEMPTS: u8 = 3;
 const CLEANUP_RETRY_DELAY: Duration = Duration::from_secs(2);
+const CLEANUP_CONCURRENCY: usize = 4;
+const CLEANUP_BATCH_BUDGET: Duration = Duration::from_millis(2500);
 const MAX_CREATE_FAILURES: u8 = 3;
 const MAX_EDIT_FAILURES: u8 = 5;
 const MAX_BURST_DRAIN: usize = 64;
@@ -195,6 +197,13 @@ enum TurnLookup {
     Error,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveEditState {
+    Active,
+    Paused,
+    DisabledPermanent,
+}
+
 struct TrackedTurn {
     channel: u64,
     generation: u64,
@@ -208,7 +217,7 @@ struct TrackedTurn {
     last_event: Instant,
     create_failures: u8,
     edit_failures: u8,
-    edit_disabled: bool,
+    edit_state: LiveEditState,
 }
 
 struct CleanupItem {
@@ -240,12 +249,12 @@ impl TrackedTurn {
             last_event: now,
             create_failures: 0,
             edit_failures: 0,
-            edit_disabled: false,
+            edit_state: LiveEditState::Active,
         }
     }
 
     fn next_flush(&self, edit_interval: Duration, tick_interval: Duration) -> Option<Instant> {
-        if self.edit_disabled {
+        if self.edit_state != LiveEditState::Active {
             return None;
         }
         if self.message_id.is_none() {
@@ -271,8 +280,18 @@ impl TrackedTurn {
         )
     }
 
-    fn can_edit_open_card(&self) -> Option<u64> {
-        (!self.edit_disabled).then_some(self.message_id).flatten()
+    fn can_live_edit_open_card(&self) -> Option<u64> {
+        (self.edit_state == LiveEditState::Active)
+            .then_some(self.message_id)
+            .flatten()
+    }
+
+    /// Even when repeated transient errors pause live progress updates, terminal
+    /// cleanup (completion/restart/eviction/shutdown) still attempts finalization (M17).
+    fn can_finalize_open_card(&self) -> Option<u64> {
+        (self.edit_state != LiveEditState::DisabledPermanent)
+            .then_some(self.message_id)
+            .flatten()
     }
 }
 
@@ -296,71 +315,6 @@ fn path_basename(raw: &str) -> Option<String> {
         .next()
         .filter(|segment| !segment.is_empty())
         .map(str::to_owned)
-}
-
-fn redact_sensitive_text(raw: &str) -> String {
-    let mut out = Vec::new();
-    let mut redact_next = false;
-    for token in raw.split_whitespace() {
-        if redact_next {
-            out.push("[REDACTED]".to_owned());
-            redact_next = false;
-            continue;
-        }
-        let lower = token.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "bearer"
-                | "--token"
-                | "--api-key"
-                | "--apikey"
-                | "--password"
-                | "--passwd"
-                | "--secret"
-                | "--auth"
-                | "-p"
-        ) {
-            out.push(token.to_owned());
-            redact_next = true;
-            continue;
-        }
-        if let Some((key, val)) = token.split_once('=') {
-            let key_lower = key.trim_start_matches('-').to_ascii_lowercase();
-            if !val.is_empty()
-                && (key_lower.contains("token")
-                    || key_lower.contains("secret")
-                    || key_lower.contains("password")
-                    || key_lower.contains("passwd")
-                    || key_lower.contains("apikey")
-                    || key_lower.contains("api_key")
-                    || key_lower.contains("api-key")
-                    || key_lower == "auth"
-                    || key_lower == "authorization")
-            {
-                out.push(format!("{key}=[REDACTED]"));
-                continue;
-            }
-        }
-        if let Some(scheme_pos) = token.find("://")
-            && let Some(at_rel) = token[scheme_pos + 3..].find('@')
-        {
-            let rest = &token[scheme_pos + 3 + at_rel + 1..];
-            out.push(format!("{}://[REDACTED]@{rest}", &token[..scheme_pos]));
-            continue;
-        }
-        let cleaned = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';'));
-        if (cleaned.starts_with("sk-") && cleaned.len() >= 16)
-            || (cleaned.starts_with("ghp_") && cleaned.len() >= 16)
-            || (cleaned.starts_with("github_pat_") && cleaned.len() >= 16)
-            || (cleaned.starts_with("AIza") && cleaned.len() >= 20)
-            || (cleaned.starts_with("xox") && cleaned.len() >= 16)
-        {
-            out.push("[REDACTED]".to_owned());
-            continue;
-        }
-        out.push(token.to_owned());
-    }
-    out.join(" ")
 }
 
 fn opt_redacted_str(value: &Value, key: &str) -> Option<String> {
@@ -678,6 +632,60 @@ async fn lookup_turn_channel(
     }
 }
 
+async fn run_cleanup_chunks(
+    batch: &[CleanupItem],
+    transport: &dyn ProgressTransport,
+    deadline: Instant,
+    mut shutdown: Option<&mut watch::Receiver<bool>>,
+) -> HashMap<usize, EditOutcome> {
+    let completed = Arc::new(std::sync::Mutex::new(Vec::with_capacity(batch.len())));
+    let mut offset = 0usize;
+    for chunk in batch.chunks(CLEANUP_CONCURRENCY) {
+        let Some(remaining_budget) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining_budget.is_zero() || shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+            break;
+        }
+        let futs: Vec<_> = chunk
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let channel = item.channel;
+                let message_id = item.message_id;
+                let text = item.text.as_str();
+                let completed_inner = Arc::clone(&completed);
+                let item_index = offset + idx;
+                async move {
+                    let outcome = transport.edit(channel, message_id, text).await;
+                    if let Ok(mut guard) = completed_inner.lock() {
+                        guard.push((item_index, outcome));
+                    }
+                }
+            })
+            .collect();
+        let stop_loop = if let Some(rx) = shutdown.as_deref_mut() {
+            tokio::select! {
+                biased;
+                () = wait_shutdown(rx) => true,
+                result = tokio::time::timeout(remaining_budget, futures_util::future::join_all(futs)) => result.is_err(),
+            }
+        } else {
+            tokio::time::timeout(remaining_budget, futures_util::future::join_all(futs))
+                .await
+                .is_err()
+        };
+        offset += chunk.len();
+        if stop_loop {
+            break;
+        }
+    }
+    completed
+        .lock()
+        .map(|guard| guard.iter().copied().collect())
+        .unwrap_or_default()
+}
+
 struct WorkerState {
     db_path: PathBuf,
     open_delay: Duration,
@@ -728,15 +736,30 @@ impl WorkerState {
     }
 
     fn enqueue_cleanup(&mut self, channel: u64, message_id: u64, text: String) {
-        if self
+        if let Some(existing) = self
             .cleanup_queue
-            .iter()
-            .any(|item| item.channel == channel && item.message_id == message_id)
+            .iter_mut()
+            .find(|item| item.channel == channel && item.message_id == message_id)
         {
+            existing.text = text;
+            existing.next_attempt = Instant::now();
             return;
         }
-        while self.cleanup_queue.len() >= MAX_CLEANUP_QUEUE {
-            self.cleanup_queue.pop_front();
+        if self.cleanup_queue.len() >= MAX_CLEANUP_QUEUE {
+            // Prefer evicting an already-retried item over a fresh unattempted card (M17).
+            if let Some(pos) = self.cleanup_queue.iter().position(|item| item.attempts > 0) {
+                if let Some(dropped) = self.cleanup_queue.remove(pos) {
+                    eprintln!(
+                        "codex_progress_cleanup_evicted channel={} message_id={} attempts={}",
+                        dropped.channel, dropped.message_id, dropped.attempts
+                    );
+                }
+            } else if let Some(dropped) = self.cleanup_queue.pop_front() {
+                eprintln!(
+                    "codex_progress_cleanup_evicted channel={} message_id={} attempts={}",
+                    dropped.channel, dropped.message_id, dropped.attempts
+                );
+            }
         }
         self.cleanup_queue.push_back(CleanupItem {
             channel,
@@ -753,59 +776,107 @@ impl WorkerState {
         shutdown: &mut watch::Receiver<bool>,
         limit: usize,
     ) {
+        if *shutdown.borrow() || self.cleanup_queue.is_empty() {
+            return;
+        }
         let now = Instant::now();
-        let mut processed = 0;
-        let queue_len = self.cleanup_queue.len();
-        for _ in 0..queue_len {
-            if processed >= limit || *shutdown.borrow() {
-                break;
+        let mut batch = Vec::new();
+        let mut deferred = VecDeque::new();
+        while let Some(item) = self.cleanup_queue.pop_front() {
+            if batch.len() < limit && item.next_attempt <= now {
+                batch.push(item);
+            } else {
+                deferred.push_back(item);
             }
-            let Some(mut item) = self.cleanup_queue.pop_front() else {
-                break;
-            };
-            if item.next_attempt > now {
-                self.cleanup_queue.push_back(item);
-                continue;
+        }
+        self.cleanup_queue = deferred;
+        if batch.is_empty() {
+            return;
+        }
+        // Run cleanup edits in bounded concurrent chunks under one total batch budget (M18).
+        let results = run_cleanup_chunks(
+            &batch,
+            transport,
+            Instant::now() + CLEANUP_BATCH_BUDGET,
+            Some(shutdown),
+        )
+        .await;
+        let mut unattempted = Vec::new();
+        for (idx, mut item) in batch.into_iter().enumerate() {
+            match results.get(&idx).copied() {
+                Some(EditOutcome::Ok | EditOutcome::Permanent) => {}
+                Some(EditOutcome::Transient) => {
+                    if item.attempts + 1 < MAX_CLEANUP_ATTEMPTS {
+                        item.attempts += 1;
+                        item.next_attempt = Instant::now() + CLEANUP_RETRY_DELAY;
+                        self.cleanup_queue.push_back(item);
+                    }
+                }
+                None => {
+                    // Interrupted by batch budget or shutdown: preserve unattempted ID (M17).
+                    unattempted.push(item);
+                }
             }
-            processed += 1;
-            let Some(outcome) = cancellable(
-                shutdown,
-                transport.edit(item.channel, item.message_id, &item.text),
-            )
-            .await
-            else {
-                self.cleanup_queue.push_front(item);
-                return;
-            };
-            if outcome == EditOutcome::Transient && item.attempts + 1 < MAX_CLEANUP_ATTEMPTS {
-                item.attempts += 1;
-                item.next_attempt = Instant::now() + CLEANUP_RETRY_DELAY;
-                self.cleanup_queue.push_back(item);
-            }
+        }
+        for item in unattempted.into_iter().rev() {
+            self.cleanup_queue.push_front(item);
         }
     }
 
     async fn drain_cleanup_on_shutdown(&mut self, transport: &dyn ProgressTransport) {
         let remaining = std::mem::take(&mut self.turns);
         for (_, turn) in remaining {
-            if let Some(message_id) = turn.can_edit_open_card() {
+            if let Some(message_id) = turn.can_finalize_open_card() {
                 let text = turn.card.finished("⚠️ 봇 종료로 진행 표시 종료");
                 self.enqueue_cleanup(turn.channel, message_id, text);
             }
         }
         let deadline = Instant::now() + SHUTDOWN_CLEANUP_TIMEOUT;
-        while let Some(item) = self.cleanup_queue.pop_front() {
-            let Some(remaining_budget) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            if remaining_budget.is_zero() {
+        while !self.cleanup_queue.is_empty() && Instant::now() < deadline {
+            let batch: Vec<CleanupItem> = self
+                .cleanup_queue
+                .drain(..self.cleanup_queue.len().min(MAX_CLEANUP_PER_BATCH))
+                .collect();
+            let results = run_cleanup_chunks(&batch, transport, deadline, None).await;
+            let mut requeued = false;
+            let mut unattempted = Vec::new();
+            for (idx, mut item) in batch.into_iter().enumerate() {
+                match results.get(&idx).copied() {
+                    Some(EditOutcome::Ok | EditOutcome::Permanent) => {}
+                    Some(EditOutcome::Transient) if item.attempts + 1 < MAX_CLEANUP_ATTEMPTS => {
+                        item.attempts += 1;
+                        self.cleanup_queue.push_back(item);
+                        requeued = true;
+                    }
+                    Some(EditOutcome::Transient) => {
+                        eprintln!(
+                            "codex_progress_shutdown_cleanup_failed channel={} message_id={}",
+                            item.channel, item.message_id
+                        );
+                    }
+                    None => unattempted.push(item),
+                }
+            }
+            for item in unattempted.into_iter().rev() {
+                self.cleanup_queue.push_front(item);
+            }
+            if Instant::now() >= deadline {
                 break;
             }
-            let _ = tokio::time::timeout(
-                remaining_budget,
-                transport.edit(item.channel, item.message_id, &item.text),
-            )
-            .await;
+            if requeued {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        if !self.cleanup_queue.is_empty() {
+            let pending_ids: Vec<u64> = self
+                .cleanup_queue
+                .iter()
+                .map(|item| item.message_id)
+                .collect();
+            eprintln!(
+                "codex_progress_shutdown_cleanup_incomplete remaining={} message_ids={pending_ids:?}",
+                pending_ids.len()
+            );
         }
     }
 
@@ -821,7 +892,7 @@ impl WorkerState {
         self.active_generation = Some(next_generation);
         // Filter open cards first and preserve every open card in the bounded cleanup queue (M17).
         for (_, turn) in previous {
-            if let Some(message_id) = turn.can_edit_open_card() {
+            if let Some(message_id) = turn.can_finalize_open_card() {
                 let text = turn
                     .card
                     .finished("⚠️ Codex 연결 재시작으로 진행 표시 종료");
@@ -928,7 +999,7 @@ impl WorkerState {
             };
             self.ignored.remove(&key);
             if let Some(turn) = self.turns.remove(&key)
-                && let Some(message_id) = turn.can_edit_open_card()
+                && let Some(message_id) = turn.can_finalize_open_card()
             {
                 let text = turn.card.finished(headline);
                 match cancellable(shutdown, transport.edit(turn.channel, message_id, &text)).await {
@@ -1032,7 +1103,7 @@ impl WorkerState {
                 .min_by_key(|(_, entry)| entry.last_event)
                 .map(|(k, _)| k.clone())
             && let Some(evicted) = self.turns.remove(&oldest)
-            && let Some(message_id) = evicted.can_edit_open_card()
+            && let Some(message_id) = evicted.can_finalize_open_card()
         {
             let text = evicted.card.finished("ℹ️ Codex 진행 카드 정리");
             self.enqueue_cleanup(evicted.channel, message_id, text);
@@ -1080,7 +1151,7 @@ impl WorkerState {
             let Some(turn) = self.turns.get(&key) else {
                 continue;
             };
-            if turn.edit_disabled {
+            if turn.edit_state != LiveEditState::Active {
                 continue;
             }
             let message_id = turn.message_id;
@@ -1164,11 +1235,11 @@ impl WorkerState {
                             EditOutcome::Transient => {
                                 entry.edit_failures = entry.edit_failures.saturating_add(1);
                                 if entry.edit_failures >= MAX_EDIT_FAILURES {
-                                    entry.edit_disabled = true;
+                                    entry.edit_state = LiveEditState::Paused;
                                 }
                             }
                             EditOutcome::Permanent => {
-                                entry.edit_disabled = true;
+                                entry.edit_state = LiveEditState::DisabledPermanent;
                             }
                         }
                     }
@@ -1211,23 +1282,19 @@ impl WorkerState {
                 Err(()) => finished_keys.push((key, "⚠️ Codex 연결 재시작으로 진행 표시 종료")),
             }
         }
+        // M18: decouple state reconciliation from serial Discord HTTP by enqueueing
+        // finalized turns into cleanup_queue and draining one bounded concurrent batch.
         for (key, headline) in finished_keys {
             if let Some(turn) = self.turns.remove(&key)
-                && let Some(message_id) = turn.can_edit_open_card()
+                && let Some(message_id) = turn.can_finalize_open_card()
             {
                 let text = turn.card.finished(headline);
-                match cancellable(shutdown, transport.edit(turn.channel, message_id, &text)).await {
-                    Some(EditOutcome::Ok | EditOutcome::Permanent) => {}
-                    Some(EditOutcome::Transient) | None => {
-                        self.enqueue_cleanup(turn.channel, message_id, text);
-                        if *shutdown.borrow() {
-                            return;
-                        }
-                    }
-                }
+                self.enqueue_cleanup(turn.channel, message_id, text);
             }
         }
         self.reconcile_needed = false;
+        self.drain_cleanup_batch(transport, shutdown, MAX_CLEANUP_PER_BATCH)
+            .await;
     }
 
     async fn handle_tick(
@@ -1247,7 +1314,7 @@ impl WorkerState {
         self.reconcile_turns_if_needed(server, transport, shutdown)
             .await;
         for turn in self.turns.values_mut() {
-            if turn.can_edit_open_card().is_some() {
+            if turn.can_live_edit_open_card().is_some() {
                 turn.dirty = true;
             }
         }
@@ -2482,5 +2549,23 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn redact_sensitive_text_covers_headers_quotes_urls_json_and_split_tokens() {
+        let header_cmd = r#"curl -H "Authorization: Bearer super-secret-jwt" -H "X-Api-Key: k999" "https://alice:p@ssword@api.example.com/v1""#;
+        let redacted = redact_sensitive_text(header_cmd);
+        assert!(redacted.contains("curl"), "{redacted}");
+        assert!(redacted.contains("api.example.com/v1"), "{redacted}");
+        assert!(!redacted.contains("super-secret-jwt"), "{redacted}");
+        assert!(!redacted.contains("k999"), "{redacted}");
+        assert!(!redacted.contains("p@ssword"), "{redacted}");
+
+        let quoted = r#"tool --password "multi word secret" --api_key="a=b c" {"token": "tok-value"}"#;
+        let redacted_q = redact_sensitive_text(quoted);
+        assert!(redacted_q.contains("tool"), "{redacted_q}");
+        assert!(!redacted_q.contains("multi word secret"), "{redacted_q}");
+        assert!(!redacted_q.contains("a=b c"), "{redacted_q}");
+        assert!(!redacted_q.contains("tok-value"), "{redacted_q}");
     }
 }

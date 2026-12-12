@@ -39,6 +39,7 @@ pub(super) async fn build_executor(
     (
         Arc<QueueCoordinator<AppServerTurnBackend>>,
         Arc<ActionExecutor<AppServerTurnBackend>>,
+        u64,
     ),
     DiscordRuntimeError,
 > {
@@ -89,20 +90,26 @@ pub(super) async fn build_executor(
         }
     };
     eprintln!("rust_queue_recovery: {recovery:?}");
+    let mut receipt_synced_generation = server.generation();
     if stabilize_after_queue_recovery(server.as_ref()).await? {
-        eprintln!(
-            "rust_queue_recovery_app_server_restarted generation={}",
-            server.generation()
-        );
+        let post_gen = server.generation();
+        eprintln!("rust_queue_recovery_app_server_restarted generation={post_gen}");
         #[cfg(windows)]
         {
             let deadline = std::time::Instant::now() + cdr_app_server::APP_SERVER_STARTUP_TIMEOUT;
-            if let Err(error) =
-                crate::runtime_paths::receipt::write_best_effort(paths, server.as_ref(), deadline)
-                    .await
+            match crate::runtime_paths::receipt::write_best_effort(paths, server.as_ref(), deadline)
+                .await
             {
-                eprintln!("rust_queue_recovery_receipt_refresh_failed: {error}");
+                Ok(()) => receipt_synced_generation = post_gen,
+                Err(error) => {
+                    eprintln!("rust_queue_recovery_receipt_refresh_failed: {error}");
+                    receipt_synced_generation = 0;
+                }
             }
+        }
+        #[cfg(not(windows))]
+        {
+            receipt_synced_generation = post_gen;
         }
     }
     let pro = Arc::new(
@@ -141,7 +148,7 @@ pub(super) async fn build_executor(
     if recovered_intakes != 0 {
         eprintln!("rust_prompt_intake_startup_recovered: {recovered_intakes}");
     }
-    Ok((queue, executor))
+    Ok((queue, executor, receipt_synced_generation))
 }
 
 fn reconcile_bridge_state(
