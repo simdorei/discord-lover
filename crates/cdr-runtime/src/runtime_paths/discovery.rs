@@ -52,16 +52,21 @@ pub fn discover_inputs(
     for root in &local_roots {
         local_app_candidates.extend(executables_below(root)?);
     }
-    let path_candidates = environment_value(environment, "PATH")?
+    let path_dirs: Vec<PathBuf> = environment_value(environment, "PATH")?
         .into_iter()
         .flat_map(|raw| env::split_paths(raw))
         .filter(|directory| allowed_path_entry(directory))
+        .collect();
+    let mut path_candidates: Vec<PathBuf> = path_dirs
+        .iter()
         .map(|directory| directory.join(executable_name()))
         .map(|candidate| observed_file(&candidate).map(|exists| exists.then_some(candidate)))
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .flatten()
         .collect();
+    #[cfg(windows)]
+    path_candidates.extend(npm_codex_candidates(environment, &user_home, &path_dirs)?);
     Ok(PathInputs::new(
         root,
         user_home,
@@ -108,6 +113,45 @@ fn executables_below(root: &Path) -> Result<Vec<PathBuf>, PathDiscoveryError> {
         }
     }
     Ok(output)
+}
+
+#[cfg(windows)]
+fn npm_codex_candidates(
+    environment: &BTreeMap<String, String>,
+    user_home: &Path,
+    path_dirs: &[PathBuf],
+) -> Result<Vec<PathBuf>, PathDiscoveryError> {
+    const ARCH_SUFFIXES: &[&str] = if cfg!(target_arch = "aarch64") {
+        &[
+            "node_modules/@openai/codex/node_modules/@openai/codex-win32-arm64/vendor/aarch64-pc-windows-msvc/bin/codex.exe",
+            "node_modules/@openai/codex-win32-arm64/vendor/aarch64-pc-windows-msvc/bin/codex.exe",
+        ]
+    } else {
+        &[
+            "node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe",
+            "node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe",
+        ]
+    };
+    let mut prefixes = Vec::new();
+    if let Some(appdata) = first_path(environment, &["APPDATA"])? {
+        prefixes.push(appdata.join("npm"));
+    }
+    prefixes.push(user_home.join("AppData/Roaming/npm"));
+    prefixes.extend(path_dirs.iter().cloned());
+
+    let mut candidates = Vec::new();
+    for prefix in prefixes {
+        if !prefix.join("node_modules").is_dir() {
+            continue;
+        }
+        for suffix in ARCH_SUFFIXES {
+            let candidate = prefix.join(suffix);
+            if observed_file(&candidate)? {
+                candidates.push(candidate);
+            }
+        }
+    }
+    Ok(candidates)
 }
 
 #[cfg(windows)]
@@ -257,5 +301,40 @@ mod tests {
         ] {
             assert!(!allowed_path_entry(Path::new(bad)), "should reject {bad}");
         }
+    }
+
+    #[test]
+    fn windows_discovery_finds_global_npm_codex_candidates_when_codex_exe_is_blank() {
+        let dir = tempfile::tempdir().unwrap();
+        let appdata = dir.path().join("AppData/Roaming");
+        let nested = appdata
+            .join("npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe");
+        fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        fs::write(&nested, b"stub").unwrap();
+
+        let custom_prefix = dir.path().join("custom-npm");
+        let hoisted = custom_prefix
+            .join("node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe");
+        fs::create_dir_all(hoisted.parent().unwrap()).unwrap();
+        fs::write(&hoisted, b"stub").unwrap();
+
+        let env = BTreeMap::from([
+            ("USERPROFILE".into(), dir.path().display().to_string()),
+            ("APPDATA".into(), appdata.display().to_string()),
+            ("PATH".into(), custom_prefix.display().to_string()),
+            ("CODEX_EXE".into(), String::new()),
+        ]);
+        let inputs = discover_inputs(&env, dir.path().to_owned()).unwrap();
+        assert!(inputs.path_candidates.contains(&nested));
+        assert!(inputs.path_candidates.contains(&hoisted));
+
+        let auto_env = BTreeMap::from([
+            ("USERPROFILE".into(), dir.path().display().to_string()),
+            ("APPDATA".into(), appdata.display().to_string()),
+            ("PATH".into(), custom_prefix.display().to_string()),
+            ("CODEX_EXE".into(), "auto".into()),
+        ]);
+        let auto_inputs = discover_inputs(&auto_env, dir.path().to_owned()).unwrap();
+        assert!(auto_inputs.path_candidates.is_empty());
     }
 }
