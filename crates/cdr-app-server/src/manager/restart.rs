@@ -91,7 +91,11 @@ impl ResidentAppServer {
                 }
                 PendingConfigSource::Factory(factory) => PendingConfigSource::Factory(factory),
             };
-            let id = self.config.lock().expect("resident config lock").stage(source);
+            let id = self
+                .config
+                .lock()
+                .expect("resident config lock")
+                .stage(source);
             Some(PendingConfigGuard::new(self, id))
         } else {
             if let Some(outcome) = self.unneeded_restart(expected_generation, forced_generation) {
@@ -100,22 +104,25 @@ impl ResidentAppServer {
             None
         };
         if !self.prepare_replacement_using(&mut cleanup).await? {
-            if force_override {
-                self.state.request_restart();
-            }
             if let Some(guard) = pending_guard.as_mut() {
+                self.state.request_config_restart(guard.id);
                 guard.disarm();
+            } else if force_override {
+                self.state.request_restart();
             }
             return Ok(RestartOutcome::Deferred);
         }
-        match self.state.can_restart_now(expected_generation, force_override)? {
+        match self
+            .state
+            .can_restart_now(expected_generation, force_override)?
+        {
             None => return Ok(RestartOutcome::Settled),
             Some(false) => {
-                if force_override {
-                    self.state.request_restart();
-                }
                 if let Some(guard) = pending_guard.as_mut() {
+                    self.state.request_config_restart(guard.id);
                     guard.disarm();
+                } else if force_override {
+                    self.state.request_restart();
                 }
                 return Ok(RestartOutcome::Deferred);
             }
@@ -129,7 +136,11 @@ impl ResidentAppServer {
             (None, None) => None,
         };
         if force_override {
-            self.state.request_restart();
+            if let Some(guard) = active_pending_guard.as_ref() {
+                self.state.request_config_restart(guard.id);
+            } else {
+                self.state.request_restart();
+            }
         }
         let old = match self.state.restart_candidate(expected_generation)? {
             RestartCandidate::NotPending => return Ok(RestartOutcome::Settled),
@@ -293,9 +304,13 @@ impl ResidentAppServer {
                     .await
                     .map_err(|error| {
                         self.clear_pending_config_id(id);
+                        self.state.cancel_config_restart(id);
                         AppServerError::StartupHeld(format!("config reload join failed: {error}"))
                     })?
-                    .inspect_err(|_| self.clear_pending_config_id(id))?;
+                    .inspect_err(|_| {
+                        self.clear_pending_config_id(id);
+                        self.state.cancel_config_restart(id);
+                    })?;
                 config.startup_deadline = None;
                 Ok((config, Some(id)))
             }

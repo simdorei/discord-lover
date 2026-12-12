@@ -97,6 +97,14 @@ impl ClientLifecycle {
         }
     }
 
+    pub(crate) fn is_quiescent<F>(&self, check: F) -> bool
+    where
+        F: FnOnce() -> bool,
+    {
+        let state = self.state.lock().expect("client lifecycle lock");
+        state.in_flight == 0 && check()
+    }
+
     pub(crate) fn seal_if_quiescent<F>(&self, check: F) -> bool
     where
         F: FnOnce() -> bool,

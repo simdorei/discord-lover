@@ -136,6 +136,7 @@ pub async fn run(
     let codex_reload = crate::action_executor::CodexReloadContext::new(
         root.clone(),
         env_path.to_owned(),
+        paths.mirror_db.clone(),
         environment.clone(),
         paths.codex_home.clone(),
         config.headless_computer_use,
@@ -536,13 +537,13 @@ async fn run_autocomplete_refresh(
     let initial_gen = *generation_rx.borrow_and_update();
     let mut synced_generation = autocomplete.read().map_or(0, |guard| guard.generation);
     let mut receipt_generation = initial_receipt_generation;
-    let mut pending_target =
-        if initial_gen > 0 && (initial_gen > synced_generation || initial_gen > receipt_generation)
-        {
-            Some(initial_gen)
-        } else {
-            None
-        };
+    let mut pending_target = if initial_gen > 0
+        && (initial_gen > synced_generation || initial_gen > receipt_generation)
+    {
+        Some(initial_gen)
+    } else {
+        None
+    };
     let mut retry_index: usize = 0;
 
     loop {
@@ -556,31 +557,35 @@ async fn run_autocomplete_refresh(
                 guard.generation = target;
                 guard.catalog = Arc::new(crate::discord_dispatch::AutocompleteCatalog::default());
             }
-            let mut generation_bumped = None;
             #[cfg(windows)]
-            if receipt_generation < target {
-                tokio::select! {
-                    biased;
-                    _ = shutdown.changed() => return,
-                    res = generation_rx.changed() => {
-                        if res.is_err() { return; }
-                        let observed = *generation_rx.borrow_and_update();
-                        if observed > target {
-                            generation_bumped = Some(observed);
+            let generation_bumped = {
+                let mut bumped = None;
+                if receipt_generation < target {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => return,
+                        res = generation_rx.changed() => {
+                            if res.is_err() { return; }
+                            let observed = *generation_rx.borrow_and_update();
+                            if observed > target {
+                                bumped = Some(observed);
+                            }
                         }
-                    }
-                    ok = executor.refresh_codex_receipt_best_effort(&server) => {
-                        if ok && server.generation() == target {
-                            receipt_generation = target;
+                        ok = executor.refresh_codex_receipt_best_effort(&server) => {
+                            if ok && server.generation() == target {
+                                receipt_generation = target;
+                            }
                         }
                     }
                 }
-            }
+                bumped
+            };
             #[cfg(not(windows))]
-            {
+            let generation_bumped: Option<u64> = {
                 let _ = &executor;
                 receipt_generation = target;
-            }
+                None
+            };
             if let Some(newer) = generation_bumped {
                 pending_target = Some(newer);
                 retry_index = 0;

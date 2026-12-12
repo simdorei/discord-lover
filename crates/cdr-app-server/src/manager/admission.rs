@@ -19,12 +19,20 @@ pub(super) struct ResidentState {
     restart_signal: watch::Sender<Option<u64>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RestartReason {
+    None,
+    ConfigOnly(u64),
+    Unconditional,
+}
+
 pub(super) struct ResidentStateInner {
     pub(super) client: Option<AppServerClient>,
     replacement_cleanup: Option<ReplacementCleanup>,
     pub(super) generation: u64,
     quarantined: bool,
     pub(super) restart_pending: bool,
+    pub(super) restart_reason: RestartReason,
     pub(super) accepting: bool,
     pub(super) close_state: ResidentCloseState,
     pub(super) settled_dead_work: Option<DeadGenerationWork>,
@@ -81,6 +89,7 @@ impl ResidentState {
                 generation: 1,
                 quarantined: false,
                 restart_pending: false,
+                restart_reason: RestartReason::None,
                 accepting: true,
                 close_state: ResidentCloseState::Open,
                 settled_dead_work: None,

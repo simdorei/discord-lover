@@ -206,3 +206,61 @@ async fn failing_factory_leaves_healthy_live_server_untouched_and_unsealed() {
     assert_eq!(server.committed_config_id(), 0);
     server.close().await.expect("close resident");
 }
+
+#[tokio::test]
+async fn deferred_failing_factory_cancels_manual_restart_and_preserves_healthy_server() {
+    let initial = helper_config();
+    let server = ResidentAppServer::start(initial)
+        .await
+        .expect("start resident");
+    let before = server.lifecycle_snapshot().await;
+    assert_eq!(before.generation, 1);
+
+    // Hold an in-flight admission so the factory restart is deferred.
+    let admitted = server
+        .state
+        .admit_request(None)
+        .expect("admit live operation");
+    let deferred = timeout(
+        TEST_TIMEOUT,
+        server.force_restart_with_factory_if_quiescent(std::sync::Arc::new(|_id| {
+            Err(crate::AppServerError::StartupHeld(
+                "deferred preview drift".to_owned(),
+            ))
+        })),
+    )
+    .await
+    .expect("deferred factory request timed out")
+    .expect("deferred request should return Ok(false)");
+    assert!(!deferred);
+    assert!(server.lifecycle_snapshot().await.restart_pending);
+    drop(admitted);
+
+    // Supervisor retry runs the deferred factory, which fails: manual restart reason MUST clear.
+    let err = timeout(TEST_TIMEOUT, server.restart_if_quiescent())
+        .await
+        .expect("retry timed out")
+        .expect_err("deferred failing factory must return Err");
+    assert!(matches!(err, crate::AppServerError::StartupHeld(_)));
+
+    let after = server.lifecycle_snapshot().await;
+    assert_eq!(after.generation, 1);
+    assert_eq!(after.process_id, before.process_id);
+    assert!(after.healthy);
+    assert!(
+        !after.restart_pending,
+        "failed deferred manual factory must clear its own restart_pending flag"
+    );
+    // A subsequent supervisor poll must NOT restart the healthy old server.
+    assert!(
+        !timeout(TEST_TIMEOUT, server.restart_if_quiescent())
+            .await
+            .expect("second poll timed out")
+            .expect("second poll must be a no-op")
+    );
+    assert_eq!(
+        server.lifecycle_snapshot().await.process_id,
+        before.process_id
+    );
+    server.close().await.expect("close resident");
+}

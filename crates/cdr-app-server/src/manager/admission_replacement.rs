@@ -128,6 +128,7 @@ impl ResidentState {
             state.generation = generation;
             state.cleanup_authorized_generation = None;
             state.quarantined = false;
+            state.restart_reason = super::RestartReason::None;
             self.set_restart_pending_locked(&mut state, false);
             state.accepting = true;
             Ok(())

@@ -1,6 +1,8 @@
 use tokio::sync::watch;
 
-use super::{ResidentCloseState, ResidentState, ResidentStateInner, RestartCandidate};
+use super::{
+    ResidentCloseState, ResidentState, ResidentStateInner, RestartCandidate, RestartReason,
+};
 use crate::AppServerError;
 
 impl ResidentState {
@@ -8,6 +10,7 @@ impl ResidentState {
         let mut state = self.inner.lock().expect("resident state lock");
         if state.generation == generation && state.accepting && state.client.is_some() {
             state.quarantined = true;
+            state.restart_reason = RestartReason::Unconditional;
             self.set_restart_pending_locked(&mut state, true);
         }
     }
@@ -16,6 +19,7 @@ impl ResidentState {
         let mut state = self.inner.lock().expect("resident state lock");
         if state.generation == generation && state.accepting && state.client.is_some() {
             state.quarantined = true;
+            state.restart_reason = RestartReason::Unconditional;
             self.set_restart_pending_locked(&mut state, true);
         }
     }
@@ -23,7 +27,29 @@ impl ResidentState {
     pub(in crate::manager) fn request_restart(&self) {
         let mut state = self.inner.lock().expect("resident state lock");
         if state.close_state == ResidentCloseState::Open {
+            state.restart_reason = RestartReason::Unconditional;
             self.set_restart_pending_locked(&mut state, true);
+        }
+    }
+
+    pub(in crate::manager) fn request_config_restart(&self, config_id: u64) {
+        let mut state = self.inner.lock().expect("resident state lock");
+        if state.close_state == ResidentCloseState::Open {
+            if state.restart_reason != RestartReason::Unconditional {
+                state.restart_reason = RestartReason::ConfigOnly(config_id);
+            }
+            self.set_restart_pending_locked(&mut state, true);
+        }
+    }
+
+    pub(in crate::manager) fn cancel_config_restart(&self, config_id: u64) {
+        let mut state = self.inner.lock().expect("resident state lock");
+        if matches!(state.restart_reason, RestartReason::ConfigOnly(prev) if prev <= config_id)
+            && !state.quarantined
+            && state.accepting
+        {
+            state.restart_reason = RestartReason::None;
+            self.set_restart_pending_locked(&mut state, false);
         }
     }
 

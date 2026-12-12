@@ -349,6 +349,54 @@ fn tool_status(item: &Value, completed: bool, extra_failed: bool) -> &'static st
     }
 }
 
+fn codex_tool_descriptor(item: &Value, item_type: &str) -> Option<(String, Option<String>, bool)> {
+    Some(match item_type {
+        "commandExecution" => (
+            "shell".to_owned(),
+            opt_redacted_str(item, "command"),
+            item.get("exitCode")
+                .and_then(Value::as_i64)
+                .is_some_and(|code| code != 0),
+        ),
+        "fileChange" => ("file_change".to_owned(), file_change_summary(item), false),
+        "mcpToolCall" => (
+            opt_str(item, "server").map_or_else(|| "mcp".into(), |s| format!("mcp:{s}")),
+            opt_str(item, "tool"),
+            item.get("error").is_some_and(|err| !err.is_null()),
+        ),
+        "dynamicToolCall" => (
+            opt_str(item, "tool").unwrap_or_else(|| "tool".into()),
+            opt_str(item, "namespace"),
+            item.get("success").and_then(Value::as_bool) == Some(false),
+        ),
+        "collabAgentToolCall" => (
+            opt_str(item, "tool").unwrap_or_else(|| "collab".into()),
+            opt_str(item, "model"),
+            false,
+        ),
+        "webSearch" => (
+            "web_search".to_owned(),
+            opt_redacted_str(item, "query"),
+            false,
+        ),
+        "imageView" => (
+            "image_view".to_owned(),
+            opt_str(item, "path").and_then(|path| path_basename(&path)),
+            false,
+        ),
+        "imageGeneration" => (
+            "image_gen".to_owned(),
+            opt_str(item, "savedPath")
+                .and_then(|path| path_basename(&path))
+                .or_else(|| opt_redacted_str(item, "revisedPrompt")),
+            item.get("failure").is_some_and(|err| !err.is_null()),
+        ),
+        "sleep" => ("sleep".to_owned(), None, false),
+        "contextCompaction" => ("compact".to_owned(), None, false),
+        _ => return None,
+    })
+}
+
 fn apply_codex_notification(card: &mut Card, method: &str, params: &Value) -> bool {
     match method {
         "item/reasoning/summaryTextDelta" => {
@@ -397,46 +445,8 @@ fn apply_codex_notification(card: &mut Card, method: &str, params: &Value) -> bo
                         .map(Duration::from_millis)
                 })
                 .flatten();
-            let (name, title, extra_failed) = match item_type {
-                "commandExecution" => (
-                    "shell".to_owned(),
-                    opt_redacted_str(item, "command"),
-                    item.get("exitCode")
-                        .and_then(Value::as_i64)
-                        .is_some_and(|code| code != 0),
-                ),
-                "fileChange" => ("file_change".to_owned(), file_change_summary(item), false),
-                "mcpToolCall" => (
-                    opt_str(item, "server").map_or_else(|| "mcp".into(), |s| format!("mcp:{s}")),
-                    opt_str(item, "tool"),
-                    item.get("error").is_some_and(|err| !err.is_null()),
-                ),
-                "dynamicToolCall" => (
-                    opt_str(item, "tool").unwrap_or_else(|| "tool".into()),
-                    opt_str(item, "namespace"),
-                    item.get("success").and_then(Value::as_bool) == Some(false),
-                ),
-                "collabAgentToolCall" => (
-                    opt_str(item, "tool").unwrap_or_else(|| "collab".into()),
-                    opt_str(item, "model"),
-                    false,
-                ),
-                "webSearch" => ("web_search".to_owned(), opt_redacted_str(item, "query"), false),
-                "imageView" => (
-                    "image_view".to_owned(),
-                    opt_str(item, "path").and_then(|path| path_basename(&path)),
-                    false,
-                ),
-                "imageGeneration" => (
-                    "image_gen".to_owned(),
-                    opt_str(item, "savedPath")
-                        .and_then(|path| path_basename(&path))
-                        .or_else(|| opt_redacted_str(item, "revisedPrompt")),
-                    item.get("failure").is_some_and(|err| !err.is_null()),
-                ),
-                "sleep" => ("sleep".to_owned(), None, false),
-                "contextCompaction" => ("compact".to_owned(), None, false),
-                _ => return false,
+            let Some((name, title, extra_failed)) = codex_tool_descriptor(item, item_type) else {
+                return false;
             };
             let status = tool_status(item, completed, extra_failed);
             card.upsert_tool(
@@ -632,12 +642,20 @@ async fn lookup_turn_channel(
     }
 }
 
+struct CleanupBatchResults {
+    started: std::collections::HashSet<usize>,
+    completed: HashMap<usize, EditOutcome>,
+}
+
 async fn run_cleanup_chunks(
     batch: &[CleanupItem],
     transport: &dyn ProgressTransport,
     deadline: Instant,
     mut shutdown: Option<&mut watch::Receiver<bool>>,
-) -> HashMap<usize, EditOutcome> {
+) -> CleanupBatchResults {
+    let started = Arc::new(std::sync::Mutex::new(
+        std::collections::HashSet::with_capacity(batch.len()),
+    ));
     let completed = Arc::new(std::sync::Mutex::new(Vec::with_capacity(batch.len())));
     let mut offset = 0usize;
     for chunk in batch.chunks(CLEANUP_CONCURRENCY) {
@@ -654,9 +672,13 @@ async fn run_cleanup_chunks(
                 let channel = item.channel;
                 let message_id = item.message_id;
                 let text = item.text.as_str();
+                let started_inner = Arc::clone(&started);
                 let completed_inner = Arc::clone(&completed);
                 let item_index = offset + idx;
                 async move {
+                    if let Ok(mut guard) = started_inner.lock() {
+                        guard.insert(item_index);
+                    }
                     let outcome = transport.edit(channel, message_id, text).await;
                     if let Ok(mut guard) = completed_inner.lock() {
                         guard.push((item_index, outcome));
@@ -680,10 +702,16 @@ async fn run_cleanup_chunks(
             break;
         }
     }
-    completed
-        .lock()
-        .map(|guard| guard.iter().copied().collect())
-        .unwrap_or_default()
+    CleanupBatchResults {
+        started: started
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default(),
+        completed: completed
+            .lock()
+            .map(|guard| guard.iter().copied().collect())
+            .unwrap_or_default(),
+    }
 }
 
 struct WorkerState {
@@ -726,7 +754,11 @@ impl WorkerState {
             .values()
             .filter_map(|turn| turn.next_flush(self.edit_interval, self.tick_interval))
             .min();
-        let cleanup_due = self.cleanup_queue.iter().map(|item| item.next_attempt).min();
+        let cleanup_due = self
+            .cleanup_queue
+            .iter()
+            .map(|item| item.next_attempt)
+            .min();
         match (turn_due, cleanup_due) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
@@ -801,19 +833,43 @@ impl WorkerState {
             Some(shutdown),
         )
         .await;
+        let shutting_down = *shutdown.borrow();
         let mut unattempted = Vec::new();
         for (idx, mut item) in batch.into_iter().enumerate() {
-            match results.get(&idx).copied() {
+            match results.completed.get(&idx).copied() {
                 Some(EditOutcome::Ok | EditOutcome::Permanent) => {}
                 Some(EditOutcome::Transient) => {
                     if item.attempts + 1 < MAX_CLEANUP_ATTEMPTS {
                         item.attempts += 1;
                         item.next_attempt = Instant::now() + CLEANUP_RETRY_DELAY;
                         self.cleanup_queue.push_back(item);
+                    } else {
+                        eprintln!(
+                            "codex_progress_cleanup_exhausted channel={} message_id={} attempts={}",
+                            item.channel,
+                            item.message_id,
+                            item.attempts + 1
+                        );
+                    }
+                }
+                None if !shutting_down && results.started.contains(&idx) => {
+                    // R3-M5 / M17: a started request that timed out counts as a transient attempt
+                    // and backs off to the tail so slow head cards never starve later cards.
+                    if item.attempts + 1 < MAX_CLEANUP_ATTEMPTS {
+                        item.attempts += 1;
+                        item.next_attempt = Instant::now() + CLEANUP_RETRY_DELAY;
+                        self.cleanup_queue.push_back(item);
+                    } else {
+                        eprintln!(
+                            "codex_progress_cleanup_timeout_exhausted channel={} message_id={} attempts={}",
+                            item.channel,
+                            item.message_id,
+                            item.attempts + 1
+                        );
                     }
                 }
                 None => {
-                    // Interrupted by batch budget or shutdown: preserve unattempted ID (M17).
+                    // Truly unattempted (or interrupted by shutdown): preserve FIFO at head (M17).
                     unattempted.push(item);
                 }
             }
@@ -841,7 +897,7 @@ impl WorkerState {
             let mut requeued = false;
             let mut unattempted = Vec::new();
             for (idx, mut item) in batch.into_iter().enumerate() {
-                match results.get(&idx).copied() {
+                match results.completed.get(&idx).copied() {
                     Some(EditOutcome::Ok | EditOutcome::Permanent) => {}
                     Some(EditOutcome::Transient) if item.attempts + 1 < MAX_CLEANUP_ATTEMPTS => {
                         item.attempts += 1;
@@ -853,6 +909,18 @@ impl WorkerState {
                             "codex_progress_shutdown_cleanup_failed channel={} message_id={}",
                             item.channel, item.message_id
                         );
+                    }
+                    None if results.started.contains(&idx) => {
+                        if item.attempts + 1 < MAX_CLEANUP_ATTEMPTS {
+                            item.attempts += 1;
+                            self.cleanup_queue.push_back(item);
+                            requeued = true;
+                        } else {
+                            eprintln!(
+                                "codex_progress_shutdown_cleanup_failed channel={} message_id={}",
+                                item.channel, item.message_id
+                            );
+                        }
                     }
                     None => unattempted.push(item),
                 }
@@ -1253,7 +1321,6 @@ impl WorkerState {
     async fn reconcile_turns_if_needed(
         &mut self,
         server: &dyn ServerProbe,
-        transport: &dyn ProgressTransport,
         shutdown: &mut watch::Receiver<bool>,
     ) {
         if self.turns.is_empty() {
@@ -1271,8 +1338,7 @@ impl WorkerState {
         let keys: Vec<TurnKey> = self.turns.keys().cloned().collect();
         let mut finished_keys: Vec<(TurnKey, &'static str)> = Vec::new();
         for key in keys {
-            let Some(probe) =
-                cancellable(shutdown, server.active_turn_id(&key.thread_id)).await
+            let Some(probe) = cancellable(shutdown, server.active_turn_id(&key.thread_id)).await
             else {
                 return;
             };
@@ -1282,8 +1348,7 @@ impl WorkerState {
                 Err(()) => finished_keys.push((key, "⚠️ Codex 연결 재시작으로 진행 표시 종료")),
             }
         }
-        // M18: decouple state reconciliation from serial Discord HTTP by enqueueing
-        // finalized turns into cleanup_queue and draining one bounded concurrent batch.
+        // M18 / R3-L1: reconcile only enqueues finalized turns; outer loop drains cleanup ONCE.
         for (key, headline) in finished_keys {
             if let Some(turn) = self.turns.remove(&key)
                 && let Some(message_id) = turn.can_finalize_open_card()
@@ -1293,8 +1358,6 @@ impl WorkerState {
             }
         }
         self.reconcile_needed = false;
-        self.drain_cleanup_batch(transport, shutdown, MAX_CLEANUP_PER_BATCH)
-            .await;
     }
 
     async fn handle_tick(
@@ -1311,8 +1374,7 @@ impl WorkerState {
         if !self.reconcile_lifecycle(server, transport, shutdown).await {
             return;
         }
-        self.reconcile_turns_if_needed(server, transport, shutdown)
-            .await;
+        self.reconcile_turns_if_needed(server, shutdown).await;
         for turn in self.turns.values_mut() {
             if turn.can_live_edit_open_card().is_some() {
                 turn.dirty = true;
@@ -1415,13 +1477,16 @@ async fn run_with_transport(
                             }
                         }
                         if state.reconcile_needed {
-                            state.reconcile_turns_if_needed(server, transport, &mut shutdown).await;
+                            state.reconcile_turns_if_needed(server, &mut shutdown).await;
                         }
                         state.flush_due(transport, &mut shutdown).await;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         state.reconcile_needed = true;
-                        state.reconcile_turns_if_needed(server, transport, &mut shutdown).await;
+                        state.reconcile_turns_if_needed(server, &mut shutdown).await;
+                        state
+                            .drain_cleanup_batch(transport, &mut shutdown, MAX_CLEANUP_PER_BATCH)
+                            .await;
                     }
                     Err(broadcast::error::RecvError::Closed) => {
                         state.drain_cleanup_on_shutdown(transport).await;
@@ -2444,10 +2509,9 @@ mod tests {
             .unwrap();
         // Shutdown must close any open progress card cleanly (M17).
         assert!(
-            transport
-                .ops()
-                .iter()
-                .any(|op| matches!(op, Op::Edit { channel: 8001, text, .. } if text.contains("종료"))),
+            transport.ops().iter().any(
+                |op| matches!(op, Op::Edit { channel: 8001, text, .. } if text.contains("종료"))
+            ),
             "open card must be finalized on graceful shutdown"
         );
     }
@@ -2561,11 +2625,74 @@ mod tests {
         assert!(!redacted.contains("k999"), "{redacted}");
         assert!(!redacted.contains("p@ssword"), "{redacted}");
 
-        let quoted = r#"tool --password "multi word secret" --api_key="a=b c" {"token": "tok-value"}"#;
+        let quoted =
+            r#"tool --password "multi word secret" --api_key="a=b c" {"token": "tok-value"}"#;
         let redacted_q = redact_sensitive_text(quoted);
         assert!(redacted_q.contains("tool"), "{redacted_q}");
         assert!(!redacted_q.contains("multi word secret"), "{redacted_q}");
         assert!(!redacted_q.contains("a=b c"), "{redacted_q}");
         assert!(!redacted_q.contains("tok-value"), "{redacted_q}");
+    }
+
+    #[tokio::test]
+    async fn slow_head_cleanup_items_back_off_and_do_not_starve_later_cards() {
+        struct SlowHeadTransport {
+            edited: std::sync::Mutex<Vec<u64>>,
+        }
+        impl ProgressTransport for SlowHeadTransport {
+            fn create<'a>(
+                &'a self,
+                _channel: u64,
+                _text: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Option<u64>> + Send + 'a>> {
+                Box::pin(async { Some(1) })
+            }
+            fn edit<'a>(
+                &'a self,
+                _channel: u64,
+                message_id: u64,
+                _text: &'a str,
+            ) -> Pin<Box<dyn Future<Output = EditOutcome> + Send + 'a>> {
+                Box::pin(async move {
+                    if message_id <= 4 {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        return EditOutcome::Transient;
+                    }
+                    self.edited.lock().unwrap().push(message_id);
+                    EditOutcome::Ok
+                })
+            }
+        }
+        let transport = SlowHeadTransport {
+            edited: std::sync::Mutex::new(Vec::new()),
+        };
+        let mut state = WorkerState::new(
+            PathBuf::from("unused.sqlite"),
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+            Duration::from_secs(1),
+        );
+        for id in 1..=5 {
+            state.enqueue_cleanup(100, id, format!("done {id}"));
+        }
+        let (_tx, mut shutdown) = watch::channel(false);
+        // Batch 1 starts 1..=4 which hang past CLEANUP_BATCH_BUDGET; 5 is unattempted.
+        state
+            .drain_cleanup_batch(&transport, &mut shutdown, MAX_CLEANUP_PER_BATCH)
+            .await;
+        // 1..=4 must now be backed off at the tail with attempts==1, leaving 5 at the front.
+        assert_eq!(state.cleanup_queue.front().map(|i| i.message_id), Some(5));
+        assert!(
+            state
+                .cleanup_queue
+                .iter()
+                .filter(|i| i.message_id <= 4)
+                .all(|i| i.attempts == 1)
+        );
+        // Batch 2 immediately finalizes healthy card #5 without being starved by 1..=4 (R3-M5).
+        state
+            .drain_cleanup_batch(&transport, &mut shutdown, MAX_CLEANUP_PER_BATCH)
+            .await;
+        assert_eq!(*transport.edited.lock().unwrap(), vec![5]);
     }
 }

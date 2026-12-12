@@ -227,8 +227,10 @@ impl AppServerClient {
     }
 
     pub(crate) fn is_quiescent_hint(&self) -> bool {
-        let state = self.inner.state.lock().expect("runtime state lock");
-        !state.has_active_turns() && !state.has_unsettled_server_requests()
+        self.inner.lifecycle.is_quiescent(|| {
+            let state = self.inner.state.lock().expect("runtime state lock");
+            !state.has_active_turns() && !state.has_unsettled_server_requests()
+        })
     }
 
     pub(crate) fn seal_if_quiescent(&self) -> bool {

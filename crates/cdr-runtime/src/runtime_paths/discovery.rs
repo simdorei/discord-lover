@@ -65,16 +65,19 @@ pub fn discover_inputs(
         .into_iter()
         .flatten()
         .collect();
-    let mut inputs = PathInputs::new(
-        root,
-        user_home.clone(),
-        local_app_candidates,
-        path_candidates,
-    );
     #[cfg(windows)]
-    {
+    let inputs = {
+        let mut inputs = PathInputs::new(
+            root,
+            user_home.clone(),
+            local_app_candidates,
+            path_candidates,
+        );
         inputs.npm_candidates = npm_codex_candidates(environment, &user_home)?;
-    }
+        inputs
+    };
+    #[cfg(not(windows))]
+    let inputs = PathInputs::new(root, user_home, local_app_candidates, path_candidates);
     Ok(inputs)
 }
 
@@ -126,25 +129,26 @@ pub(super) struct NpmVendorManifest {
 }
 
 #[cfg(windows)]
-pub(super) fn read_npm_vendor_manifest(vendor_root: &Path) -> Option<NpmVendorManifest> {
+pub(super) fn parse_npm_vendor_manifest_bytes(bytes: &[u8]) -> Result<NpmVendorManifest, String> {
     const EXPECTED_TARGET: &str = if cfg!(target_arch = "aarch64") {
         "aarch64-pc-windows-msvc"
     } else {
         "x86_64-pc-windows-msvc"
     };
-    let manifest_path = vendor_root.join("codex-package.json");
-    let meta = fs::metadata(&manifest_path).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > 65_536 {
-        return None;
+    if bytes.is_empty() || bytes.len() > 65_536 {
+        return Err("npm codex-package.json size out of bounds".into());
     }
-    let bytes = fs::read(&manifest_path).ok()?;
-    let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    if json.get("layoutVersion").and_then(serde_json::Value::as_u64) != Some(1)
+    let json: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|e| format!("invalid npm codex-package.json: {e}"))?;
+    if json
+        .get("layoutVersion")
+        .and_then(serde_json::Value::as_u64)
+        != Some(1)
         || json.get("variant").and_then(serde_json::Value::as_str) != Some("codex")
         || json.get("target").and_then(serde_json::Value::as_str) != Some(EXPECTED_TARGET)
         || json.get("entrypoint").and_then(serde_json::Value::as_str) != Some("bin/codex.exe")
     {
-        return None;
+        return Err("npm codex-package.json metadata mismatch".into());
     }
     let version = json
         .get("version")
@@ -155,14 +159,18 @@ pub(super) fn read_npm_vendor_manifest(vendor_root: &Path) -> Option<NpmVendorMa
     let resources_dir = json
         .get("resourcesDir")
         .and_then(serde_json::Value::as_str)
-        .filter(|value| is_single_safe_dir_name(value))?
-        .to_owned();
-    let path_dir = json
-        .get("pathDir")
-        .and_then(serde_json::Value::as_str)
         .filter(|value| is_single_safe_dir_name(value))
-        .map(str::to_owned);
-    Some(NpmVendorManifest {
+        .ok_or_else(|| "invalid npm resourcesDir in codex-package.json".to_owned())?
+        .to_owned();
+    // NEW-M3: distinguish absent/null pathDir from malformed pathDir (fail closed).
+    let path_dir = match json.get("pathDir") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(raw)) if is_single_safe_dir_name(raw) => Some(raw.clone()),
+        Some(_) => {
+            return Err("invalid npm pathDir in codex-package.json".into());
+        }
+    };
+    Ok(NpmVendorManifest {
         version,
         resources_dir,
         path_dir,
@@ -190,7 +198,7 @@ fn is_local_drive_path(path: &Path) -> bool {
 }
 
 #[cfg(windows)]
-fn is_trusted_user_appdata_root(path: &Path) -> bool {
+pub(super) fn is_trusted_user_appdata_root(path: &Path) -> bool {
     if !is_local_drive_path(path) {
         return false;
     }
@@ -198,7 +206,7 @@ fn is_trusted_user_appdata_root(path: &Path) -> bool {
         std::path::Component::Normal(part) => Some(part.to_string_lossy().to_ascii_lowercase()),
         _ => None,
     });
-    !matches!(
+    if matches!(
         first.as_deref(),
         None | Some(
             "windows"
@@ -208,7 +216,42 @@ fn is_trusted_user_appdata_root(path: &Path) -> bool {
                 | "system volume information"
                 | "$recycle.bin"
         )
-    )
+    ) {
+        return false;
+    }
+    let in_known_roaming = cdr_windows_native::roaming_appdata_known_folder()
+        .ok()
+        .and_then(|known| fs::canonicalize(known).ok())
+        .is_some_and(|known| path_within_root(&known, path));
+    // H1: inside real OS FOLDERID_RoamingAppData allow current user OR BUILTIN\Administrators
+    // (for elevated `npm install -g`); for redirected AppData require exact current-user SID.
+    cdr_windows_native::is_trusted_user_directory(path, in_known_roaming).unwrap_or(false)
+}
+
+#[cfg(windows)]
+pub(super) fn trusted_npm_vendor_info(exe_path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let bin_dir = exe_path.parent()?;
+    if !bin_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("bin"))
+    {
+        return None;
+    }
+    let vendor_root = bin_dir.parent()?;
+    let canon_vendor = fs::canonicalize(vendor_root).ok()?;
+    let normalized = canon_vendor.to_string_lossy().replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+    let idx = lower.find("/node_modules/@openai/")?;
+    let prefix = PathBuf::from(&normalized[..idx]);
+    let canon_prefix = fs::canonicalize(&prefix).ok()?;
+    if !path_within_root(&canon_prefix, &canon_vendor) {
+        return None;
+    }
+    if !is_trusted_user_appdata_root(&canon_prefix) {
+        return None;
+    }
+    Some((canon_prefix, canon_vendor))
 }
 
 #[cfg(windows)]
@@ -244,10 +287,13 @@ fn npm_codex_candidates(
             "node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc",
         ]
     };
-    // Only inspect verified local user global npm prefixes; never treat arbitrary PATH or UNC entries as npm prefixes (H1).
+    // H1: Only inspect verified local user global npm prefixes (OS Known Folder or user-owned APPDATA).
     let mut trusted_roots = Vec::new();
     if let Some(appdata) = first_path(environment, &["APPDATA"])? {
         trusted_roots.push(appdata);
+    }
+    if let Ok(known) = cdr_windows_native::roaming_appdata_known_folder() {
+        trusted_roots.push(known);
     }
     trusted_roots.push(user_home.join("AppData/Roaming"));
 
@@ -279,21 +325,24 @@ fn npm_codex_candidates(
             if !path_within_root(&canon_prefix, &canon_vendor) {
                 continue;
             }
-            let exe = canon_vendor.join("bin/codex.exe");
-            // Keep incomplete npm installs visible to selection so a newer broken npm
-            // install blocks silent downgrade to an older Store install (NEW-M2).
-            let Ok(canon_exe) = fs::canonicalize(&exe) else {
-                continue;
-            };
-            if !path_within_root(&canon_vendor, &canon_exe) {
+            if !canon_vendor.join("codex-package.json").is_file()
+                && !canon_vendor.join("bin").is_dir()
+            {
                 continue;
             }
+            let exe = canon_vendor.join("bin/codex.exe");
+            // NEW-M2: keep incomplete npm installs (even with missing/escaping bin/codex.exe)
+            // visible to selection so a broken newer npm install blocks silent downgrade.
+            let candidate_exe = match fs::canonicalize(&exe) {
+                Ok(canon_exe) if path_within_root(&canon_vendor, &canon_exe) => canon_exe,
+                _ => exe,
+            };
             if !candidates
                 .iter()
-                .any(|existing: &super::NpmCandidate| existing.executable == canon_exe)
+                .any(|existing: &super::NpmCandidate| existing.trusted_vendor_root == canon_vendor)
             {
                 candidates.push(super::NpmCandidate {
-                    executable: canon_exe,
+                    executable: candidate_exe,
                     trusted_vendor_root: canon_vendor,
                     trusted_prefix: canon_prefix.clone(),
                 });
@@ -525,10 +574,10 @@ mod tests {
             "trusted global npm install must be recorded in npm_candidates"
         );
         assert!(
-            !inputs
-                .npm_candidates
-                .iter()
-                .any(|c| c.executable.to_string_lossy().contains("untrusted-path-npm"))
+            !inputs.npm_candidates.iter().any(|c| c
+                .executable
+                .to_string_lossy()
+                .contains("untrusted-path-npm"))
                 && !inputs
                     .path_candidates
                     .iter()

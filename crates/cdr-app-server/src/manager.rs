@@ -219,9 +219,7 @@ impl ResidentAppServer {
     }
 
     #[must_use]
-    pub fn executable_lease_snapshot(
-        &self,
-    ) -> (u64, std::path::PathBuf, Vec<Arc<std::fs::File>>) {
+    pub fn executable_lease_snapshot(&self) -> (u64, std::path::PathBuf, Vec<Arc<std::fs::File>>) {
         loop {
             let before = self.state.generation();
             let (exe, leases) = {

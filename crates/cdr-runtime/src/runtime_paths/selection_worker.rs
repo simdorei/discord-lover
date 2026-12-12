@@ -245,6 +245,24 @@ fn invoke(
     String::from_utf8(output.stdout).map_err(|e| failed(format!("invalid worker output: {e}")))
 }
 
+fn pin_resolves_to_store(configured: &str, inputs: &super::PathInputs) -> bool {
+    if configured.is_empty() || configured.eq_ignore_ascii_case("auto") {
+        return false;
+    }
+    let expanded = super::helpers::expand_home(configured, &inputs.user_home);
+    let candidate = if expanded.is_absolute() {
+        expanded
+    } else {
+        inputs.root.join(expanded)
+    };
+    super::selection::official_store_executable(&candidate)
+        || std::fs::canonicalize(&candidate).is_ok_and(|resolved| {
+            !super::helpers::is_windowsapps_execution_alias(&resolved)
+                && super::helpers::normalized_slash_lower(&resolved)
+                    .contains("/windowsapps/openai.codex_")
+        })
+}
+
 pub fn run(path: &Path) -> Result<String, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     if bytes.len() > 65_536 {
@@ -307,6 +325,7 @@ pub fn run(path: &Path) -> Result<String, String> {
     if configured.is_empty()
         || configured.eq_ignore_ascii_case("auto")
         || super::selection::expired_official_store_pin(configured, &inputs)
+        || pin_resolves_to_store(configured, &inputs)
     {
         let eligible_store = store_packages(deadline)?;
         filter_ineligible_store_candidates(&mut inputs, &eligible_store);
@@ -543,10 +562,7 @@ fn normalized_store_key(path: &Path) -> String {
         .to_owned()
 }
 
-fn filter_ineligible_store_candidates(
-    inputs: &mut super::PathInputs,
-    eligible_store: &[PathBuf],
-) {
+fn filter_ineligible_store_candidates(inputs: &mut super::PathInputs, eligible_store: &[PathBuf]) {
     let eligible: std::collections::BTreeSet<String> = eligible_store
         .iter()
         .map(|path| normalized_store_key(path))

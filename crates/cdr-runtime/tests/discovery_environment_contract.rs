@@ -421,3 +421,167 @@ fn windows_worker_discovers_and_stages_redirected_appdata_npm_bundle() {
     );
     assert!(selected_path.is_file());
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_incomplete_npm_bundle_blocks_downgrade_without_probing() {
+    let fixture = Fixture::new();
+    let redirected_appdata = fixture.root.path().join("redirected-roaming");
+    let target = if cfg!(target_arch = "aarch64") {
+        ("codex-win32-arm64", "aarch64-pc-windows-msvc")
+    } else {
+        ("codex-win32-x64", "x86_64-pc-windows-msvc")
+    };
+    let vendor = redirected_appdata
+        .join("npm/node_modules/@openai/codex/node_modules/@openai")
+        .join(target.0)
+        .join("vendor")
+        .join(target.1);
+    fs::create_dir_all(vendor.join("bin")).unwrap();
+    fs::create_dir_all(vendor.join("codex-resources")).unwrap();
+    // Newer 0.199.0 npm install missing bin/codex.exe (NEW-M2) + older complete local install.
+    fs::write(
+        vendor.join("codex-package.json"),
+        format!(
+            r#"{{"layoutVersion":1,"version":"0.199.0","target":"{}","variant":"codex","entrypoint":"bin/codex.exe","resourcesDir":"codex-resources","pathDir":"codex-path"}}"#,
+            target.1
+        ),
+    )
+    .unwrap();
+    let mut environment = fixture.environment();
+    environment.insert("APPDATA".into(), text(&redirected_appdata));
+    environment.insert("CODEX_EXE".into(), String::new());
+    let output = fixture.admin(&environment);
+    assert!(
+        !output.status.success(),
+        "missing codex.exe in newer npm vendor dir must hold downgrade, got stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("automatic downgrade held"),
+        "expected downgrade hold, got: {stderr}"
+    );
+
+    // Now place codex.exe + host + resources, but omit declared `codex-path/rg.exe` (NEW-M3).
+    // Even with codex.exe present, probe must NOT run and downgrade must stay held.
+    fs::copy(
+        env!("CARGO_BIN_EXE_cdr-offline-soak"),
+        vendor.join("bin/codex.exe"),
+    )
+    .unwrap();
+    fs::write(vendor.join("bin/codex-code-mode-host.exe"), b"host").unwrap();
+    fs::write(
+        vendor.join("codex-resources/codex-command-runner.exe"),
+        b"runner",
+    )
+    .unwrap();
+    fs::write(
+        vendor.join("codex-resources/codex-windows-sandbox-setup.exe"),
+        b"sandbox",
+    )
+    .unwrap();
+    let output2 = fixture.admin(&environment);
+    assert!(
+        !output2.status.success(),
+        "declared pathDir missing rg.exe must fail closed and block downgrade"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_npm_external_junction_path_duplicate_and_missing_manifest_never_probe() {
+    let fixture = Fixture::new();
+    let redirected_appdata = fixture.root.path().join("redirected-roaming");
+    let target = if cfg!(target_arch = "aarch64") {
+        ("codex-win32-arm64", "aarch64-pc-windows-msvc")
+    } else {
+        ("codex-win32-x64", "x86_64-pc-windows-msvc")
+    };
+    let vendor = redirected_appdata
+        .join("npm/node_modules/@openai/codex/node_modules/@openai")
+        .join(target.0)
+        .join("vendor")
+        .join(target.1);
+    fs::create_dir_all(vendor.join("bin")).unwrap();
+    fs::create_dir_all(vendor.join("codex-resources")).unwrap();
+    // Non-PE payload guarantees any attempted `probe_version()` execution fails with OS error 193.
+    fs::write(
+        vendor.join("bin/codex.exe"),
+        b"NON_PE_CANARY_MUST_NEVER_BE_EXECUTED",
+    )
+    .unwrap();
+    fs::write(vendor.join("bin/codex-code-mode-host.exe"), b"host").unwrap();
+    fs::write(
+        vendor.join("codex-resources/codex-command-runner.exe"),
+        b"runner",
+    )
+    .unwrap();
+    fs::write(
+        vendor.join("codex-resources/codex-windows-sandbox-setup.exe"),
+        b"sandbox",
+    )
+    .unwrap();
+    fs::write(
+        vendor.join("codex-package.json"),
+        format!(
+            r#"{{"layoutVersion":1,"version":"0.199.0","target":"{}","variant":"codex","entrypoint":"bin/codex.exe","resourcesDir":"codex-resources","pathDir":"codex-path"}}"#,
+            target.1
+        ),
+    )
+    .unwrap();
+
+    // Case 1: `codex-path` is a directory junction escaping outside vendor root + PATH duplicates vendor\bin.
+    let outside = fixture.root.path().join("outside-helper");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("rg.exe"), b"outside-rg").unwrap();
+    let link_path = vendor
+        .join("codex-path")
+        .to_string_lossy()
+        .replace('/', "\\");
+    let target_path = outside.to_string_lossy().replace('/', "\\");
+    let junction_status = Command::new("cmd")
+        .args(["/C", "mklink", "/J", &link_path, &target_path])
+        .status()
+        .expect("create directory junction");
+    assert!(junction_status.success(), "mklink /J failed");
+
+    let mut environment = fixture.environment();
+    environment.insert("APPDATA".into(), text(&redirected_appdata));
+    environment.insert(
+        "PATH".into(),
+        format!(
+            "{};{}",
+            text(&vendor.join("bin")),
+            environment.get("PATH").cloned().unwrap_or_default()
+        ),
+    );
+    environment.insert("CODEX_EXE".into(), String::new());
+
+    let out_junction = fixture.admin(&environment);
+    assert!(!out_junction.status.success());
+    let stderr_junction = String::from_utf8_lossy(&out_junction.stderr);
+    assert!(
+        stderr_junction.contains("escaped trusted vendor root")
+            && stderr_junction.contains("automatic downgrade held"),
+        "expected vendor escape rejection without probing, got: {stderr_junction}"
+    );
+    assert!(
+        !stderr_junction.contains("193") && !stderr_junction.contains("Win32"),
+        "canary non-PE binary must NEVER be probed: {stderr_junction}"
+    );
+
+    // Case 2: Remove manifest `codex-package.json` while PATH still contains vendor\bin.
+    fs::remove_file(vendor.join("codex-package.json")).unwrap();
+    let out_no_manifest = fixture.admin(&environment);
+    assert!(!out_no_manifest.status.success());
+    let stderr_no_manifest = String::from_utf8_lossy(&out_no_manifest.stderr);
+    assert!(
+        stderr_no_manifest.contains("automatic downgrade held"),
+        "missing manifest in PATH-duplicated npm vendor dir must hold downgrade without probing: {stderr_no_manifest}"
+    );
+    assert!(
+        !stderr_no_manifest.contains("193") && !stderr_no_manifest.contains("Win32"),
+        "canary non-PE binary must NEVER be probed when manifest is missing: {stderr_no_manifest}"
+    );
+}

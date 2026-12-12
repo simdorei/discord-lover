@@ -380,8 +380,11 @@ impl ProPromptRuntime {
                 Ok(captured) => captured,
                 Err(error) => {
                     let live = self.server.lifecycle_snapshot().await;
-                    if live.generation != gen_before && attempt < 2 {
-                        continue;
+                    if live.generation != gen_before {
+                        if attempt < 2 {
+                            continue;
+                        }
+                        return Err(resident_generation_changed());
                     }
                     return Err(ProError::Preflight(error));
                 }

@@ -70,6 +70,7 @@ const NPM_CACHE_PROTOCOL: &str = "cdr-npm-cache-v1";
 const NPM_CACHE_LOCK: &str = ".cdr-npm-cache.lock";
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const STALE_STAGING_AGE: std::time::Duration = std::time::Duration::from_mins(5);
+const MAX_CORRUPT_FALLBACK_SLOTS: usize = 8;
 
 fn is_reparse_point(path: &Path) -> bool {
     use std::os::windows::fs::MetadataExt as _;
@@ -77,10 +78,43 @@ fn is_reparse_point(path: &Path) -> bool {
         .is_ok_and(|meta| (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
 }
 
-fn write_cache_owner_marker(dir: &Path, cache_key: &str, kind: &str) -> Result<(), RuntimePathError> {
+fn dir_entry_name(dir: &Path) -> Option<String> {
+    dir.file_name().map(|n| n.to_string_lossy().into_owned())
+}
+
+fn is_valid_uuid_prefixed_name(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|rest| uuid::Uuid::parse_str(rest).is_ok())
+}
+
+fn is_valid_bundle_dir_name_for_key(dir_name: &str, cache_key: &str) -> bool {
+    if cache_key.is_empty()
+        || !cache_key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return false;
+    }
+    if dir_name == cache_key {
+        return true;
+    }
+    dir_name
+        .strip_prefix(cache_key)
+        .and_then(|rest| rest.strip_prefix('~'))
+        .and_then(|slot| slot.parse::<usize>().ok())
+        .is_some_and(|slot| (1..=MAX_CORRUPT_FALLBACK_SLOTS).contains(&slot))
+}
+
+fn write_cache_owner_marker(
+    dir: &Path,
+    dir_name: &str,
+    cache_key: &str,
+    kind: &str,
+) -> Result<(), RuntimePathError> {
     let payload = serde_json::json!({
         "protocol": NPM_CACHE_PROTOCOL,
         "kind": kind,
+        "dir_name": dir_name,
         "cache_key": cache_key,
     })
     .to_string();
@@ -92,7 +126,17 @@ fn write_cache_owner_marker(dir: &Path, cache_key: &str, kind: &str) -> Result<(
     })
 }
 
-fn has_valid_cache_owner_marker(dir: &Path, expected_kind: Option<&str>) -> bool {
+fn verify_cache_owner_marker(
+    dir: &Path,
+    expected_kind: &str,
+    expected_cache_key: Option<&str>,
+) -> bool {
+    let Some(actual_name) = dir_entry_name(dir) else {
+        return false;
+    };
+    if is_reparse_point(dir) {
+        return false;
+    }
     let marker_path = dir.join(NPM_CACHE_MARKER);
     if is_reparse_point(&marker_path) {
         return false;
@@ -106,18 +150,74 @@ fn has_valid_cache_owner_marker(dir: &Path, expected_kind: Option<&str>) -> bool
     if val.get("protocol").and_then(serde_json::Value::as_str) != Some(NPM_CACHE_PROTOCOL) {
         return false;
     }
-    expected_kind.is_none_or(|kind| {
-        val.get("kind").and_then(serde_json::Value::as_str) == Some(kind)
-    })
-}
-
-fn is_bundle_in_use(dir: &Path) -> bool {
-    let exe = dir.join("bin/codex.exe");
-    if !exe.exists() {
+    if val.get("kind").and_then(serde_json::Value::as_str) != Some(expected_kind) {
         return false;
     }
-    // share_mode(0) fails with sharing violation whenever any live runtime/child holds a read lease or executes codex.exe.
-    OpenOptions::new().read(true).share_mode(0).open(&exe).is_err()
+    if val.get("dir_name").and_then(serde_json::Value::as_str) != Some(actual_name.as_str()) {
+        return false;
+    }
+    let Some(cache_key) = val.get("cache_key").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    if let Some(expected_key) = expected_cache_key
+        && cache_key != expected_key
+    {
+        return false;
+    }
+    match expected_kind {
+        "bundle" => is_valid_bundle_dir_name_for_key(&actual_name, cache_key),
+        "staging" => {
+            is_valid_uuid_prefixed_name(&actual_name, ".staging-") && !cache_key.is_empty()
+        }
+        "corrupt" => {
+            is_valid_uuid_prefixed_name(&actual_name, ".corrupt-") && !cache_key.is_empty()
+        }
+        _ => false,
+    }
+}
+
+/// Fail-closed in-use check: walks every regular file in `dir` and verifies exclusive
+/// open (`share_mode(0)`). Any sharing violation, observation error, or reparse point
+/// is treated as in-use / non-deletable (NEW-H1).
+fn is_bundle_in_use(dir: &Path) -> bool {
+    if is_reparse_point(dir) {
+        return true;
+    }
+    let mut stack = vec![dir.to_owned()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            return true;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return true;
+            };
+            let path = entry.path();
+            if is_reparse_point(&path) {
+                return true;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                return true;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                // Any live runtime/child holding a FILE_SHARE_READ lease causes share_mode(0) to fail.
+                if OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .share_mode(0)
+                    .open(&path)
+                    .is_err()
+                {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn acquire_cache_lock(cache_root: &Path, deadline: Instant) -> Result<File, RuntimePathError> {
@@ -155,12 +255,151 @@ fn acquire_cache_lock(cache_root: &Path, deadline: Instant) -> Result<File, Runt
     }
 }
 
+/// Safely reads ONLY the declared version from a locked, non-escaping `codex-package.json`
+/// inside `trusted_vendor_root` (used when an incomplete npm install blocks downgrade, NEW-M2).
+pub(super) fn read_locked_npm_declared_version(trusted_vendor_root: &Path) -> Option<String> {
+    let manifest_path = trusted_vendor_root.join("codex-package.json");
+    if is_reparse_point(trusted_vendor_root) || is_reparse_point(&manifest_path) {
+        return None;
+    }
+    let mut file = open_locked_file(&manifest_path).ok()?;
+    let resolved = cdr_windows_native::resolved_file_path(&file).ok()?;
+    if !super::discovery::path_within_root(trusted_vendor_root, &resolved)
+        || !cdr_windows_native::same_resolved_path(&manifest_path, &resolved)
+    {
+        return None;
+    }
+    let len = file.metadata().ok()?.len();
+    if len == 0 || len > 65_536 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(len).ok()?);
+    file.read_to_end(&mut bytes).ok()?;
+    let manifest = super::discovery::parse_npm_vendor_manifest_bytes(&bytes).ok()?;
+    manifest.version
+}
+
+/// Atomically locks, verifies vendor containment, parses the single locked manifest snapshot,
+/// and hashes EVERY required npm vendor file BEFORE `probe_version()` is allowed to execute
+/// (H1, M1, NEW-M3).
+pub(super) fn observe_npm_bundle_locked(
+    exe_path: &Path,
+    trusted_vendor_root: &Path,
+    deadline: Instant,
+) -> Result<(Vec<ArtifactFile>, Vec<File>), RuntimePathError> {
+    if is_reparse_point(trusted_vendor_root) {
+        return Err(failed(format!(
+            "npm vendor root must not be a reparse point: {}",
+            trusted_vendor_root.display()
+        )));
+    }
+    let manifest_path = trusted_vendor_root.join("codex-package.json");
+    if is_reparse_point(&manifest_path) {
+        return Err(failed(format!(
+            "npm manifest must not be a reparse point: {}",
+            manifest_path.display()
+        )));
+    }
+    let mut manifest_file = locked_file(&manifest_path)?;
+    let resolved_manifest = cdr_windows_native::resolved_file_path(&manifest_file)
+        .map_err(|e| failed(e.to_string()))?;
+    if !super::discovery::path_within_root(trusted_vendor_root, &resolved_manifest)
+        || !cdr_windows_native::same_resolved_path(&manifest_path, &resolved_manifest)
+    {
+        return Err(failed(format!(
+            "npm manifest escaped trusted vendor root: {}",
+            manifest_path.display()
+        )));
+    }
+    let manifest_len = manifest_file
+        .metadata()
+        .map_err(|e| failed(format!("cannot stat {}: {e}", manifest_path.display())))?
+        .len();
+    if manifest_len == 0 || manifest_len > 65_536 {
+        return Err(failed(format!(
+            "invalid npm manifest size at {}",
+            manifest_path.display()
+        )));
+    }
+    let mut manifest_bytes = Vec::with_capacity(
+        usize::try_from(manifest_len).map_err(|_| failed("manifest size overflow"))?,
+    );
+    manifest_file
+        .read_to_end(&mut manifest_bytes)
+        .map_err(|e| failed(format!("cannot read {}: {e}", manifest_path.display())))?;
+    let manifest =
+        super::discovery::parse_npm_vendor_manifest_bytes(&manifest_bytes).map_err(failed)?;
+    let manifest_artifact = ArtifactFile {
+        path: resolved_manifest,
+        bytes: manifest_bytes.len() as u64,
+        sha256: hex::encode(Sha256::digest(&manifest_bytes)),
+    };
+
+    let mut required_rel = vec![
+        PathBuf::from("bin/codex.exe"),
+        PathBuf::from("bin/codex-code-mode-host.exe"),
+        PathBuf::from(&manifest.resources_dir).join("codex-command-runner.exe"),
+        PathBuf::from(&manifest.resources_dir).join("codex-windows-sandbox-setup.exe"),
+    ];
+    // NEW-M3: if `pathDir` is declared in manifest, `rg.exe` MUST exist inside vendor root.
+    if let Some(path_dir) = &manifest.path_dir {
+        required_rel.push(PathBuf::from(path_dir).join("rg.exe"));
+    }
+
+    let mut artifacts = Vec::with_capacity(required_rel.len() + 1);
+    let mut leases = Vec::with_capacity(required_rel.len() + 1);
+    for (index, rel) in required_rel.into_iter().enumerate() {
+        let candidate = trusted_vendor_root.join(&rel);
+        if is_reparse_point(&candidate) {
+            return Err(failed(format!(
+                "npm bundle artifact must not be a reparse point: {}",
+                candidate.display()
+            )));
+        }
+        let mut file = locked_file(&candidate)?;
+        let resolved =
+            cdr_windows_native::resolved_file_path(&file).map_err(|e| failed(e.to_string()))?;
+        if !super::discovery::path_within_root(trusted_vendor_root, &resolved)
+            || !cdr_windows_native::same_resolved_path(&candidate, &resolved)
+        {
+            return Err(failed(format!(
+                "npm bundle artifact escaped trusted vendor root: {}",
+                candidate.display()
+            )));
+        }
+        if index == 0 && !cdr_windows_native::same_resolved_path(exe_path, &resolved) {
+            return Err(failed(format!(
+                "npm primary executable identity mismatch: {}",
+                exe_path.display()
+            )));
+        }
+        let observed = fingerprint(&resolved, &mut file, deadline)?;
+        artifacts.push(observed);
+        leases.push(file);
+        if index == 1 {
+            // Keep manifest directly after primary + host in stable order.
+            artifacts.push(manifest_artifact.clone());
+        }
+    }
+    leases.push(manifest_file);
+    Ok((artifacts, leases))
+}
+
 pub(super) fn observe(
     path: &Path,
     require_host: bool,
     is_npm_bundle: bool,
     deadline: Instant,
 ) -> Result<Vec<ArtifactFile>, RuntimePathError> {
+    if is_npm_bundle
+        || super::selection::is_npm_vendor_codex(path)
+        || super::selection::npm_vendor_root(path).is_some()
+    {
+        let vendor_root = super::selection::npm_vendor_root(path)
+            .ok_or_else(|| failed(format!("npm vendor root missing for {}", path.display())))?;
+        let (artifacts, _leases) = observe_npm_bundle_locked(path, &vendor_root, deadline)?;
+        return Ok(artifacts);
+    }
     let mut files = vec![];
     for name in [
         None,
@@ -191,54 +430,6 @@ pub(super) fn observe(
             deadline,
         )?);
     }
-    let treat_as_npm = is_npm_bundle
-        || super::selection::is_npm_vendor_codex(path)
-        || super::selection::npm_vendor_root(path).is_some();
-    if treat_as_npm {
-        // M1: once classified as an npm bundle, manifest read/observation failure MUST fail closed.
-        let vendor_root = super::selection::npm_vendor_root(path)
-            .ok_or_else(|| failed(format!("npm vendor root missing for {}", path.display())))?;
-        let manifest = super::discovery::read_npm_vendor_manifest(&vendor_root).ok_or_else(|| {
-            failed(format!(
-                "invalid npm codex-package.json at {}",
-                vendor_root.display()
-            ))
-        })?;
-        let resources_dir = vendor_root.join(&manifest.resources_dir);
-        let mut extras = vec![
-            vendor_root.join("codex-package.json"),
-            resources_dir.join("codex-command-runner.exe"),
-            resources_dir.join("codex-windows-sandbox-setup.exe"),
-        ];
-        // NEW-M3: observe, hash, stage, and lease optional rg.exe inside the verified artifact set.
-        if let Some(path_dir) = &manifest.path_dir {
-            let rg = vendor_root.join(path_dir).join("rg.exe");
-            match std::fs::metadata(&rg) {
-                Ok(meta) if meta.is_file() && meta.len() > 0 => extras.push(rg),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                other => {
-                    return Err(failed(format!(
-                        "npm helper artifact observation {}: {other:?}",
-                        rg.display()
-                    )));
-                }
-            }
-        }
-        for extra in extras {
-            if !files.iter().any(|existing| existing.path == extra) {
-                match std::fs::metadata(&extra) {
-                    Ok(meta) if meta.is_file() && meta.len() > 0 => {}
-                    other => {
-                        return Err(failed(format!(
-                            "npm bundle artifact observation {}: {other:?}",
-                            extra.display()
-                        )));
-                    }
-                }
-                files.push(fingerprint(&extra, &mut locked_file(&extra)?, deadline)?);
-            }
-        }
-    }
     Ok(files)
 }
 
@@ -257,7 +448,9 @@ fn bundle_cache_key(version: &str, expected_rel: &[(PathBuf, &ArtifactFile)]) ->
         .iter()
         .map(|(rel, art)| {
             (
-                rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase(),
+                rel.to_string_lossy()
+                    .replace('\\', "/")
+                    .to_ascii_lowercase(),
                 art.bytes,
                 art.sha256.as_str(),
             )
@@ -276,46 +469,34 @@ fn bundle_cache_key(version: &str, expected_rel: &[(PathBuf, &ArtifactFile)]) ->
     format!("{safe_version}-{}", &digest[..16])
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "npm bundle staging serializes cache lock, full-bundle key validation, corruption quarantine, and safe pruning atomically"
-)]
-pub(super) fn stage_npm_vendor_bundle(
-    selection: &super::selection::CodexSelection,
-    root: &Path,
-    deadline: Instant,
-) -> Result<super::selection::CodexSelection, RuntimePathError> {
-    let already_staged = selection
-        .path
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_ascii_lowercase()
-        .contains("/.cdr-codex-npm-cache/");
-    if already_staged
-        || !(selection.is_npm_bundle || super::selection::is_npm_vendor_codex(&selection.path))
-    {
-        return Ok(selection.clone());
+fn is_already_staged_owned_bundle(selection_path: &Path, canon_cache_root: &Path) -> bool {
+    if !super::discovery::path_within_root(canon_cache_root, selection_path) {
+        return false;
     }
-    let vendor_root = super::selection::npm_vendor_root(&selection.path)
-        .ok_or_else(|| failed("npm vendor root missing for selected executable"))?;
-    let _manifest = super::discovery::read_npm_vendor_manifest(&vendor_root)
-        .ok_or_else(|| failed("invalid npm codex-package.json manifest"))?;
-    let expected_rel: Vec<(PathBuf, &ArtifactFile)> = selection
-        .artifacts
-        .iter()
-        .map(|artifact| {
-            let rel = artifact
-                .path
-                .strip_prefix(&vendor_root)
-                .map_err(|_| failed("npm artifact path outside vendor root"))?;
-            Ok((rel.to_owned(), artifact))
-        })
-        .collect::<Result<_, RuntimePathError>>()?;
+    let Some(bin_dir) = selection_path.parent() else {
+        return false;
+    };
+    let Some(bundle_dir) = bin_dir.parent() else {
+        return false;
+    };
+    if bundle_dir
+        .parent()
+        .is_none_or(|p| !cdr_windows_native::same_resolved_path(p, canon_cache_root))
+    {
+        return false;
+    }
+    verify_cache_owner_marker(bundle_dir, "bundle", None)
+}
 
-    let canon_root = std::fs::canonicalize(root)
-        .map_err(|error| failed(format!("cannot resolve runtime root {}: {error}", root.display())))?;
+fn verified_cache_root(root: &Path) -> Result<PathBuf, RuntimePathError> {
+    let canon_root = std::fs::canonicalize(root).map_err(|error| {
+        failed(format!(
+            "cannot resolve runtime root {}: {error}",
+            root.display()
+        ))
+    })?;
     let cache_root = canon_root.join(".cdr-codex-npm-cache");
-    if cache_root.exists() && is_reparse_point(&cache_root) {
+    if std::fs::symlink_metadata(&cache_root).is_ok() && is_reparse_point(&cache_root) {
         return Err(failed(
             "npm runtime cache root must not be a reparse point or symlink",
         ));
@@ -331,59 +512,124 @@ pub(super) fn stage_npm_vendor_bundle(
             "npm runtime cache root escaped trusted runtime root",
         ));
     }
+    Ok(canon_cache_root)
+}
+
+fn candidate_slot_names(cache_key: &str) -> Vec<String> {
+    let mut names = Vec::with_capacity(MAX_CORRUPT_FALLBACK_SLOTS + 1);
+    names.push(cache_key.to_owned());
+    for slot in 1..=MAX_CORRUPT_FALLBACK_SLOTS {
+        names.push(format!("{cache_key}~{slot}"));
+    }
+    names
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "npm bundle staging serializes cache lock, full-bundle key validation, deterministic fallback slots, and safe pruning"
+)]
+pub(super) fn stage_npm_vendor_bundle(
+    selection: &super::selection::CodexSelection,
+    root: &Path,
+    deadline: Instant,
+) -> Result<super::selection::CodexSelection, RuntimePathError> {
+    if !(selection.is_npm_bundle || super::selection::is_npm_vendor_codex(&selection.path)) {
+        return Ok(selection.clone());
+    }
+    let canon_cache_root = verified_cache_root(root)?;
+    if is_already_staged_owned_bundle(&selection.path, &canon_cache_root) {
+        return Ok(selection.clone());
+    }
+    let vendor_root = super::selection::npm_vendor_root(&selection.path)
+        .ok_or_else(|| failed("npm vendor root missing for selected executable"))?;
+    let expected_rel: Vec<(PathBuf, &ArtifactFile)> = selection
+        .artifacts
+        .iter()
+        .map(|artifact| {
+            let rel = artifact
+                .path
+                .strip_prefix(&vendor_root)
+                .map_err(|_| failed("npm artifact path outside vendor root"))?;
+            Ok((rel.to_owned(), artifact))
+        })
+        .collect::<Result<_, RuntimePathError>>()?;
+
     let _cache_lock = acquire_cache_lock(&canon_cache_root, deadline)?;
 
     let cache_key = bundle_cache_key(&selection.version, &expected_rel);
-    let mut target_dir = canon_cache_root.join(&cache_key);
+    let slot_names = candidate_slot_names(&cache_key);
 
-    let artifacts = if !is_reparse_point(&target_dir)
-        && has_valid_cache_owner_marker(&target_dir, Some("bundle"))
-        && let Some(verified) = verify_staged_dir(&target_dir, &expected_rel, deadline)
-    {
-        verified
+    // NEW-M1: reuse any deterministic slot already verified for this exact bundle key so
+    // preview and actual restart deterministically converge to the same staged path.
+    let mut reused: Option<(PathBuf, Vec<ArtifactFile>)> = None;
+    for slot_name in &slot_names {
+        let candidate_dir = canon_cache_root.join(slot_name);
+        if verify_cache_owner_marker(&candidate_dir, "bundle", Some(&cache_key))
+            && let Some(verified) = verify_staged_dir(&candidate_dir, &expected_rel, deadline)
+        {
+            reused = Some((candidate_dir, verified));
+            break;
+        }
+    }
+
+    let (target_dir, artifacts) = if let Some(pair) = reused {
+        pair
     } else {
-        // NEW-M1: if target_dir already exists and is corrupt, quarantine it (only if owned
-        // and not a reparse point) or publish to a fresh unique sibling path so rename never wedges.
-        if target_dir.exists() {
-            if !is_reparse_point(&target_dir)
-                && has_valid_cache_owner_marker(&target_dir, Some("bundle"))
-                && !is_bundle_in_use(&target_dir)
-            {
-                let corrupt_dir =
-                    canon_cache_root.join(format!(".corrupt-{}", uuid::Uuid::new_v4()));
-                if std::fs::rename(&target_dir, &corrupt_dir).is_ok() {
-                    let _ = std::fs::remove_dir_all(&corrupt_dir);
-                } else {
-                    target_dir = canon_cache_root.join(format!(
-                        "{cache_key}-{}",
-                        &uuid::Uuid::new_v4().simple().to_string()[..8]
-                    ));
-                }
-            } else {
-                target_dir = canon_cache_root.join(format!(
-                    "{cache_key}-{}",
-                    &uuid::Uuid::new_v4().simple().to_string()[..8]
-                ));
+        // Choose primary slot if absent or cleanly quarantinable; otherwise pick the first free
+        // deterministic fallback slot (`<cache_key>~1..~8`).
+        let mut chosen: Option<(PathBuf, String)> = None;
+        let primary_dir = canon_cache_root.join(&cache_key);
+        if std::fs::symlink_metadata(&primary_dir).is_err() {
+            chosen = Some((primary_dir, cache_key.clone()));
+        } else if verify_cache_owner_marker(&primary_dir, "bundle", None)
+            && !is_bundle_in_use(&primary_dir)
+        {
+            let corrupt_name = format!(".corrupt-{}", uuid::Uuid::new_v4());
+            let corrupt_dir = canon_cache_root.join(&corrupt_name);
+            let _ = write_cache_owner_marker(&primary_dir, &corrupt_name, &cache_key, "corrupt");
+            if std::fs::rename(&primary_dir, &corrupt_dir).is_ok() {
+                let _ = std::fs::remove_dir_all(&corrupt_dir);
+                chosen = Some((primary_dir, cache_key.clone()));
             }
         }
-        let staging_dir = canon_cache_root.join(format!(".staging-{}", uuid::Uuid::new_v4()));
+        if chosen.is_none() {
+            for slot_name in slot_names.iter().skip(1) {
+                let candidate_dir = canon_cache_root.join(slot_name);
+                if std::fs::symlink_metadata(&candidate_dir).is_err() {
+                    chosen = Some((candidate_dir, slot_name.clone()));
+                    break;
+                }
+            }
+        }
+        let (target_dir, target_name) = chosen.ok_or_else(|| {
+            failed(format!(
+                "no available npm cache slot for {cache_key} under {}",
+                canon_cache_root.display()
+            ))
+        })?;
+
+        let staging_name = format!(".staging-{}", uuid::Uuid::new_v4());
+        let staging_dir = canon_cache_root.join(&staging_name);
         std::fs::create_dir_all(&staging_dir)
             .map_err(|error| failed(format!("cannot create npm staging dir: {error}")))?;
-        write_cache_owner_marker(&staging_dir, &cache_key, "staging")?;
-        if let Err(error) = copy_npm_stage_files(&vendor_root, &staging_dir, &expected_rel, deadline)
+        write_cache_owner_marker(&staging_dir, &staging_name, &cache_key, "staging")?;
+        if let Err(error) =
+            copy_npm_stage_files(&vendor_root, &staging_dir, &expected_rel, deadline)
         {
             let _ = std::fs::remove_dir_all(&staging_dir);
             return Err(error);
         }
-        write_cache_owner_marker(&staging_dir, &cache_key, "bundle")?;
+        write_cache_owner_marker(&staging_dir, &target_name, &cache_key, "bundle")?;
         if let Err(error) = std::fs::rename(&staging_dir, &target_dir) {
+            let _ = write_cache_owner_marker(&staging_dir, &staging_name, &cache_key, "staging");
             let _ = std::fs::remove_dir_all(&staging_dir);
             return Err(failed(format!(
                 "cannot commit staged npm bundle {}: {error}",
                 target_dir.display()
             )));
         }
-        resolve_staged_artifacts(&target_dir, &expected_rel)?
+        let staged_artifacts = resolve_staged_artifacts(&target_dir, &expected_rel)?;
+        (target_dir, staged_artifacts)
     };
     prune_old_npm_cache(&canon_cache_root, &target_dir);
     let resolved_staged_exe = artifacts
@@ -436,6 +682,8 @@ fn resolve_staged_artifacts(
         .collect()
 }
 
+/// Verifies every expected artifact inside `target_dir` AND rejects any unexpected
+/// unobserved helper files left behind in the warm cache (NEW-M3).
 fn verify_staged_dir(
     target_dir: &Path,
     expected_rel: &[(PathBuf, &ArtifactFile)],
@@ -443,6 +691,41 @@ fn verify_staged_dir(
 ) -> Option<Vec<ArtifactFile>> {
     if !target_dir.is_dir() || is_reparse_point(target_dir) {
         return None;
+    }
+    let expected_norm: std::collections::BTreeSet<String> = expected_rel
+        .iter()
+        .map(|(rel, _)| {
+            rel.to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_lowercase()
+        })
+        .chain(std::iter::once(NPM_CACHE_MARKER.to_ascii_lowercase()))
+        .collect();
+    let mut stack = vec![target_dir.to_owned()];
+    while let Some(current) = stack.pop() {
+        let entries = std::fs::read_dir(&current).ok()?;
+        for entry in entries {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            if is_reparse_point(&path) {
+                return None;
+            }
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let rel = path.strip_prefix(target_dir).ok()?;
+                let norm = rel
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .to_ascii_lowercase();
+                if !expected_norm.contains(&norm) {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
     }
     let mut verified = Vec::with_capacity(expected_rel.len());
     for (rel, expected) in expected_rel {
@@ -504,10 +787,7 @@ fn copy_npm_stage_files(
                 return Err(failed("npm_bundle_staging_timeout"));
             }
             let read = src_file.read(&mut buffer).map_err(|error| {
-                failed(format!(
-                    "cannot read npm source {}: {error}",
-                    src.display()
-                ))
+                failed(format!("cannot read npm source {}: {error}", src.display()))
             })?;
             if read == 0 {
                 break;
@@ -562,20 +842,38 @@ fn prune_old_npm_cache(cache_root: &Path, keep: &Path) {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        // NEW-L1: reclaim expired abandoned staging/corrupt directories owned by CDR.
-        if name.starts_with(".staging-") || name.starts_with(".corrupt-") {
+        // NEW-L1: reclaim expired abandoned staging/corrupt directories strictly verified by
+        // UUID name format, matching marker kind/dir_name/cache_key, and exclusive non-use.
+        if is_valid_uuid_prefixed_name(&name, ".staging-") {
             let expired = meta
                 .modified()
                 .ok()
                 .and_then(|modified| modified.elapsed().ok())
                 .is_some_and(|age| age >= STALE_STAGING_AGE);
-            if expired && has_valid_cache_owner_marker(&path, None) && !is_bundle_in_use(&path) {
+            if expired
+                && verify_cache_owner_marker(&path, "staging", None)
+                && !is_bundle_in_use(&path)
+            {
                 let _ = std::fs::remove_dir_all(&path);
             }
             continue;
         }
-        // NEW-H1: never delete directories that lack CDR's verified ownership marker or are still in use.
-        if !has_valid_cache_owner_marker(&path, Some("bundle")) || is_bundle_in_use(&path) {
+        if is_valid_uuid_prefixed_name(&name, ".corrupt-") {
+            let expired = meta
+                .modified()
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age >= STALE_STAGING_AGE);
+            if expired
+                && verify_cache_owner_marker(&path, "corrupt", None)
+                && !is_bundle_in_use(&path)
+            {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+            continue;
+        }
+        // NEW-H1: never delete directories that lack CDR's bound ownership marker or are still in use.
+        if !verify_cache_owner_marker(&path, "bundle", None) || is_bundle_in_use(&path) {
             continue;
         }
         let modified = meta.modified().ok();
@@ -583,16 +881,35 @@ fn prune_old_npm_cache(cache_root: &Path, keep: &Path) {
     }
     owned_bundles.sort_by_key(|right| std::cmp::Reverse(right.0));
     for (_, old_dir) in owned_bundles.into_iter().skip(2) {
-        if !is_reparse_point(&old_dir) && !is_bundle_in_use(&old_dir) {
+        if verify_cache_owner_marker(&old_dir, "bundle", None) && !is_bundle_in_use(&old_dir) {
             let _ = std::fs::remove_dir_all(old_dir);
         }
     }
+}
+
+fn cache_root_for_staged_artifact(path: &Path) -> Option<PathBuf> {
+    let bin_dir = path.parent()?;
+    let bundle_dir = bin_dir.parent()?;
+    let cache_root = bundle_dir.parent()?;
+    let is_cache_name = cache_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(".cdr-codex-npm-cache"));
+    (is_cache_name && !is_reparse_point(cache_root) && cache_root.join(NPM_CACHE_LOCK).is_file())
+        .then(|| cache_root.to_owned())
 }
 
 pub(super) fn lease(
     files: &[ArtifactFile],
     deadline: Instant,
 ) -> Result<Vec<Arc<File>>, RuntimePathError> {
+    // NEW-H1: serialize staged-bundle lease acquisition with staging/pruning using the same
+    // `.cdr-npm-cache.lock` so a bundle cannot be pruned between checking and opening leases.
+    let _cache_lock = files
+        .first()
+        .and_then(|first| cache_root_for_staged_artifact(&first.path))
+        .map(|cache_root| acquire_cache_lock(&cache_root, deadline))
+        .transpose()?;
     files
         .iter()
         .map(|expected| {
@@ -615,4 +932,102 @@ pub(super) fn lease(
             Ok(Arc::new(file))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_never_deletes_unowned_forged_marker_or_in_use_bundle() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join(".cdr-codex-npm-cache");
+        std::fs::create_dir_all(&cache).unwrap();
+
+        // Keep 3 owned bundles so prune wants to delete the oldest, plus 1 forged-marker dir,
+        // plus 1 in-use owned bundle.
+        let keep = cache.join("0.177.3-aaaaaaaaaaaaaaaa");
+        let b1 = cache.join("0.177.2-bbbbbbbbbbbbbbbb");
+        let b2 = cache.join("0.177.1-cccccccccccccccc");
+        let in_use = cache.join("0.176.0-dddddddddddddddd");
+        let forged = cache.join("user-unrelated-dir");
+        for (dir, key) in [
+            (&keep, "0.177.3-aaaaaaaaaaaaaaaa"),
+            (&b1, "0.177.2-bbbbbbbbbbbbbbbb"),
+            (&b2, "0.177.1-cccccccccccccccc"),
+            (&in_use, "0.176.0-dddddddddddddddd"),
+        ] {
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            std::fs::write(dir.join("bin/codex.exe"), b"exe").unwrap();
+            write_cache_owner_marker(dir, &dir_entry_name(dir).unwrap(), key, "bundle").unwrap();
+        }
+        // Forged marker copied from another directory (dir_name mismatch!).
+        std::fs::create_dir_all(&forged).unwrap();
+        std::fs::write(forged.join("important.txt"), b"keep").unwrap();
+        write_cache_owner_marker(
+            &forged,
+            "0.177.2-bbbbbbbbbbbbbbbb",
+            "0.177.2-bbbbbbbbbbbbbbbb",
+            "bundle",
+        )
+        .unwrap();
+
+        // Hold a real FILE_SHARE_READ lease on `in_use`.
+        let _lease = open_locked_file(&in_use.join("bin/codex.exe")).unwrap();
+        prune_old_npm_cache(&cache, &keep);
+
+        assert!(
+            forged.join("important.txt").is_file(),
+            "forged marker dir must never be deleted"
+        );
+        assert!(
+            in_use.join("bin/codex.exe").is_file(),
+            "in-use bundle must never be deleted"
+        );
+    }
+
+    #[test]
+    fn warm_cache_rejects_unobserved_extra_helper_file() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("0.177.3-1234567890abcdef");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let exe = dir.join("bin/codex.exe");
+        std::fs::write(&exe, b"codex").unwrap();
+        let mut f = open_locked_file(&exe).unwrap();
+        let art = fingerprint(
+            &exe,
+            &mut f,
+            Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        drop(f);
+        write_cache_owner_marker(
+            &dir,
+            "0.177.3-1234567890abcdef",
+            "0.177.3-1234567890abcdef",
+            "bundle",
+        )
+        .unwrap();
+        let expected = vec![(PathBuf::from("bin/codex.exe"), &art)];
+        assert!(
+            verify_staged_dir(
+                &dir,
+                &expected,
+                Instant::now() + std::time::Duration::from_secs(5)
+            )
+            .is_some()
+        );
+        // Inject an unexpected unobserved helper file into the warm cache dir.
+        std::fs::create_dir_all(dir.join("codex-path")).unwrap();
+        std::fs::write(dir.join("codex-path/rg.exe"), b"stale").unwrap();
+        assert!(
+            verify_staged_dir(
+                &dir,
+                &expected,
+                Instant::now() + std::time::Duration::from_secs(5)
+            )
+            .is_none(),
+            "warm cache with unobserved helper file must be rejected"
+        );
+    }
 }

@@ -18,6 +18,7 @@ impl ResidentState {
             return;
         }
         state.accepting = false;
+        state.restart_reason = super::admission::RestartReason::Unconditional;
         self.set_restart_pending_locked(&mut state, true);
     }
 }

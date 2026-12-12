@@ -9,7 +9,7 @@ license.workspace = true
 png = "0.18.0"
 thiserror.workspace = true
 tokio = {workspace=true,features=["net"]}
-windows-sys = { workspace = true, features = ["Win32_System_Registry", "Win32_Security_Authorization", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops"] }
+windows-sys = { workspace = true, features = ["Win32_System_Com", "Win32_System_Registry", "Win32_Security_Authorization", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_UI_Shell"] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -126,7 +126,9 @@ async fn write_inner(
         )
     })
     .await
-    .map_err(|error| AppServerError::StartupHeld(format!("receipt worker join failed: {error}")))??;
+    .map_err(|error| {
+        AppServerError::StartupHeld(format!("receipt worker join failed: {error}"))
+    })??;
     if output.code != 0
         || output.stdout != b"receipt_written\n" && output.stdout != b"receipt_written\r\n"
     {
@@ -140,15 +142,91 @@ async fn write_inner(
 }
 
 /// Called only by the owned receipt worker; every filesystem operation stays in that process.
+/// Serializes persistence per root and rejects stale lower-generation writes for the same
+/// runtime process identity (R3-M1).
 pub fn persist(root: &Path, record: &str) -> Result<String, AppServerError> {
     let record: serde_json::Value = serde_json::from_str(record)?;
+    let lock_path = root.join(".codex_discord_rust.codex-selection.lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    let lock_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if Instant::now() >= lock_deadline {
+                    return Err(AppServerError::StartupHeld(
+                        "receipt lock acquisition timed out".into(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+    let target = root.join(".codex_discord_rust.codex-selection.json");
+    if let (Some(incoming_runtime), Some(incoming_gen)) = (
+        record
+            .get("runtime_process_identity")
+            .and_then(serde_json::Value::as_str),
+        record.get("generation").and_then(serde_json::Value::as_u64),
+    ) && let Ok(existing_bytes) = std::fs::read(&target)
+        && let Ok(existing) = serde_json::from_slice::<serde_json::Value>(&existing_bytes)
+        && existing
+            .get("runtime_process_identity")
+            .and_then(serde_json::Value::as_str)
+            == Some(incoming_runtime)
+        && existing
+            .get("generation")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|existing_gen| existing_gen > incoming_gen)
+    {
+        return Err(AppServerError::StartupHeld(
+            "stale_receipt_generation_rejected".into(),
+        ));
+    }
     let mut temporary = tempfile::NamedTempFile::new_in(root)?;
     serde_json::to_writer(&mut temporary, &record)?;
     temporary.flush()?;
     temporary.as_file().sync_all()?;
-    cdr_windows_native::atomic_replace(
-        temporary.path(),
-        &root.join(".codex_discord_rust.codex-selection.json"),
-    )?;
+    cdr_windows_native::atomic_replace(temporary.path(), &target)?;
     Ok("receipt_written".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_lower_generation_receipt_cannot_overwrite_newer_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let gen11 = json!({
+            "schema_version": 1,
+            "runtime_process_identity": "pid:42:start:100",
+            "generation": 11
+        })
+        .to_string();
+        let gen10 = json!({
+            "schema_version": 1,
+            "runtime_process_identity": "pid:42:start:100",
+            "generation": 10
+        })
+        .to_string();
+        assert_eq!(persist(root.path(), &gen11).unwrap(), "receipt_written");
+        let err = persist(root.path(), &gen10)
+            .expect_err("older generation for same runtime identity must be rejected");
+        assert!(
+            err.to_string()
+                .contains("stale_receipt_generation_rejected")
+        );
+        let stored: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(root.path().join(".codex_discord_rust.codex-selection.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored["generation"], 11);
+    }
 }

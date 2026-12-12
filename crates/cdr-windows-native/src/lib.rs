@@ -19,7 +19,9 @@ mod file_transfer;
 #[cfg(windows)]
 pub use file_identity::{resolved_file_path, same_resolved_path};
 #[cfg(windows)]
-pub use file_security::copy_file_access_rules;
+pub use file_security::{
+    copy_file_access_rules, is_trusted_user_directory, roaming_appdata_known_folder,
+};
 #[cfg(windows)]
 pub use file_transfer::{FileLeaseTransfer, transfer_file_lease};
 #[cfg(windows)]

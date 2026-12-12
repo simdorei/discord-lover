@@ -33,8 +33,7 @@ mod settings_admission;
 mod transport;
 
 pub use autocomplete::{
-    AutocompleteCatalog, CachedAutocomplete, SharedAutocompleteCatalog,
-    shared_autocomplete_catalog,
+    AutocompleteCatalog, CachedAutocomplete, SharedAutocompleteCatalog, shared_autocomplete_catalog,
 };
 pub use claims::InteractionClaimCache;
 
