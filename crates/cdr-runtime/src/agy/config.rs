@@ -101,6 +101,8 @@ pub struct AgyConfig {
     pub thought_level: Option<String>,
     #[serde(default)]
     pub auto_approve: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_mcp: Option<super::workspace_mcp::WorkspaceMcp>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -164,6 +166,7 @@ impl AgyConfig {
             model: None,
             thought_level: None,
             auto_approve: true,
+            workspace_mcp: None,
         };
         config.validate()?;
         Ok(config)
@@ -186,6 +189,9 @@ impl AgyConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(mcp) = &self.workspace_mcp {
+            mcp.validate(&self.projects)?;
+        }
         if self.category_id == Some(0) {
             return Err(AgyError::Invalid("AGY category ID must be nonzero".into()));
         }

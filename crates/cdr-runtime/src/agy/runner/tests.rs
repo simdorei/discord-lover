@@ -12,6 +12,7 @@ fn config(executable: std::path::PathBuf, cwd: &Path) -> AgyConfig {
         model: None,
         thought_level: None,
         auto_approve: false,
+        workspace_mcp: None,
     }
 }
 
@@ -41,6 +42,79 @@ fn permission_requests_are_approved_only_with_auto_approve() {
     let denied = permission_reply(false, &json!(7), &params);
     assert!(denied.get("error").is_some() && denied.get("result").is_none());
     assert_eq!(denied["error"]["code"], -32000);
+}
+
+#[tokio::test]
+async fn new_and_resumed_sessions_send_their_own_mcp_header() {
+    let (writer, mut messages) = mpsc::channel(4);
+    let acp = Arc::new(Acp {
+        writer,
+        next: AtomicU64::new(1),
+        pending: Mutex::default(),
+        sessions: Mutex::default(),
+        loaded: Mutex::default(),
+        applied: Mutex::default(),
+        dirs: HashSet::new(),
+        workspace_policy: None,
+        idle: tokio::sync::Notify::new(),
+        closed: AtomicBool::new(false),
+        active_turns: AtomicUsize::new(0),
+    });
+    let policy = crate::agy::workspace_mcp::WorkspaceMcp {
+        url: "https://example.org/mcp".into(),
+        projects: ["test".into()].into(),
+    };
+    let config = config("agy".into(), Path::new("/fixture"));
+    let fixture = Arc::clone(&acp);
+    let receiver = tokio::spawn(async move {
+        for (method, key, session) in [
+            ("session/new", "a".repeat(32), "first"),
+            ("session/resume", "b".repeat(32), "second"),
+        ] {
+            let message: Value = serde_json::from_slice(&messages.recv().await.unwrap()).unwrap();
+            assert_eq!(message["method"], method);
+            let servers = &message["params"]["mcpServers"];
+            assert_eq!(servers.as_array().unwrap().len(), 1);
+            assert_eq!(servers[0]["type"], "http");
+            assert_eq!(
+                servers[0]["headers"],
+                json!([{"name":"X-MCP-Conversation-Key","value":key}])
+            );
+            if method == "session/resume" {
+                assert_eq!(message["params"]["sessionId"], session);
+            }
+            let id = message["id"].as_u64().unwrap();
+            let reply = lock(&fixture.pending).unwrap().remove(&id).unwrap();
+            reply
+                .send(json!({"id":id, "result":{"sessionId":session}}))
+                .unwrap();
+        }
+    });
+    assert_eq!(
+        open_session(
+            &acp,
+            &config,
+            None,
+            "/fixture",
+            &[policy.server(&"a".repeat(32))]
+        )
+        .await
+        .unwrap(),
+        "first"
+    );
+    assert_eq!(
+        open_session(
+            &acp,
+            &config,
+            Some("second"),
+            "/fixture",
+            &[policy.server(&"b".repeat(32))]
+        )
+        .await
+        .unwrap(),
+        "second"
+    );
+    receiver.await.unwrap();
 }
 
 #[cfg(windows)]
@@ -201,6 +275,7 @@ while ($true) {
             "hello",
             None,
             temp.path(),
+            &[],
             stop.clone(),
             &processes,
             recorder(&saved),
@@ -217,6 +292,7 @@ while ($true) {
             "again",
             Some("acp-conv-1"),
             temp.path(),
+            &[],
             stop,
             &processes,
             recorder(&saved),
@@ -245,6 +321,7 @@ while ($true) {
             "a",
             None,
             temp.path(),
+            &[],
             stop.clone(),
             &processes,
             ok,
@@ -264,6 +341,7 @@ while ($true) {
             "b",
             None,
             &added,
+            &[],
             stop.clone(),
             &processes,
             ok,
@@ -278,6 +356,7 @@ while ($true) {
             "c",
             None,
             temp.path(),
+            &[],
             stop,
             &processes,
             ok,
@@ -319,6 +398,7 @@ while ($true) {
             "b",
             None,
             &added,
+            &[],
             stop.clone(),
             &processes,
             ok,
@@ -339,9 +419,19 @@ while ($true) {
             "{text}"
         );
         drop(opening);
-        let relaunched = execute(&config, "c", None, &added, stop, &processes, ok, |_| {})
-            .await
-            .unwrap();
+        let relaunched = execute(
+            &config,
+            "c",
+            None,
+            &added,
+            &[],
+            stop,
+            &processes,
+            ok,
+            |_| {},
+        )
+        .await
+        .unwrap();
         assert_ne!(
             pid(&served),
             pid(&relaunched),
@@ -365,6 +455,7 @@ while ($true) {
                     "hang",
                     None,
                     &cwd,
+                    &[],
                     stop,
                     &processes,
                     |_| std::future::ready(Ok(())),
@@ -391,6 +482,7 @@ while ($true) {
             "again",
             Some("acp-conv-1"),
             temp.path(),
+            &[],
             stop,
             &processes,
             |_| std::future::ready(Ok(())),
@@ -418,6 +510,7 @@ while ($true) {
             "hello",
             None,
             temp.path(),
+            &[],
             stop.clone(),
             &processes,
             |_| std::future::ready(Ok(())),
@@ -437,6 +530,7 @@ while ($true) {
             "again",
             Some("acp-conv-1"),
             temp.path(),
+            &[],
             stop,
             &processes,
             |_| std::future::ready(Ok(())),
@@ -475,6 +569,7 @@ while ($true) {
                     prompt,
                     conversation,
                     &cwd,
+                    &[],
                     stop,
                     &processes,
                     |_| std::future::ready(Ok(())),
@@ -503,6 +598,7 @@ while ($true) {
             "again",
             Some("acp-conv-1"),
             temp.path(),
+            &[],
             stop,
             &processes,
             |_| std::future::ready(Ok(())),
@@ -569,6 +665,7 @@ while ($true) {
                 "perm",
                 None,
                 temp.path(),
+                &[],
                 stop,
                 &processes,
                 |_| std::future::ready(Ok(())),
@@ -596,6 +693,7 @@ while ($true) {
             "big",
             None,
             temp.path(),
+            &[],
             stop,
             &processes,
             |_| std::future::ready(Ok(())),
@@ -622,6 +720,7 @@ while ($true) {
             "think",
             None,
             temp.path(),
+            &[],
             stop,
             &processes,
             |_| std::future::ready(Ok(())),
@@ -661,6 +760,7 @@ while ($true) {
                 "hello",
                 conversation,
                 temp.path(),
+                &[],
                 stop.clone(),
                 &processes,
                 |_| std::future::ready(Ok(())),
@@ -682,6 +782,7 @@ while ($true) {
             "again",
             Some("acp-conv-1"),
             temp.path(),
+            &[],
             stop,
             &processes,
             |_| std::future::ready(Ok(())),

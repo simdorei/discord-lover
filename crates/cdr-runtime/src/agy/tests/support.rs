@@ -175,6 +175,7 @@ async fn fixture_with_mode(preload_ready_snapshot: bool) -> Fixture {
         model: None,
         thought_level: None,
         auto_approve: false,
+        workspace_mcp: None,
     };
     let policy = Arc::new(
         RuntimeConfig::from_map(
