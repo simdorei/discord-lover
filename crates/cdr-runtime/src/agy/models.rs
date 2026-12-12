@@ -365,6 +365,7 @@ struct CatalogState {
 pub(crate) struct ModelCatalog {
     state: RwLock<CatalogState>,
     refresh_lock: tokio::sync::Mutex<()>,
+    launch_permits: Arc<tokio::sync::Semaphore>,
     bg_inflight: AtomicBool,
     active_cli_ops: Arc<AtomicUsize>,
     cancel: watch::Sender<bool>,
@@ -413,7 +414,8 @@ impl Drop for KillOnDrop {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
             let _ = child.kill();
-            let _ = child.terminate_tree_now();
+            // Wait briefly for OS termination confirmation before active_cli_ops drops (M14).
+            let _ = child.terminate_tree_bounded(Duration::from_millis(500));
         }
     }
 }
@@ -422,6 +424,7 @@ async fn fetch_cli_output(
     executable: &Path,
     args: &[String],
     deadline: tokio::time::Instant,
+    launch_permits: &Arc<tokio::sync::Semaphore>,
     active_cli_ops: &Arc<AtomicUsize>,
 ) -> std::result::Result<String, String> {
     #[cfg(test)]
@@ -434,6 +437,11 @@ async fn fetch_cli_output(
     if tokio::time::Instant::now() >= deadline {
         return Err("AGY CLI 조회 시간이 초과되었습니다.".into());
     }
+    // M13: cap concurrent blocking launch workers via permit held by the blocking task itself.
+    let permit = tokio::time::timeout_at(deadline, Arc::clone(launch_permits).acquire_owned())
+        .await
+        .map_err(|_| "AGY CLI 조회 시간이 초과되었습니다.".to_owned())?
+        .map_err(|_| "AGY CLI 실행 세마포어가 닫혔습니다.".to_owned())?;
     // `_call_op` is declared before `guard` so `KillOnDrop` finishes terminating the
     // child before `active_cli_ops` reaches zero.
     let _call_op = ActiveCliGuard::enter(active_cli_ops);
@@ -446,12 +454,16 @@ async fn fetch_cli_output(
     let args_owned = args.to_vec();
     let launch_op = ActiveCliGuard::enter(active_cli_ops);
     let launch_task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let _launch_op = launch_op;
         if aborted.load(Ordering::Acquire) {
             return Err("AGY CLI 조회가 취소되었습니다.".to_owned());
         }
         if !exe.is_file() {
             return Err("AGY executable path is unavailable".to_owned());
+        }
+        if aborted.load(Ordering::Acquire) {
+            return Err("AGY CLI 조회가 취소되었습니다.".to_owned());
         }
         let cwd = exe.parent().unwrap_or_else(|| Path::new("."));
         let (child, stdin, stdout, stderr) = process::launch_piped(&exe, &args_owned, cwd)
@@ -469,8 +481,10 @@ async fn fetch_cli_output(
         .map_err(|_| "AGY CLI 실행 작업이 비정상 종료되었습니다.".to_owned())??;
     abort_guard.armed = false;
     drop(stdin);
-    // Diagnostics may contain credentials: drain stderr unread to avoid pipe deadlock.
+    // Diagnostics may contain credentials: drain stderr unread and track its completion (M14).
+    let stderr_op = ActiveCliGuard::enter(active_cli_ops);
     tokio::spawn(async move {
+        let _stderr_op = stderr_op;
         let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
     });
     let mut bytes = Vec::new();
@@ -517,6 +531,7 @@ impl ModelCatalog {
         Self {
             state: RwLock::new(CatalogState::default()),
             refresh_lock: tokio::sync::Mutex::new(()),
+            launch_permits: Arc::new(tokio::sync::Semaphore::new(2)),
             bg_inflight: AtomicBool::new(false),
             active_cli_ops: Arc::new(AtomicUsize::new(0)),
             cancel,
@@ -620,7 +635,7 @@ impl ModelCatalog {
         let result = tokio::select! {
             biased;
             _ = cancel.changed() => return Err("AGY가 종료 중입니다.".into()),
-            out = fetch_cli_output(executable, &args, deadline, &self.active_cli_ops) => {
+            out = fetch_cli_output(executable, &args, deadline, &self.launch_permits, &self.active_cli_ops) => {
                 out.and_then(|stdout| {
                     let parsed = ModelSnapshot::parse_cli_tsv(&stdout);
                     if parsed.is_empty() {
@@ -738,7 +753,7 @@ impl ModelCatalog {
         let fetched = tokio::select! {
             biased;
             _ = cancel.changed() => return (current.default_model, current.default_thought_level),
-            out = fetch_cli_output(executable, &args, deadline, &self.active_cli_ops) => out,
+            out = fetch_cli_output(executable, &args, deadline, &self.launch_permits, &self.active_cli_ops) => out,
         };
         let Ok(stdout) = fetched else {
             return (current.default_model, current.default_thought_level);

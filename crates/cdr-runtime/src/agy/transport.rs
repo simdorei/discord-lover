@@ -14,6 +14,16 @@ pub(super) trait Messenger: Send + Sync {
     fn send_progress<'a>(&'a self, _channel: u64, _text: &'a str) -> ProgressFuture<'a> {
         Box::pin(async { Ok(None) })
     }
+    /// Nonce-enforced live stream create so late/interrupted POSTs never duplicate on retry (NEW-M5).
+    fn send_progress_idempotent<'a>(
+        &'a self,
+        channel: u64,
+        _key: &'a str,
+        _chunk_index: usize,
+        text: &'a str,
+    ) -> ProgressFuture<'a> {
+        self.send_progress(channel, text)
+    }
     fn edit_progress<'a>(&'a self, _channel: u64, _message: u64, _text: &'a str) -> SendFuture<'a> {
         Box::pin(async { Ok(()) })
     }
@@ -76,15 +86,47 @@ impl Interactions for DiscordInteractions {
     }
 }
 
+/// Splits outbound AGY messages at newline boundaries without stripping leading
+/// spaces or tabs so Python/YAML indentation survives final fallback delivery (L5).
+fn split_preserving_indent(text: &str, limit: usize) -> Vec<String> {
+    if text.trim().is_empty() {
+        return vec!["(no output)".into()];
+    }
+    let mut remaining = text.trim_start_matches(['\r', '\n']).trim_end();
+    let mut chunks = Vec::new();
+    while remaining.chars().count() > limit {
+        let prefix_end = remaining
+            .char_indices()
+            .nth(limit)
+            .map_or(remaining.len(), |(index, _)| index);
+        let prefix = &remaining[..prefix_end];
+        let split_at = prefix
+            .rfind('\n')
+            .filter(|&index| index > 0 && !prefix[..index].trim().is_empty())
+            .map_or(prefix_end, |nl| nl + 1);
+        let head = remaining[..split_at].trim_end();
+        if !head.trim().is_empty() {
+            chunks.push(head.to_owned());
+        }
+        remaining = remaining[split_at..].trim_start_matches(['\r', '\n']);
+    }
+    let tail = remaining.trim_end();
+    if !tail.trim().is_empty() {
+        chunks.push(tail.to_owned());
+    }
+    if chunks.is_empty() {
+        vec!["(no output)".into()]
+    } else {
+        chunks
+    }
+}
+
 pub(super) struct DiscordMessenger(pub Arc<Client>);
 impl Messenger for DiscordMessenger {
     fn send<'a>(&'a self, channel: u64, key: &'a str, text: &'a str) -> SendFuture<'a> {
         Box::pin(async move {
             let channel = channel_id(channel)?;
-            for (index, chunk) in cdr_discord::text::split_message(text, 1900)
-                .iter()
-                .enumerate()
-            {
+            for (index, chunk) in split_preserving_indent(text, 1900).iter().enumerate() {
                 tokio::time::timeout(
                     Duration::from_secs(15),
                     cdr_discord::idempotent_message::send_idempotent_message_receipt(
@@ -123,6 +165,38 @@ impl Messenger for DiscordMessenger {
             Ok(Some(message.id.get()))
         })
     }
+    fn send_progress_idempotent<'a>(
+        &'a self,
+        channel: u64,
+        key: &'a str,
+        chunk_index: usize,
+        text: &'a str,
+    ) -> ProgressFuture<'a> {
+        Box::pin(async move {
+            let channel = channel_id(channel)?;
+            let message_id = discord(
+                "live stream message",
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    cdr_discord::idempotent_message::send_idempotent_message_receipt(
+                        &self.0,
+                        channel,
+                        text,
+                        "agy-stream",
+                        key,
+                        chunk_index,
+                    ),
+                )
+                .await,
+            )?;
+            let parsed = message_id.parse::<u64>().map_err(|error| {
+                AgyError::Discord(format!(
+                    "AGY live stream message returned invalid id `{message_id}`: {error}"
+                ))
+            })?;
+            Ok(Some(parsed))
+        })
+    }
     fn edit_progress<'a>(&'a self, channel: u64, message: u64, text: &'a str) -> SendFuture<'a> {
         Box::pin(async move {
             let message = Id::new_checked(message)
@@ -133,11 +207,25 @@ impl Messenger for DiscordMessenger {
                 .update_message(channel_id(channel)?, message)
                 .content(Some(text))
                 .allowed_mentions(Some(&no_mentions));
-            discord(
-                "progress edit",
-                tokio::time::timeout(Duration::from_secs(10), request).await,
-            )?;
-            Ok(())
+            match tokio::time::timeout(Duration::from_secs(10), request).await {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(error)) => {
+                    if matches!(
+                        error.kind(),
+                        twilight_http::error::ErrorType::Response { status, .. }
+                            if status.get() == 404
+                    ) {
+                        Err(AgyError::MessageMissing(format!(
+                            "AGY progress edit target deleted: {error}"
+                        )))
+                    } else {
+                        Err(AgyError::Discord(format!(
+                            "AGY progress edit failed: {error}"
+                        )))
+                    }
+                }
+                Err(_) => Err(AgyError::Discord("AGY progress edit timed out".into())),
+            }
         })
     }
     fn trigger_typing(&self, channel: u64) -> SendFuture<'_> {

@@ -57,7 +57,13 @@ impl Child {
         Ok(self.0.start_kill()?)
     }
     pub(in crate::agy) fn terminate_tree_now(&mut self) -> Result<bool> {
-        match self.0.terminate_tree(std::time::Duration::ZERO) {
+        self.terminate_tree_bounded(std::time::Duration::ZERO)
+    }
+    pub(in crate::agy) fn terminate_tree_bounded(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<bool> {
+        match self.0.terminate_tree(timeout) {
             Ok(()) => Ok(true),
             Err(cdr_windows_native::NativeError::StopTimeout) => Ok(false),
             Err(error) => Err(error.into()),
@@ -103,7 +109,22 @@ impl Child {
         Ok(self.0.start_kill()?)
     }
     pub(in crate::agy) fn terminate_tree_now(&mut self) -> Result<bool> {
+        self.terminate_tree_bounded(std::time::Duration::ZERO)
+    }
+    pub(in crate::agy) fn terminate_tree_bounded(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<bool> {
         self.0.start_kill()?;
-        Ok(self.0.try_wait()?.is_some())
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if self.try_wait()?.is_some() {
+                return Ok(true);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }

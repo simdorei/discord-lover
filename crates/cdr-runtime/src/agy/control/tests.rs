@@ -334,6 +334,7 @@ async fn locked_control_marker_times_out_cleanly_without_leaving_temp_files() {
         b"{}".to_vec(),
         &mut listener,
         &mut shutdown,
+        None,
     )
     .await
     .unwrap_err();

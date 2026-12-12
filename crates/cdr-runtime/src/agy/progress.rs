@@ -9,12 +9,375 @@ use std::{
 
 const THOUGHT_TAIL: usize = 240;
 const SHOWN_TOOLS: usize = 6;
+const MAX_ACTIVE_TOOLS: usize = 24;
 const MAX_COMPLETED_TOOLS: usize = 12;
+const MAX_STORED_TOOL_ID: usize = 64;
 const MAX_STORED_TOOL_NAME: usize = 48;
 const MAX_STORED_TOOL_TITLE: usize = 128;
 const MAX_CARD: usize = 1800;
 pub(super) const STREAM_LIMIT: usize = 1850;
 pub(super) const STREAM_START_DELAY: Duration = Duration::from_millis(1500);
+
+fn is_sensitive_key_name(key: &str) -> bool {
+    let lower = key
+        .trim_matches(|c: char| matches!(c, '-' | '"' | '\'' | ' ' | '\t'))
+        .to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "apikey",
+        "api_key",
+        "api-key",
+        "access_key",
+        "access-key",
+        "private_key",
+        "private-key",
+        "client_secret",
+        "client-secret",
+        "cookie",
+        "set-cookie",
+        "credential",
+        "session_id",
+        "session-id",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+        || matches!(
+            lower.as_str(),
+            "auth" | "authorization" | "proxy-authorization" | "x-api-key" | "x-auth-token" | "bearer"
+        )
+}
+
+fn is_sensitive_flag(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "bearer"
+            | "basic"
+            | "--token"
+            | "--api-key"
+            | "--apikey"
+            | "--password"
+            | "--passwd"
+            | "--secret"
+            | "--auth"
+            | "--access-token"
+            | "--client-secret"
+            | "-p"
+    )
+}
+
+fn looks_like_standalone_secret(raw: &str) -> bool {
+    let cleaned = raw.trim_matches(|c: char| {
+        matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | ']' | '[' | '}' | '{')
+    });
+    if (cleaned.starts_with("sk-") && cleaned.len() >= 16)
+        || (cleaned.starts_with("ghp_") && cleaned.len() >= 16)
+        || (cleaned.starts_with("gho_") && cleaned.len() >= 16)
+        || (cleaned.starts_with("ghu_") && cleaned.len() >= 16)
+        || (cleaned.starts_with("ghs_") && cleaned.len() >= 16)
+        || (cleaned.starts_with("ghr_") && cleaned.len() >= 16)
+        || (cleaned.starts_with("github_pat_") && cleaned.len() >= 16)
+        || (cleaned.starts_with("AIza") && cleaned.len() >= 20)
+        || (cleaned.starts_with("xox") && cleaned.len() >= 16)
+        || (cleaned.starts_with("glpat-") && cleaned.len() >= 16)
+        || (cleaned.starts_with("npm_") && cleaned.len() >= 16)
+        || (cleaned.starts_with("AKIA")
+            && cleaned.len() == 20
+            && cleaned.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return true;
+    }
+    // JWT (`eyJ... . ... . ...`) or Discord bot token (24+.6.27+).
+    let mut parts = cleaned.split('.');
+    if let (Some(p1), Some(p2), Some(p3), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    {
+        let b64_like = |s: &str| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+        };
+        if b64_like(p1) && b64_like(p2) && b64_like(p3) {
+            if p1.starts_with("eyJ") && p1.len() >= 8 && p2.len() >= 8 && p3.len() >= 8 {
+                return true;
+            }
+            if p1.len() >= 24 && p2.len() == 6 && p3.len() >= 27 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn redact_pem_blocks(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(begin_pos) = rest.find("-----BEGIN ") {
+        out.push_str(&rest[..begin_pos]);
+        let after_begin = &rest[begin_pos..];
+        if let Some(end_marker) = after_begin.find("-----END ") {
+            let tail = &after_begin[end_marker..];
+            let block_end = tail
+                .find("-----")
+                .and_then(|first| tail[first + 5..].find("-----").map(|second| first + 5 + second + 5))
+                .map_or(after_begin.len(), |offset| end_marker + offset);
+            out.push_str("[REDACTED_KEY]");
+            rest = &after_begin[block_end..];
+        } else {
+            out.push_str("[REDACTED_KEY]");
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_url_credentials(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_pos) = rest.find("://") {
+        let after_scheme = &rest[scheme_pos + 3..];
+        let auth_end = after_scheme
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | '>' | ']' | ',' | ';')
+            })
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str(&rest[..scheme_pos + 3]);
+            out.push_str("[REDACTED]@");
+            out.push_str(&authority[at_pos + 1..]);
+            rest = &after_scheme[auth_end..];
+        } else {
+            out.push_str(&rest[..scheme_pos + 3]);
+            rest = after_scheme;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn consume_value_span(slice: &str) -> usize {
+    let bytes = slice.as_bytes();
+    if bytes.is_empty() {
+        return 0;
+    }
+    if matches!(bytes[0], b'"' | b'\'') {
+        let quote = bytes[0];
+        let mut idx = 1;
+        while idx < bytes.len() {
+            if bytes[idx] == b'\\' && idx + 1 < bytes.len() {
+                idx += 2;
+                continue;
+            }
+            if bytes[idx] == quote {
+                return idx + 1;
+            }
+            idx += 1;
+        }
+        return bytes.len();
+    }
+    slice
+        .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '}' | ']' | ')' | '&'))
+        .unwrap_or(slice.len())
+}
+
+fn try_redact_quoted_span(input: &str, idx: usize, out: &mut String) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let ch = input[idx..].chars().next()?;
+    if !matches!(ch, '"' | '\'') {
+        return None;
+    }
+    let span = consume_value_span(&input[idx..]);
+    let inner_end = if span >= 2 && bytes[idx + span - 1] == bytes[idx] {
+        idx + span - 1
+    } else {
+        idx + span
+    };
+    let inner = &input[idx + 1..inner_end];
+    if let Some(colon) = inner.find(':') {
+        let header_name = inner[..colon].trim();
+        if is_sensitive_key_name(header_name) {
+            let val = inner[colon + 1..].trim_start();
+            let scheme = val
+                .split_once(char::is_whitespace)
+                .map(|(s, _)| s)
+                .filter(|s| {
+                    s.eq_ignore_ascii_case("bearer")
+                        || s.eq_ignore_ascii_case("basic")
+                        || s.eq_ignore_ascii_case("token")
+                });
+            out.push(ch);
+            out.push_str(header_name);
+            out.push_str(": ");
+            if let Some(scheme) = scheme {
+                out.push_str(scheme);
+                out.push(' ');
+            }
+            out.push_str("[REDACTED]");
+            if inner_end < idx + span {
+                out.push(ch);
+            }
+            return Some(idx + span);
+        }
+    }
+    // JSON `"key": "value"` / `"key": value`.
+    let after_quote = &input[idx + span..];
+    let trimmed_after = after_quote.trim_start();
+    if is_sensitive_key_name(inner) && trimmed_after.starts_with(':') {
+        let colon_offset = after_quote.len() - trimmed_after.len() + 1;
+        let after_colon = &after_quote[colon_offset..];
+        let ws_after_colon = after_colon.len() - after_colon.trim_start().len();
+        let val_len = consume_value_span(&after_colon[ws_after_colon..]);
+        out.push_str(&input[idx..idx + span + colon_offset + ws_after_colon]);
+        out.push_str("[REDACTED]");
+        return Some(idx + span + colon_offset + ws_after_colon + val_len);
+    }
+    // Plain quoted string: check if it contains a standalone secret token.
+    if looks_like_standalone_secret(inner) {
+        out.push(ch);
+        out.push_str("[REDACTED]");
+        if inner_end < idx + span {
+            out.push(ch);
+        }
+    } else {
+        out.push_str(&input[idx..idx + span]);
+    }
+    Some(idx + span)
+}
+
+fn try_redact_unquoted_header_or_kv(
+    input: &str,
+    idx: usize,
+    tok: &str,
+    out: &mut String,
+) -> Option<usize> {
+    let tok_len = tok.len();
+    // Unquoted `Header:` followed by space + value (e.g., `Authorization: Bearer ...`).
+    if let Some(key) = tok.strip_suffix(':')
+        && is_sensitive_key_name(key)
+    {
+        out.push_str(tok);
+        let mut next = idx + tok_len;
+        let rest = &input[next..];
+        let ws_len = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+        out.push_str(&rest[..ws_len]);
+        next += ws_len;
+        if next < input.len() {
+            let val_rest = &input[next..];
+            let next_tok_len = val_rest.find(char::is_whitespace).unwrap_or(val_rest.len());
+            let next_tok = &val_rest[..next_tok_len];
+            if next_tok.eq_ignore_ascii_case("bearer")
+                || next_tok.eq_ignore_ascii_case("basic")
+                || next_tok.eq_ignore_ascii_case("token")
+            {
+                out.push_str(next_tok);
+                next += next_tok_len;
+                let after_scheme = &input[next..];
+                let ws2 = after_scheme.len() - after_scheme.trim_start_matches([' ', '\t']).len();
+                out.push_str(&after_scheme[..ws2]);
+                next += ws2;
+            }
+            let val_len = consume_value_span(&input[next..]);
+            if val_len > 0 {
+                out.push_str("[REDACTED]");
+                next += val_len;
+            }
+        }
+        return Some(next);
+    }
+    // `key=value` including quoted multi-word values (`--password="my secret"`).
+    if let Some(eq_pos) = tok.find('=') {
+        let key = &tok[..eq_pos];
+        if is_sensitive_key_name(key) {
+            let val_start = idx + eq_pos + 1;
+            let val_len = consume_value_span(&input[val_start..]);
+            if val_len > 0 {
+                out.push_str(key);
+                out.push_str("=[REDACTED]");
+                return Some(val_start + val_len);
+            }
+        }
+    }
+    // `key:value` without space (e.g., `x-api-key:secret123`).
+    if let Some(colon_pos) = tok.find(':')
+        && !tok[colon_pos..].starts_with("://")
+    {
+        let key = &tok[..colon_pos];
+        let val_start = idx + colon_pos + 1;
+        if is_sensitive_key_name(key) && val_start < input.len() {
+            let val_len = consume_value_span(&input[val_start..]);
+            if val_len > 0 {
+                out.push_str(key);
+                out.push_str(":[REDACTED]");
+                return Some(val_start + val_len);
+            }
+        }
+    }
+    None
+}
+
+fn redact_headers_and_kv(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0;
+    let bytes = input.as_bytes();
+    let mut redact_next_arg = false;
+    while idx < bytes.len() {
+        let ch = input[idx..].chars().next().expect("valid char boundary");
+        if ch.is_whitespace() {
+            out.push(ch);
+            idx += ch.len_utf8();
+            continue;
+        }
+        if redact_next_arg {
+            let consumed = consume_value_span(&input[idx..]);
+            out.push_str("[REDACTED]");
+            idx += consumed.max(1);
+            redact_next_arg = false;
+            continue;
+        }
+        if let Some(next_idx) = try_redact_quoted_span(input, idx, &mut out) {
+            idx = next_idx;
+            continue;
+        }
+        let tok_len = input[idx..]
+            .find(char::is_whitespace)
+            .unwrap_or(input.len() - idx);
+        let tok = &input[idx..idx + tok_len];
+        if is_sensitive_flag(tok) {
+            out.push_str(tok);
+            redact_next_arg = true;
+            idx += tok_len;
+            continue;
+        }
+        if let Some(next_idx) = try_redact_unquoted_header_or_kv(input, idx, tok, &mut out) {
+            idx = next_idx;
+            continue;
+        }
+        if looks_like_standalone_secret(tok) {
+            out.push_str("[REDACTED]");
+        } else {
+            out.push_str(tok);
+        }
+        idx += tok_len;
+    }
+    out
+}
+
+/// Masks secret credentials (tokens, API keys, auth headers, URL userinfo, PEM blocks,
+/// and quoted/unquoted secret flags/kv pairs) while preserving non-secret UX text (H5).
+#[must_use]
+pub(crate) fn redact_sensitive_text(raw: &str) -> String {
+    let no_pem = redact_pem_blocks(raw);
+    let no_url = redact_url_credentials(&no_pem);
+    redact_headers_and_kv(&no_url)
+}
 
 pub(crate) fn format_elapsed(duration: Duration) -> String {
     let secs = duration.as_secs();
@@ -66,6 +429,19 @@ fn tail(text: &str, max: usize) -> String {
     }
     let kept: String = flat.chars().skip(count - max).collect();
     format!("…{kept}")
+}
+
+fn bound_tool_id(id: &str) -> String {
+    if id.chars().count() <= MAX_STORED_TOOL_ID {
+        return id.to_owned();
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let prefix: String = id.chars().take(MAX_STORED_TOOL_ID - 17).collect();
+    format!("{prefix}#{hash:016x}")
 }
 
 fn head(text: &str, max: usize) -> String {
@@ -132,9 +508,10 @@ impl Card {
     ) {
         let now = Instant::now();
         self.last_activity = now;
+        let bounded_id = bound_tool_id(id);
         let bounded_name = name.map(|v| head(&v, MAX_STORED_TOOL_NAME));
         let bounded_title = title.map(|v| head(&v, MAX_STORED_TOOL_TITLE));
-        if let Some(tool) = self.active_tools.get_mut(id) {
+        if let Some(tool) = self.active_tools.get_mut(&bounded_id) {
             if let Some(value) = bounded_name {
                 tool.name = value;
             }
@@ -150,13 +527,18 @@ impl Card {
                 } else if tool.finished.is_none() {
                     tool.finished = Some(now.saturating_duration_since(tool.started));
                 }
-                if let Some(done_tool) = self.active_tools.remove(id) {
+                if let Some(done_tool) = self.active_tools.remove(&bounded_id) {
                     self.push_completed_tool(done_tool);
                 }
             }
             return;
         }
-        if let Some(tool) = self.completed_tools.iter_mut().rev().find(|t| t.id == id) {
+        if let Some(tool) = self
+            .completed_tools
+            .iter_mut()
+            .rev()
+            .find(|t| t.id == bounded_id)
+        {
             if let Some(value) = bounded_name {
                 tool.name = value;
             }
@@ -178,7 +560,7 @@ impl Card {
         let finished = is_done.then(|| duration_override.unwrap_or(Duration::ZERO));
         let tool = Tool {
             seq,
-            id: id.to_owned(),
+            id: bounded_id.clone(),
             name: bounded_name.unwrap_or_default(),
             title: bounded_title.unwrap_or_default(),
             status,
@@ -188,7 +570,22 @@ impl Card {
         if is_done {
             self.push_completed_tool(tool);
         } else {
-            self.active_tools.insert(id.to_owned(), tool);
+            // L6: bound active_tools so missed completion updates cannot grow unboundedly.
+            while self.active_tools.len() >= MAX_ACTIVE_TOOLS {
+                let Some(oldest_key) = self
+                    .active_tools
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.seq)
+                    .map(|(key, _)| key.clone())
+                else {
+                    break;
+                };
+                if let Some(mut evicted) = self.active_tools.remove(&oldest_key) {
+                    evicted.finished.get_or_insert_with(|| now.saturating_duration_since(evicted.started));
+                    self.push_completed_tool(evicted);
+                }
+            }
+            self.active_tools.insert(bounded_id, tool);
         }
     }
 
@@ -244,11 +641,20 @@ impl Card {
         }
     }
 
-    /// A steered follow-up turn starts; its new thinking replaces the old.
+    /// A steered follow-up turn starts; its new thinking replaces the old and
+    /// any unfinished active tools from the interrupted turn are retired (L6).
     pub fn steer(&mut self, prompt: &str) {
-        self.steer = Some(head(prompt, 80));
+        let now = Instant::now();
+        let mut stale: Vec<Tool> = self.active_tools.drain().map(|(_, tool)| tool).collect();
+        stale.sort_by_key(|tool| tool.seq);
+        for mut tool in stale {
+            tool.finished
+                .get_or_insert_with(|| now.saturating_duration_since(tool.started));
+            self.push_completed_tool(tool);
+        }
+        self.steer = Some(head(&redact_sensitive_text(prompt), 80));
         self.thought.clear();
-        self.last_activity = Instant::now();
+        self.last_activity = now;
     }
 
     fn tool_lines(&self, text: &mut String) {
@@ -271,8 +677,9 @@ impl Card {
                 (true, false) => tool.title.clone(),
                 (true, true) => "도구".into(),
             };
+            let redacted = redact_sensitive_text(&what);
             let elapsed = format_elapsed(tool.finished.unwrap_or_else(|| tool.started.elapsed()));
-            let _ = write!(text, "\n- {icon} {} ({elapsed})", head(&what, 96));
+            let _ = write!(text, "\n- {icon} {} ({elapsed})", head(&redacted, 96));
         }
     }
 
@@ -303,7 +710,8 @@ impl Card {
         if let Some(steer) = &self.steer {
             let _ = write!(text, "\n🔄 방향 전환 반영 중: \"{steer}\"");
         }
-        let thought = tail(&self.thought, THOUGHT_TAIL);
+        let redacted_thought = redact_sensitive_text(&self.thought);
+        let thought = tail(&redacted_thought, THOUGHT_TAIL);
         if thought.is_empty() {
             text.push_str("\n💭 생각 중…");
         } else {
@@ -342,9 +750,10 @@ impl Card {
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum StreamOp {
     Create {
+        segment_index: usize,
         text: String,
         seal: bool,
         next_byte: usize,
@@ -367,6 +776,8 @@ pub(super) struct LiveStream {
     active_message: Option<u64>,
     active_text: String,
     active_end: usize,
+    next_segment_index: usize,
+    uncertain_create: Option<StreamOp>,
     segment_started: Option<Instant>,
     disabled: bool,
 }
@@ -391,9 +802,25 @@ impl LiveStream {
             active_message: None,
             active_text: String::new(),
             active_end: 0,
+            next_segment_index: 0,
+            uncertain_create: None,
             segment_started: None,
             disabled: false,
         }
+    }
+
+    pub fn mark_create_inflight(&mut self, op: &StreamOp) {
+        if matches!(op, StreamOp::Create { .. }) {
+            self.uncertain_create = Some(op.clone());
+        }
+    }
+
+    pub fn take_uncertain_create(&mut self) -> Option<StreamOp> {
+        self.uncertain_create.take()
+    }
+
+    pub fn has_uncertain_create(&self) -> bool {
+        self.uncertain_create.is_some()
     }
 
     /// Records one ACP update; returns `true` when the streamer may have work.
@@ -518,6 +945,7 @@ impl LiveStream {
                 });
             }
             return Some(StreamOp::Create {
+                segment_index: self.next_segment_index,
                 text,
                 seal,
                 next_byte,
@@ -526,13 +954,18 @@ impl LiveStream {
     }
 
     pub fn record_success(&mut self, op: &StreamOp, created_id: Option<u64>, now: Instant) {
+        self.uncertain_create = None;
         let (text, seal, next_byte) = match op {
             StreamOp::Create {
+                segment_index,
                 text,
                 seal,
                 next_byte,
+            } => {
+                self.next_segment_index = self.next_segment_index.max(segment_index.saturating_add(1));
+                (text, *seal, *next_byte)
             }
-            | StreamOp::Edit {
+            StreamOp::Edit {
                 text,
                 seal,
                 next_byte,
@@ -550,6 +983,15 @@ impl LiveStream {
     }
 
     pub fn record_failure(&mut self) {
+        self.disabled = true;
+    }
+
+    /// The active live Discord message was deleted (404): roll confirmed byte
+    /// offset back to `committed_end` so final delivery resends the lost prefix (M9).
+    pub fn record_active_deleted(&mut self) {
+        self.active_message = None;
+        self.active_text.clear();
+        self.active_end = self.committed_end;
         self.disabled = true;
     }
 
@@ -731,6 +1173,7 @@ mod tests {
         assert_eq!(
             op,
             StreamOp::Create {
+                segment_index: 0,
                 text: "중간 보고".into(),
                 seal: false,
                 next_byte: "중간 보고".len(),
@@ -773,6 +1216,7 @@ mod tests {
         assert_eq!(
             op1,
             StreamOp::Create {
+                segment_index: 0,
                 text: line1.clone(),
                 seal: true,
                 next_byte: line1.len() + 1,
@@ -787,6 +1231,7 @@ mod tests {
         assert_eq!(
             op2,
             StreamOp::Create {
+                segment_index: 1,
                 text: line2.clone(),
                 seal: false,
                 next_byte: full.len(),
@@ -854,6 +1299,7 @@ mod tests {
         assert_eq!(
             op1,
             StreamOp::Create {
+                segment_index: 0,
                 text: "Summary:\n첫 문단".into(),
                 seal: false,
                 next_byte: initial.len(),
@@ -941,11 +1387,60 @@ mod tests {
         assert_eq!(
             op2,
             StreamOp::Create {
+                segment_index: 1,
                 text: "    return True".into(),
                 seal: false,
                 next_byte: full.len(),
             }
         );
         assert_eq!(stream.remaining_unsent(&full), Some("    return True"));
+    }
+
+    #[test]
+    fn live_stream_deleted_message_rolls_back_confirmed_offset() {
+        let mut stream = LiveStream::new();
+        let t0 = Instant::now();
+        stream.apply(
+            &json!({"sessionUpdate":"agent_message_chunk","content":{"text":"앞부분"}}),
+            t0,
+        );
+        let op1 = stream.next_op(t0 + STREAM_START_DELAY, false).unwrap();
+        stream.record_success(&op1, Some(9002), t0 + STREAM_START_DELAY);
+        stream.apply(
+            &json!({"sessionUpdate":"agent_message_chunk","content":{"text":" 뒷부분"}}),
+            t0 + Duration::from_secs(2),
+        );
+        // Active message 9002 was deleted on Discord (404): resend full text from committed_end (M9).
+        stream.record_active_deleted();
+        assert_eq!(stream.remaining_unsent("앞부분 뒷부분"), Some("앞부분 뒷부분"));
+    }
+
+    #[test]
+    fn card_redacts_split_thought_secrets_and_caps_active_tools() {
+        let mut card = Card::new(label(None, None));
+        card.append_thought("checking header Authorization: Bearer ");
+        card.append_thought("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature12345");
+        card.append_thought(" and sk-proj-");
+        card.append_thought("abcdefghijklmnop123456");
+        let rendered = card.running();
+        assert!(!rendered.contains("signature12345"), "{rendered}");
+        assert!(!rendered.contains("abcdefghijklmnop"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+
+        // L6: missing completion notifications must not grow active_tools beyond MAX_ACTIVE_TOOLS.
+        for i in 0..40 {
+            card.upsert_tool(
+                &format!("long-id-{i}-{}", "x".repeat(120)),
+                Some("cmd".into()),
+                Some("echo ok".into()),
+                Some("in_progress".into()),
+                None,
+            );
+        }
+        assert!(card.active_tools.len() <= MAX_ACTIVE_TOOLS);
+        assert!(card.active_tools.keys().all(|k| k.chars().count() <= MAX_STORED_TOOL_ID));
+        card.steer("new turn with --password=\"top secret\"");
+        assert!(card.active_tools.is_empty());
+        assert!(!card.running().contains("top secret"));
     }
 }

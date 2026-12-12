@@ -110,6 +110,7 @@ pub struct Response {
 }
 pub(crate) struct Control {
     task: JoinHandle<Result<()>>,
+    marker_thread: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
 }
 impl Control {
     pub(crate) fn start(
@@ -117,20 +118,44 @@ impl Control {
         root: PathBuf,
         shutdown: watch::Receiver<bool>,
     ) -> Self {
+        let marker_thread = Arc::new(std::sync::Mutex::new(None));
+        let marker_slot = Arc::clone(&marker_thread);
         let task = tokio::spawn(async move {
-            let result = serve(Arc::clone(&manager), root, shutdown).await;
+            let result = serve(Arc::clone(&manager), root, shutdown, marker_slot).await;
             if let Err(error) = &result {
                 manager.fault(format!("AGY 로컬 제어 연결 실패: {error}"));
             }
             result
         });
-        Self { task }
+        Self {
+            task,
+            marker_thread,
+        }
     }
     pub(crate) async fn join(mut self, deadline: tokio::time::Instant) -> Result<()> {
-        tokio::time::timeout_at(deadline, &mut self.task)
+        let outcome = tokio::time::timeout_at(deadline, &mut self.task)
             .await
             .map_err(|_| AgyError::CleanupUnconfirmed)?
-            .map_err(|_| AgyError::CleanupUnconfirmed)?
+            .map_err(|_| AgyError::CleanupUnconfirmed)?;
+        // L4: never report clean shutdown while the marker OS thread is still alive.
+        let handle = self
+            .marker_thread
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(handle) = handle {
+            while !handle.is_finished() {
+                if tokio::time::Instant::now() >= deadline {
+                    if let Ok(mut slot) = self.marker_thread.lock() {
+                        *slot = Some(handle);
+                    }
+                    return Err(AgyError::CleanupUnconfirmed);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let _ = handle.join();
+        }
+        outcome
     }
 }
 fn pipe_name(root: &Path) -> String {
@@ -163,13 +188,24 @@ async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
     }
 }
 
-async fn join_marker_thread(handle: std::thread::JoinHandle<()>) {
+async fn join_marker_thread(
+    handle: std::thread::JoinHandle<()>,
+    retained_slot: Option<&std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
+) -> bool {
     let join_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
     while !handle.is_finished() && tokio::time::Instant::now() < join_deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     if handle.is_finished() {
         let _ = handle.join();
+        true
+    } else {
+        if let Some(slot) = retained_slot
+            && let Ok(mut guard) = slot.lock()
+        {
+            *guard = Some(handle);
+        }
+        false
     }
 }
 
@@ -178,6 +214,7 @@ async fn persist_control_marker(
     bytes: Vec<u8>,
     listener: &mut Option<NamedPipeServer>,
     shutdown: &mut watch::Receiver<bool>,
+    retained_slot: Option<&std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
 ) -> Result<bool> {
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
@@ -200,30 +237,36 @@ async fn persist_control_marker(
         () = wait_for_shutdown(shutdown) => {
             cancel.store(true, Ordering::Release);
             drop(listener.take());
-            join_marker_thread(handle).await;
+            if !join_marker_thread(handle, retained_slot).await {
+                return Err(AgyError::CleanupUnconfirmed);
+            }
             return Ok(false);
         }
         result = tokio::time::timeout_at(marker_deadline, &mut rx) => result,
     };
     cancel.store(true, Ordering::Release);
-    join_marker_thread(handle).await;
+    let joined = join_marker_thread(handle, retained_slot).await;
     match persisted {
         Ok(Ok(Ok(()))) => Ok(true),
         Ok(Ok(Err(error))) => {
             drop(listener.take());
-            Err(error)
+            Err(if joined { error } else { AgyError::CleanupUnconfirmed })
         }
         Ok(Err(_)) => {
             drop(listener.take());
-            Err(AgyError::Invalid(
-                "AGY control marker worker exited unexpectedly".into(),
-            ))
+            Err(if joined {
+                AgyError::Invalid("AGY control marker worker exited unexpectedly".into())
+            } else {
+                AgyError::CleanupUnconfirmed
+            })
         }
         Err(_) => {
             drop(listener.take());
-            Err(AgyError::Invalid(
-                "AGY control marker write timed out".into(),
-            ))
+            Err(if joined {
+                AgyError::Invalid("AGY control marker write timed out".into())
+            } else {
+                AgyError::CleanupUnconfirmed
+            })
         }
     }
 }
@@ -232,6 +275,7 @@ async fn serve(
     manager: Arc<AgyManager>,
     root: PathBuf,
     mut shutdown: watch::Receiver<bool>,
+    marker_thread: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
 ) -> Result<()> {
     if *shutdown.borrow() || shutdown.has_changed().is_err() {
         return Ok(());
@@ -249,7 +293,15 @@ async fn serve(
     let mut listener_slot = Some(native::pipe(&name, true)?);
     let marker = root.join(MARKER);
     let bytes = serde_json::to_vec(&binding)?;
-    if !persist_control_marker(marker, bytes, &mut listener_slot, &mut shutdown).await? {
+    if !persist_control_marker(
+        marker,
+        bytes,
+        &mut listener_slot,
+        &mut shutdown,
+        Some(marker_thread.as_ref()),
+    )
+    .await?
+    {
         return Ok(());
     }
     let mut listener = listener_slot.expect("listener retained after marker persistence");

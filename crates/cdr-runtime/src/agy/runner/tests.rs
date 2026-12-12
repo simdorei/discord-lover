@@ -921,7 +921,7 @@ while ($true) {
             "third",
             Some("dyn-2"),
             temp.path(),
-            stop,
+            stop.clone(),
             &processes,
             Some(&catalog),
             |_| std::future::ready(Ok(())),
@@ -935,6 +935,60 @@ while ($true) {
             text.matches(r#""value":"medium""#).count(),
             2,
             "reset to CLI default effort must be attempted on Turn 2 and retried on Turn 3: {text}"
+        );
+
+        // M15: switch model while keeping explicit effort `xhigh` — if set_config_option
+        // fails on the new model, it must NOT stay cached as applied and must retry next turn.
+        config.model = Some("model-a".into());
+        config.thought_level = Some("xhigh".into());
+        std::fs::write(&mode_file, "ok").unwrap();
+        execute_with_catalog(
+            &config,
+            "fourth",
+            Some("dyn-2"),
+            temp.path(),
+            stop.clone(),
+            &processes,
+            Some(&catalog),
+            |_| std::future::ready(Ok(())),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        config.model = Some("model-b".into());
+        std::fs::write(&mode_file, "fail").unwrap();
+        execute_with_catalog(
+            &config,
+            "fifth",
+            Some("dyn-2"),
+            temp.path(),
+            stop.clone(),
+            &processes,
+            Some(&catalog),
+            |_| std::future::ready(Ok(())),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        std::fs::write(&mode_file, "ok").unwrap();
+        execute_with_catalog(
+            &config,
+            "sixth",
+            Some("dyn-2"),
+            temp.path(),
+            stop,
+            &processes,
+            Some(&catalog),
+            |_| std::future::ready(Ok(())),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let text = log(temp.path());
+        assert_eq!(
+            text.matches(r#""value":"xhigh""#).count(),
+            4,
+            "Turn 1, Turn 4 (model-a), Turn 5 (model-b fail), and Turn 6 (model-b retry) must all send xhigh: {text}"
         );
         processes.cleanup_all().await.unwrap();
     }

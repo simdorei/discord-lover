@@ -410,8 +410,12 @@ async fn apply_session_settings(
             }
         }
     }
+    // M15: when the model changes, an explicit effort override must be re-applied on
+    // the new model, and a failed re-apply must invalidate the cached effort so the
+    // next turn retries instead of caching the old model's level as applied.
     let mut applied_level = prev_level.clone();
-    if desired.1 != prev_level || (model_changed && desired.1.is_some()) {
+    let level_dirty = desired.1 != prev_level || (model_changed && desired.1.is_some());
+    if level_dirty {
         // Models that encode the level in their ID (e.g. claude-opus-5-5-high)
         // reject this option; unconfirmed overrides remain uncached so a later
         // turn or model change can retry cleanly.
@@ -432,6 +436,9 @@ async fn apply_session_settings(
                         applied_level.clone_from(&desired.1);
                     }
                     Err(error) => {
+                        if model_changed && desired.1.is_some() {
+                            applied_level = None;
+                        }
                         eprintln!("agy_set_thought_level_failed level={level} error={error}");
                     }
                 }

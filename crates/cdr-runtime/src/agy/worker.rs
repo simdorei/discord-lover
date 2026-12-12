@@ -288,48 +288,139 @@ struct TurnOutput {
 async fn apply_stream_op(
     messenger: &dyn Messenger,
     target: u64,
+    stream_key: &str,
     stream: &std::sync::Mutex<LiveStream>,
     op: &StreamOp,
 ) {
-    let succeeded = match op {
-        StreamOp::Create { text, .. } => match messenger.send_progress(target, text).await {
-            Ok(Some(id)) => {
-                if let Ok(mut guard) = stream.lock() {
-                    guard.record_success(op, Some(id), std::time::Instant::now());
-                }
-                true
+    match op {
+        StreamOp::Create {
+            segment_index,
+            text,
+            ..
+        } => {
+            if let Ok(mut guard) = stream.lock() {
+                guard.mark_create_inflight(op);
             }
-            _ => false,
-        },
+            match messenger
+                .send_progress_idempotent(target, stream_key, *segment_index, text)
+                .await
+            {
+                Ok(Some(id)) => {
+                    if let Ok(mut guard) = stream.lock() {
+                        guard.record_success(op, Some(id), std::time::Instant::now());
+                    }
+                }
+                Ok(None) => {
+                    if let Ok(mut guard) = stream.lock() {
+                        let _ = guard.take_uncertain_create();
+                        guard.record_failure();
+                    }
+                }
+                Err(_) => {
+                    // Leave `uncertain_create` armed so flush_stream_final can retry with the
+                    // exact same deterministic nonce before fallback (NEW-M5).
+                    if let Ok(mut guard) = stream.lock() {
+                        guard.record_failure();
+                    }
+                }
+            }
+        }
         StreamOp::Edit { message, text, .. } => {
             match messenger.edit_progress(target, *message, text).await {
                 Ok(()) => {
                     if let Ok(mut guard) = stream.lock() {
                         guard.record_success(op, None, std::time::Instant::now());
                     }
-                    true
                 }
-                Err(_) => false,
+                Err(AgyError::MessageMissing(_)) => {
+                    // Active live message was deleted (404): roll confirmed byte offset
+                    // back to committed_end so the lost prefix is resent (M9).
+                    if let Ok(mut guard) = stream.lock() {
+                        guard.record_active_deleted();
+                    }
+                }
+                Err(_) => {
+                    if let Ok(mut guard) = stream.lock() {
+                        guard.record_failure();
+                    }
+                }
             }
         }
-    };
-    if !succeeded && let Ok(mut guard) = stream.lock() {
-        guard.record_failure();
     }
 }
 
 async fn flush_stream_final(
     messenger: &dyn Messenger,
     target: u64,
+    stream_key: &str,
     stream: &std::sync::Mutex<LiveStream>,
-) {
-    while let Some(op) = stream
+    deadline: Instant,
+) -> Result<()> {
+    // First resolve any Create POST that was interrupted or failed mid-flight using
+    // the exact same deterministic nonce so Discord deduplicates it (NEW-M5).
+    if let Some(uncertain) = stream
         .lock()
         .ok()
-        .and_then(|mut guard| guard.next_op(std::time::Instant::now(), true))
+        .and_then(|mut guard| guard.take_uncertain_create())
     {
-        apply_stream_op(messenger, target, stream, &op).await;
+        if Instant::now() >= deadline {
+            if let Ok(mut guard) = stream.lock() {
+                guard.mark_create_inflight(&uncertain);
+            }
+            return Err(AgyError::Discord(
+                "AGY live stream create outcome unconfirmed; result remains in the AGY store"
+                    .into(),
+            ));
+        }
+        if let StreamOp::Create {
+            segment_index,
+            ref text,
+            ..
+        } = uncertain
+        {
+            match tokio::time::timeout_at(
+                deadline,
+                messenger.send_progress_idempotent(target, stream_key, segment_index, text),
+            )
+            .await
+            {
+                Ok(Ok(Some(id))) => {
+                    if let Ok(mut guard) = stream.lock() {
+                        guard.record_success(&uncertain, Some(id), std::time::Instant::now());
+                    }
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(_)) | Err(_) => {
+                    if let Ok(mut guard) = stream.lock() {
+                        guard.mark_create_inflight(&uncertain);
+                    }
+                    return Err(AgyError::Discord(
+                        "AGY live stream create outcome unconfirmed; result remains in the AGY store"
+                            .into(),
+                    ));
+                }
+            }
+        }
     }
+    while Instant::now() < deadline {
+        let Some(op) = stream
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.next_op(std::time::Instant::now(), true))
+        else {
+            break;
+        };
+        if tokio::time::timeout_at(
+            deadline,
+            apply_stream_op(messenger, target, stream_key, stream, &op),
+        )
+        .await
+        .is_err()
+        {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Rate-limited live card edits, live speech streaming, and typing indicator
@@ -342,6 +433,7 @@ async fn flush_stream_final(
 async fn show_progress(
     messenger: &dyn Messenger,
     target: u64,
+    stream_key: &str,
     message: Option<u64>,
     card: &std::sync::Mutex<Card>,
     stream: &std::sync::Mutex<LiveStream>,
@@ -380,7 +472,7 @@ async fn show_progress(
             () = tokio::time::sleep_until(stream_due.unwrap_or_else(Instant::now)), if stream_due.is_some() => {
                 let op = stream.lock().ok().and_then(|mut s| s.next_op(std::time::Instant::now(), false));
                 if let Some(op) = op {
-                    apply_stream_op(messenger, target, stream, &op).await;
+                    apply_stream_op(messenger, target, stream_key, stream, &op).await;
                     last_stream_edit = Some(std::time::Instant::now());
                 }
             }
@@ -530,6 +622,23 @@ async fn execute(service: &AgyRuntime, job: &Job, target: &mut u64) -> Result<Tu
     with_card(service, job, *target, label).await
 }
 
+/// Resolves only when the job is genuinely stopped or draining — NOT when
+/// `job.stop` was raised solely to deliver a queued in-turn steer.
+async fn wait_true_stop(
+    service: &AgyRuntime,
+    job: &Job,
+    stop_rx: &mut watch::Receiver<bool>,
+) {
+    loop {
+        if service.draining.load(Ordering::Acquire) || stopped(service, job) {
+            return;
+        }
+        if stop_rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Opens the live status card, runs the turns, then leaves the card final.
 async fn with_card(
     service: &AgyRuntime,
@@ -539,17 +648,41 @@ async fn with_card(
 ) -> Result<TurnOutput> {
     let card = std::sync::Mutex::new(Card::new(label));
     let initial = card.lock().map(|c| c.running()).unwrap_or_default();
-    let message = if let Ok(Some(message)) = service.messenger.send_progress(target, &initial).await
-    {
-        Some(message)
+    let mut stop_rx = job.stop.clone();
+    // Bound initial progress POST and cancel immediately on real stop/drain (M10),
+    // without prematurely cancelling a job whose stop flag was raised for a queued steer.
+    let message = if service.draining.load(Ordering::Acquire) || stopped(service, job) {
+        return Err(AgyError::Stopped);
     } else {
-        service
-            .messenger
-            .send(target, &format!("{}:start", job.id), &initial)
-            .await?;
-        None
+        let initial_post = tokio::select! {
+            biased;
+            () = wait_true_stop(service, job, &mut stop_rx) => None,
+            res = tokio::time::timeout(
+                Duration::from_secs(3),
+                service.messenger.send_progress(target, &initial),
+            ) => Some(res),
+        };
+        match initial_post {
+            None => return Err(AgyError::Stopped),
+            Some(Ok(Ok(Some(message)))) => Some(message),
+            Some(_) => {
+                if !service.draining.load(Ordering::Acquire) && !stopped(service, job) {
+                    let _ = tokio::time::timeout(
+                        PROGRESS_FINISH_BUDGET,
+                        service
+                            .messenger
+                            .send(target, &format!("{}:start", job.id), &initial),
+                    )
+                    .await;
+                }
+                None
+            }
+        }
     };
     let outcome = turns(service, job, target, &card, message).await;
+    // Share ONE short teardown deadline across final card PATCH and final stream flush
+    // so slow Discord UI requests can never push shutdown past 5s FaultedBlocked (M10).
+    let ui_deadline = Instant::now() + PROGRESS_FINISH_BUDGET;
     if let Some(message) = message {
         let headline = match &outcome {
             Ok(_) => "✅ AGY 작업 완료",
@@ -560,14 +693,16 @@ async fn with_card(
             .lock()
             .map(|c| c.finished(headline))
             .unwrap_or_default();
-        let final_edit = service.messenger.edit_progress(target, message, &text);
-        let edit_result = if service.draining.load(Ordering::Acquire) || stopped(service, job) {
-            tokio::time::timeout(PROGRESS_FINISH_BUDGET, final_edit)
-                .await
-                .unwrap_or_else(|_| Err(AgyError::Discord("progress final edit timed out during drain".into())))
-        } else {
-            final_edit.await
-        };
+        let edit_result = tokio::time::timeout_at(
+            ui_deadline,
+            service.messenger.edit_progress(target, message, &text),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(AgyError::Discord(
+                "progress final edit exceeded teardown deadline".into(),
+            ))
+        });
         if let Err(error) = edit_result {
             eprintln!(
                 "agy_progress_final_edit_failed request={} error={error}",
@@ -576,11 +711,36 @@ async fn with_card(
         }
     }
     match outcome {
-        Ok((full_text, stream)) => {
-            flush_stream_final(service.messenger.as_ref(), target, &stream).await;
+        Ok((full_text, stream, stream_key)) => {
+            if let Err(error) = flush_stream_final(
+                service.messenger.as_ref(),
+                target,
+                &stream_key,
+                &stream,
+                ui_deadline,
+            )
+            .await
+            {
+                eprintln!(
+                    "agy_live_stream_final_flush_unconfirmed request={} error={error}",
+                    job.id
+                );
+                // Do NOT resend full_text under a second nonce when an earlier live Create
+                // could not be confirmed; keep the durable result in SQLite (NEW-M5).
+                return Ok(TurnOutput {
+                    full_text,
+                    unsent: None,
+                });
+            }
             let unsent = stream.lock().ok().map_or_else(
                 || Some(full_text.clone()),
-                |s| s.remaining_unsent(&full_text).map(str::to_owned),
+                |s| {
+                    if s.has_uncertain_create() {
+                        None
+                    } else {
+                        s.remaining_unsent(&full_text).map(str::to_owned)
+                    }
+                },
             );
             Ok(TurnOutput { full_text, unsent })
         }
@@ -599,12 +759,15 @@ async fn turns(
     target: u64,
     card: &std::sync::Mutex<Card>,
     message: Option<u64>,
-) -> Result<(String, std::sync::Mutex<LiveStream>)> {
+) -> Result<(String, std::sync::Mutex<LiveStream>, String)> {
     let mut prompt = job.prompt.clone();
+    let mut turn_index: usize = 0;
     loop {
         let card_changed = Notify::new();
         let stream_changed = Notify::new();
         let stream = std::sync::Mutex::new(LiveStream::new());
+        let stream_key = format!("{}:t{turn_index}", job.id);
+        turn_index = turn_index.saturating_add(1);
         // Re-read per turn: a steer may follow a `!model` or the first turn's
         // newly persisted conversation id.
         let session = service
@@ -659,6 +822,7 @@ async fn turns(
                 let progress = show_progress(
                     service.messenger.as_ref(),
                     target,
+                    &stream_key,
                     message,
                     card,
                     &stream,
@@ -684,7 +848,7 @@ async fn turns(
         );
         let can_continue = matches!(outcome, Ok(_) | Err(AgyError::Stopped));
         let Some(steer) = take_steer_or_close(service, job, can_continue)? else {
-            return outcome.map(|text| (text, stream));
+            return outcome.map(|text| (text, stream, stream_key));
         };
         let text = card.lock().map_or_else(
             |_| String::new(),
@@ -702,10 +866,11 @@ async fn turns(
             format!("{prompt}\n\n{steer}")
         };
         if let Some(message) = message {
-            let _ = service
-                .messenger
-                .edit_progress(target, message, &text)
-                .await;
+            let _ = tokio::time::timeout(
+                PROGRESS_FINISH_BUDGET,
+                service.messenger.edit_progress(target, message, &text),
+            )
+            .await;
         }
     }
 }

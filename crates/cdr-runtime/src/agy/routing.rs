@@ -75,6 +75,7 @@ pub(crate) struct AgyRouting {
     recovery: mpsc::Sender<Work>,
     acknowledgments: mpsc::Sender<Work>,
     rejections: mpsc::Sender<Work>,
+    busy_messages: mpsc::Sender<Work>,
     messenger: Arc<dyn Messenger>,
 }
 pub(crate) struct ManagedRouting {
@@ -127,6 +128,7 @@ impl AgyRouting {
         let (recovery, rrx) = mpsc::channel(8);
         let (acknowledgments, arx) = mpsc::channel(64);
         let (rejections, brx) = mpsc::channel(64);
+        let (busy_messages, mrx) = mpsc::channel(32);
         let service = Self {
             manager,
             policy,
@@ -139,6 +141,7 @@ impl AgyRouting {
             recovery,
             acknowledgments,
             rejections,
+            busy_messages,
             messenger,
         };
         let mut tasks = Vec::new();
@@ -150,6 +153,7 @@ impl AgyRouting {
             (rrx, 1),
             (arx, 64),
             (brx, 64),
+            (mrx, 2),
         ] {
             let service = service.clone();
             let shutdown = shutdown.clone();
@@ -247,7 +251,8 @@ impl AgyRouting {
         if let Err(error) = lane.try_send(work)
             && let Work::Message(item) = error.into_inner()
         {
-            let _ = self.rejections.try_send(Work::BusyMessage(item));
+            // Keep BusyMessage isolated from interaction rejection ACKs (NEW-M6).
+            let _ = self.busy_messages.try_send(Work::BusyMessage(item));
         }
         None
     }

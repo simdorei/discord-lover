@@ -54,6 +54,8 @@ pub enum AgyError {
     Protocol(String),
     #[error("AGY Discord: {0}")]
     Discord(String),
+    #[error("AGY Discord message missing: {0}")]
+    MessageMissing(String),
     #[error("AGY 작업을 중단했습니다.")]
     Stopped,
     #[error("AGY 소유 프로세스 종료가 확인되지 않았습니다. 재활성화를 보류합니다.")]
