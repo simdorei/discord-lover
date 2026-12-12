@@ -89,7 +89,9 @@ fn server_from_client(client: AppServerClient) -> ResidentAppServer {
     ResidentAppServer {
         instance_id: uuid::Uuid::new_v4().to_string(),
         state: ResidentState::new(client),
-        config: AppServerConfig::new(std::env::current_exe().expect("test executable")),
+        config: Mutex::new(super::ResidentConfig::new(AppServerConfig::new(
+            std::env::current_exe().expect("test executable"),
+        ))),
         restart_lock: AsyncMutex::new(()),
         notifications,
         server_requests,

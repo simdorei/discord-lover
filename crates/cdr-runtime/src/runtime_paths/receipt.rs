@@ -30,6 +30,16 @@ pub async fn write_using(
     }
 }
 
+/// Best-effort receipt refresh after a hot Codex restart; never closes the resident server.
+pub async fn write_best_effort(
+    paths: &RuntimePaths,
+    server: &ResidentAppServer,
+    deadline: Instant,
+) -> Result<(), AppServerError> {
+    let runtime = std::env::current_exe()?;
+    write_inner(&runtime, paths, server, deadline).await
+}
+
 async fn close_on_error(
     server: &Arc<ResidentAppServer>,
     primary: AppServerError,
@@ -94,22 +104,29 @@ async fn write_inner(
         .checked_sub(Duration::from_secs(8))
         .ok_or_else(|| AppServerError::StartupHeld("receipt deadline exhausted".into()))?;
     // No parent-side temporary/request file: all receipt filesystem I/O is owned by this Job.
-    let output = cdr_windows_native::capture_bounded(
-        runtime,
-        &[
-            "--admin".into(),
-            "codex-selection-worker".into(),
-            "--record-json".into(),
-            record.clone(),
-            "--repo-root".into(),
-            paths.root.display().to_string(),
-        ],
-        &paths.root,
-        &std::env::vars().collect(),
-        worker_deadline,
-        Duration::from_secs(1),
-        65_536,
-    )?;
+    let runtime_owned = runtime.to_owned();
+    let root_owned = paths.root.clone();
+    let record_owned = record.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        cdr_windows_native::capture_bounded(
+            &runtime_owned,
+            &[
+                "--admin".into(),
+                "codex-selection-worker".into(),
+                "--record-json".into(),
+                record_owned,
+                "--repo-root".into(),
+                root_owned.display().to_string(),
+            ],
+            &root_owned,
+            &std::env::vars().collect(),
+            worker_deadline,
+            Duration::from_secs(1),
+            65_536,
+        )
+    })
+    .await
+    .map_err(|error| AppServerError::StartupHeld(format!("receipt worker join failed: {error}")))??;
     if output.code != 0
         || output.stdout != b"receipt_written\n" && output.stdout != b"receipt_written\r\n"
     {

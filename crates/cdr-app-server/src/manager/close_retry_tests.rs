@@ -66,7 +66,9 @@ pub(super) fn test_server() -> (ResidentAppServer, AppServerClient) {
     let server = ResidentAppServer {
         instance_id: uuid::Uuid::new_v4().to_string(),
         state: ResidentState::new(client.clone()),
-        config: AppServerConfig::new(std::env::current_exe().expect("test executable")),
+        config: Mutex::new(super::ResidentConfig::new(AppServerConfig::new(
+            std::env::current_exe().expect("test executable"),
+        ))),
         restart_lock: AsyncMutex::new(()),
         notifications,
         server_requests,

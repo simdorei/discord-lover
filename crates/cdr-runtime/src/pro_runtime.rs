@@ -45,6 +45,7 @@ pub struct ProPromptRuntime {
     external_status_path: PathBuf,
     state_db: PathBuf,
     codex_exe: PathBuf,
+    initial_server_exe: PathBuf,
     manifest: PathBuf,
     server: Arc<ResidentAppServer>,
     remote: Option<RemoteMcpConfig>,
@@ -156,11 +157,13 @@ impl ProPromptRuntime {
             || root.join("bot_data").join("remote_mcp_status.json"),
             |cfg| cfg.resolve_status_file_path(&root),
         );
+        let initial_server_exe = server.current_executable();
         Self {
             root,
             external_status_path,
             state_db,
             codex_exe,
+            initial_server_exe,
             manifest,
             server,
             remote,
@@ -364,7 +367,13 @@ impl ProPromptRuntime {
     }
 
     async fn preflight_once(&self) -> Result<(), ProError> {
-        let current = capture_plugins(&self.codex_exe)
+        let server_exe = self.server.current_executable();
+        let codex_exe = if server_exe == self.initial_server_exe {
+            self.codex_exe.clone()
+        } else {
+            server_exe
+        };
+        let current = capture_plugins(&codex_exe)
             .await
             .map_err(ProError::Preflight)?;
         let expected = expected_remote_plugin_version(&self.manifest)?;

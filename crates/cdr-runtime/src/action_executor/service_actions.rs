@@ -1,3 +1,7 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
 use cdr_app_server::requests::{list_models, rate_limits};
 
 use super::model_catalog::reserve;
@@ -6,6 +10,99 @@ use crate::queue_runner::TurnBackend;
 #[cfg(test)]
 #[path = "diagnostic_connected_tests.rs"]
 mod connected_tests;
+
+#[derive(Clone, Debug)]
+pub struct CodexReloadContext {
+    root: PathBuf,
+    env_path: PathBuf,
+    base_environment: BTreeMap<String, String>,
+    process_codex_exe: Option<String>,
+    codex_home: PathBuf,
+    local_computer_enabled: bool,
+}
+
+impl CodexReloadContext {
+    #[must_use]
+    pub fn new(
+        root: PathBuf,
+        env_path: PathBuf,
+        base_environment: BTreeMap<String, String>,
+        codex_home: PathBuf,
+        local_computer_enabled: bool,
+    ) -> Self {
+        Self {
+            root,
+            env_path,
+            base_environment,
+            process_codex_exe: std::env::var("CODEX_EXE").ok(),
+            codex_home,
+            local_computer_enabled,
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_process_codex_exe(mut self, value: Option<String>) -> Self {
+        self.process_codex_exe = value;
+        self
+    }
+
+    pub(crate) fn reload_environment(&self) -> Result<BTreeMap<String, String>, ActionError> {
+        let mut env = self.base_environment.clone();
+        env.retain(|key, _| {
+            !key.eq_ignore_ascii_case("CODEX_EXE") && !key.eq_ignore_ascii_case("CODEX_HOME")
+        });
+        if let Some(process_exe) = &self.process_codex_exe {
+            env.insert("CODEX_EXE".into(), process_exe.clone());
+        }
+        let mut file_env = BTreeMap::new();
+        crate::startup::merge_env_file(&mut file_env, &self.env_path)
+            .map_err(|error| ActionError::Invalid(error.to_string()))?;
+        if let Some((_, value)) = file_env
+            .into_iter()
+            .find(|(key, _)| key.trim_start_matches('\u{feff}').eq_ignore_ascii_case("CODEX_EXE"))
+        {
+            env.insert("CODEX_EXE".into(), value);
+        }
+        env.insert(
+            "CODEX_HOME".into(),
+            self.codex_home.to_string_lossy().into_owned(),
+        );
+        Ok(env)
+    }
+
+    fn discover_app_server_config(
+        &self,
+    ) -> Result<(cdr_app_server::AppServerConfig, crate::runtime_paths::RuntimePaths), ActionError>
+    {
+        let environment = self.reload_environment()?;
+        let deadline = std::time::Instant::now() + cdr_app_server::APP_SERVER_STARTUP_TIMEOUT;
+        let mut paths = crate::runtime_paths::RuntimePaths::discover(
+            &environment,
+            &self.root,
+            deadline,
+            std::time::Duration::from_secs(8),
+        )
+        .map_err(|error| ActionError::Invalid(format!("Codex 재탐색 실패: {error}")))?;
+        paths.codex_home.clone_from(&self.codex_home);
+        let config = crate::discord_runtime::build_app_server_config(
+            &mut paths,
+            &environment,
+            &self.root,
+            deadline,
+            self.local_computer_enabled,
+        )
+        .map_err(|error| ActionError::Invalid(format!("Codex 설정 구성 실패: {error}")))?;
+        Ok((config, paths))
+    }
+}
+
+#[cfg(windows)]
+fn same_normalized_path(left: &Path, right: &Path) -> bool {
+    left.to_string_lossy()
+        .replace('\\', "/")
+        .eq_ignore_ascii_case(&right.to_string_lossy().replace('\\', "/"))
+}
 
 impl<B: TurnBackend> ActionExecutor<B> {
     pub(super) async fn doctor(&self) -> Result<ActionResult, ActionError> {
@@ -28,7 +125,9 @@ impl<B: TurnBackend> ActionExecutor<B> {
         #[cfg(windows)]
         let mut text = text;
         #[cfg(windows)]
-        if let (Some(selection), Some(server)) = (&self.codex_selection, &self.server) {
+        if let Some(server) = &self.server
+            && let Some(selection) = self.current_codex_selection(server)
+        {
             let snapshot = server.lifecycle_snapshot().await;
             let observed = snapshot.process_id.and_then(|pid| {
                 cdr_windows_native::query_live_process_metadata(pid)
@@ -36,13 +135,9 @@ impl<B: TurnBackend> ActionExecutor<B> {
                     .flatten()
             });
             if snapshot.healthy
-                && observed.as_ref().is_some_and(|process| {
-                    process
-                        .executable_path
-                        .to_string_lossy()
-                        .replace('\\', "/")
-                        .eq_ignore_ascii_case(&selection.path.to_string_lossy().replace('\\', "/"))
-                })
+                && observed
+                    .as_ref()
+                    .is_some_and(|process| same_normalized_path(&process.executable_path, &selection.path))
             {
                 use std::fmt::Write;
                 let _ = write!(
@@ -93,6 +188,7 @@ impl<B: TurnBackend> ActionExecutor<B> {
         let generation = server.generation();
         super::settings_action::ready(server, generation).await?;
         let mut catalog = server.execute(list_models(), Some(generation)).await?;
+        self.update_autocomplete_from_catalog(&catalog);
         let mut reserve_listed = false;
         // Optional quota discovery must not turn an unavailable Reserve read into a normal-model outage.
         if matches!(field, None | Some("model"))
@@ -165,13 +261,120 @@ impl<B: TurnBackend> ActionExecutor<B> {
 
     pub(super) async fn restart_codex(&self) -> Result<ActionResult, ActionError> {
         let server = self.server.as_ref().ok_or(ActionError::MissingAppServer)?;
-        let restarted = server.force_restart_if_quiescent().await?;
-        Ok(immediate(if restarted {
-            "Resident Codex app-server restarted.".to_owned()
+        let Some(reload) = &self.codex_reload else {
+            let restarted = server.force_restart_if_quiescent().await?;
+            return Ok(immediate(if restarted {
+                "Resident Codex app-server restarted.".to_owned()
+            } else {
+                "Codex app-server restart is pending until active turns and approvals finish."
+                    .to_owned()
+            }));
+        };
+        let reload = Arc::clone(reload);
+        let (config, paths) = tokio::task::spawn_blocking(move || reload.discover_app_server_config())
+            .await
+            .map_err(|error| ActionError::Invalid(format!("Codex 재탐색 작업 실패: {error}")))??;
+        let summary = format_codex_target(&paths);
+        #[cfg(windows)]
+        self.record_codex_reload_snapshot(server, &paths);
+        let restarted = server
+            .force_restart_with_config_if_quiescent(config)
+            .await?;
+        if restarted {
+            self.refresh_autocomplete_best_effort(server).await;
+            Ok(immediate(format!(
+                "Resident Codex app-server restarted.\n{summary}"
+            )))
         } else {
-            "Codex app-server restart is pending until active turns and approvals finish."
-                .to_owned()
-        }))
+            Ok(immediate(format!(
+                "Codex app-server restart is pending until active turns and approvals finish.\nstaged {summary}"
+            )))
+        }
+    }
+
+    fn update_autocomplete_from_catalog(&self, catalog: &serde_json::Value) {
+        if let Some(autocomplete) = &self.autocomplete
+            && let Ok(mut guard) = autocomplete.write()
+        {
+            *guard = Arc::new(
+                crate::discord_dispatch::AutocompleteCatalog::from_model_list(catalog),
+            );
+        }
+    }
+
+    async fn refresh_autocomplete_best_effort(&self, server: &cdr_app_server::ResidentAppServer) {
+        if self.autocomplete.is_none() {
+            return;
+        }
+        let generation = server.generation();
+        if let Ok(Ok(catalog)) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            server.execute(list_models(), Some(generation)),
+        )
+        .await
+        {
+            self.update_autocomplete_from_catalog(&catalog);
+        }
+    }
+
+    #[cfg(windows)]
+    fn current_codex_selection(
+        &self,
+        server: &cdr_app_server::ResidentAppServer,
+    ) -> Option<crate::runtime_paths::selection::CodexSelection> {
+        let active_exe = server.current_executable();
+        let guard = self.codex_selections.lock().ok()?;
+        guard
+            .iter()
+            .rev()
+            .find(|selection| same_normalized_path(&selection.path, &active_exe))
+            .cloned()
+            .or_else(|| (guard.len() == 1).then(|| guard[0].clone()))
+    }
+
+    #[cfg(windows)]
+    fn record_codex_reload_snapshot(
+        &self,
+        server: &cdr_app_server::ResidentAppServer,
+        paths: &crate::runtime_paths::RuntimePaths,
+    ) {
+        let active_exe = server.current_executable();
+        if let Some(selection) = &paths.codex_selection
+            && let Ok(mut guard) = self.codex_selections.lock()
+        {
+            guard.retain(|item| !same_normalized_path(&item.path, &selection.path));
+            guard.push(selection.clone());
+            trim_keeping_active(&mut guard, &active_exe, |item| &item.path);
+        }
+        if let Ok(mut guard) = self.runtime_paths_snapshots.lock() {
+            guard.retain(|item| !same_normalized_path(&item.codex_exe, &paths.codex_exe));
+            guard.push(paths.clone());
+            trim_keeping_active(&mut guard, &active_exe, |item| &item.codex_exe);
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn refresh_codex_receipt_best_effort(
+        &self,
+        server: &cdr_app_server::ResidentAppServer,
+    ) {
+        let active_exe = server.current_executable();
+        let snapshot = self.runtime_paths_snapshots.lock().ok().and_then(|guard| {
+            guard
+                .iter()
+                .rev()
+                .find(|item| same_normalized_path(&item.codex_exe, &active_exe))
+                .cloned()
+        });
+        let Some(paths) = snapshot else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + cdr_app_server::APP_SERVER_STARTUP_TIMEOUT;
+        if let Err(error) =
+            crate::runtime_paths::receipt::write_best_effort(&paths, server, deadline).await
+        {
+            eprintln!("codex_selection_receipt_refresh_failed: {error}");
+        }
     }
 
     pub(super) fn force_restart_codex() -> Result<ActionResult, ActionError> {
@@ -252,6 +455,38 @@ impl<B: TurnBackend> ActionExecutor<B> {
     }
 }
 
+fn format_codex_target(paths: &crate::runtime_paths::RuntimePaths) -> String {
+    #[cfg(windows)]
+    if let Some(selection) = &paths.codex_selection {
+        return format!(
+            "codex_cli: {} ({:?})\ncodex_path: {}",
+            selection.version,
+            selection.source,
+            selection.path.display()
+        );
+    }
+    format!(
+        "codex_source: {:?}\ncodex_path: {}",
+        paths.codex_exe_source,
+        paths.codex_exe.display()
+    )
+}
+
+#[cfg(windows)]
+fn trim_keeping_active<T>(items: &mut Vec<T>, active_exe: &Path, path_of: impl Fn(&T) -> &Path) {
+    const MAX_ENTRIES: usize = 4;
+    while items.len() > MAX_ENTRIES {
+        if let Some(index) = items
+            .iter()
+            .position(|item| !same_normalized_path(path_of(item), active_exe))
+        {
+            items.remove(index);
+        } else {
+            items.remove(0);
+        }
+    }
+}
+
 #[cfg(windows)]
 fn spawn_force_restart(
     root: &std::path::Path,
@@ -327,5 +562,67 @@ $ErrorActionPreference='Stop'
         assert_eq!(received["identity"], identity);
         assert_eq!(received["root"], root.path().to_str().unwrap());
         assert_eq!(received["force"], true);
+    }
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use std::collections::BTreeMap;
+
+    use super::CodexReloadContext;
+
+    #[test]
+    fn reload_environment_picks_up_codex_exe_changes_and_preserves_codex_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let env_path = dir.path().join(".env");
+        let codex_home = dir.path().join("home");
+        std::fs::write(
+            &env_path,
+            "CODEX_EXE=C:\\new\\codex.exe\nCODEX_HOME=C:\\mutated\\home\nDISCORD_BOT_TOKEN=mutated\n",
+        )
+        .unwrap();
+
+        let base = BTreeMap::from([
+            ("CODEX_EXE".to_owned(), "auto".to_owned()),
+            ("CODEX_HOME".to_owned(), codex_home.display().to_string()),
+            ("DISCORD_BOT_TOKEN".to_owned(), "original".to_owned()),
+        ]);
+        let ctx = CodexReloadContext::new(
+            dir.path().to_owned(),
+            env_path.clone(),
+            base,
+            codex_home.clone(),
+            false,
+        )
+        .with_process_codex_exe(Some("C:\\proc\\codex.exe".to_owned()));
+
+        let reloaded = ctx.reload_environment().unwrap();
+        assert_eq!(
+            reloaded.get("CODEX_EXE").map(String::as_str),
+            Some("C:\\new\\codex.exe")
+        );
+        assert_eq!(
+            reloaded.get("CODEX_HOME").map(String::as_str),
+            Some(codex_home.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            reloaded.get("DISCORD_BOT_TOKEN").map(String::as_str),
+            Some("original")
+        );
+
+        std::fs::write(&env_path, "CODEX_EXE=\n").unwrap();
+        let cleared = ctx.reload_environment().unwrap();
+        assert_eq!(cleared.get("CODEX_EXE").map(String::as_str), Some(""));
+
+        std::fs::write(&env_path, "DISCORD_BOT_TOKEN=other\n").unwrap();
+        let fallback_process = ctx.reload_environment().unwrap();
+        assert_eq!(
+            fallback_process.get("CODEX_EXE").map(String::as_str),
+            Some("C:\\proc\\codex.exe")
+        );
+
+        let no_process = ctx.with_process_codex_exe(None);
+        let absent = no_process.reload_environment().unwrap();
+        assert!(!absent.contains_key("CODEX_EXE"));
     }
 }

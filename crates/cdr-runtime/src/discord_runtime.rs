@@ -76,6 +76,7 @@ fn request_remote_handoff_if_needed(paths: &RuntimePaths, control: Option<&Remot
 pub async fn run(
     config: RuntimeConfig,
     environment: &std::collections::BTreeMap<String, String>,
+    env_path: &std::path::Path,
 ) -> Result<(), DiscordRuntimeError> {
     let root = std::env::current_dir().map_err(DiscordRuntimeError::CurrentDirectory)?;
     let startup_deadline = std::time::Instant::now() + cdr_app_server::APP_SERVER_STARTUP_TIMEOUT;
@@ -128,12 +129,24 @@ pub async fn run(
     let codex_progress_receiver = server.subscribe_notifications();
     let server_request_receiver = server.subscribe_server_requests();
     let remote_status = RemoteAgentStatus::default();
+    let autocomplete = Arc::new(std::sync::RwLock::new(Arc::new(
+        crate::discord_dispatch::AutocompleteCatalog::default(),
+    )));
+    let codex_reload = crate::action_executor::CodexReloadContext::new(
+        root.clone(),
+        env_path.to_owned(),
+        environment.clone(),
+        paths.codex_home.clone(),
+        config.headless_computer_use,
+    );
     let (queue, executor) = build_executor(
         &paths,
         &config,
         Arc::clone(&server),
         remote_status.clone(),
         admission_gate.clone(),
+        Some(codex_reload),
+        Some(Arc::clone(&autocomplete)),
     )
     .await?;
     let interaction_policy = Arc::new(interaction_policy(&config, executor.mirror_db())?);
@@ -146,7 +159,10 @@ pub async fn run(
     )
     .await?;
     let http = gateway.http();
-    let autocomplete = Arc::new(load_autocomplete(&server).await?);
+    let loaded_autocomplete = Arc::new(load_autocomplete(&server).await?);
+    if let Ok(mut guard) = autocomplete.write() {
+        *guard = loaded_autocomplete;
+    }
     let attachment_client = Arc::new(reqwest::Client::new());
     let (completion_shutdown, completion_shutdown_rx) = watch::channel(false);
     let agy = crate::agy::manager::AgyManager::start(
@@ -234,6 +250,16 @@ pub async fn run(
         "app-server-supervisor",
         worker_exit_notifier.clone(),
         Arc::clone(&server).run_restart_supervisor(completion_shutdown.subscribe()),
+    ));
+    workers.push(spawn_unit_worker(
+        "autocomplete-refresh",
+        worker_exit_notifier.clone(),
+        run_autocomplete_refresh(
+            Arc::clone(&server),
+            Arc::clone(&autocomplete),
+            Arc::clone(&executor),
+            completion_shutdown.subscribe(),
+        ),
     ));
     let heartbeat = spawn_unit_worker(
         "heartbeat",
@@ -409,6 +435,41 @@ async fn start_app_server(
     startup_deadline: std::time::Instant,
     local_computer_enabled: bool,
 ) -> Result<Arc<ResidentAppServer>, AppServerError> {
+    let config = build_app_server_config(
+        paths,
+        environment,
+        root,
+        startup_deadline,
+        local_computer_enabled,
+    )?;
+    let fence = Arc::new(RuntimeDeadGenerationFence::new(
+        paths.mirror_db.clone(),
+        runtime_id.to_owned(),
+        startup_channel_id,
+    )?);
+    let server =
+        Arc::new(ResidentAppServer::start_with_dead_generation_fence(config, fence).await?);
+    #[cfg(windows)]
+    crate::runtime_paths::receipt::write(paths, &server, startup_deadline).await?;
+    if let Err(error) = crate::idle_release::install(&server, &paths.mirror_db) {
+        if let Err(cleanup) = server.close().await {
+            return Err(AppServerError::StartupCleanup {
+                primary: Box::new(error),
+                cleanup: Box::new(cleanup),
+            });
+        }
+        return Err(error);
+    }
+    Ok(server)
+}
+
+pub(crate) fn build_app_server_config(
+    paths: &mut RuntimePaths,
+    environment: &std::collections::BTreeMap<String, String>,
+    root: &std::path::Path,
+    startup_deadline: std::time::Instant,
+    local_computer_enabled: bool,
+) -> Result<cdr_app_server::AppServerConfig, AppServerError> {
     let mut config = match paths.app_server_config(startup_deadline) {
         Ok(config) => config,
         #[cfg(windows)]
@@ -446,23 +507,51 @@ async fn start_app_server(
     #[cfg(not(windows))]
     let _ = (environment, root);
     crate::local_computer::configure_available(&mut config, local_computer_enabled)?;
-    let fence = Arc::new(RuntimeDeadGenerationFence::new(
-        paths.mirror_db.clone(),
-        runtime_id.to_owned(),
-        startup_channel_id,
-    )?);
-    let server =
-        Arc::new(ResidentAppServer::start_with_dead_generation_fence(config, fence).await?);
-    #[cfg(windows)]
-    crate::runtime_paths::receipt::write(paths, &server, startup_deadline).await?;
-    if let Err(error) = crate::idle_release::install(&server, &paths.mirror_db) {
-        if let Err(cleanup) = server.close().await {
-            return Err(AppServerError::StartupCleanup {
-                primary: Box::new(error),
-                cleanup: Box::new(cleanup),
-            });
+    Ok(config)
+}
+
+async fn run_autocomplete_refresh(
+    server: Arc<ResidentAppServer>,
+    autocomplete: Arc<std::sync::RwLock<Arc<crate::discord_dispatch::AutocompleteCatalog>>>,
+    executor: Arc<crate::action_executor::ActionExecutor<crate::app_backend::AppServerTurnBackend>>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut generation_rx = server.subscribe_generation();
+    let mut last_generation = *generation_rx.borrow_and_update();
+    loop {
+        if *shutdown.borrow() {
+            return;
         }
-        return Err(error);
+        let changed = tokio::select! {
+            _ = shutdown.changed() => return,
+            res = generation_rx.changed() => res.is_ok(),
+        };
+        if !changed {
+            return;
+        }
+        let current = *generation_rx.borrow_and_update();
+        if current == 0 || current <= last_generation {
+            continue;
+        }
+        last_generation = current;
+        let fetched = tokio::select! {
+            _ = shutdown.changed() => return,
+            res = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                load_autocomplete(&server),
+            ) => res,
+        };
+        if let Ok(Ok(fresh)) = fetched
+            && let Ok(mut guard) = autocomplete.write()
+        {
+            *guard = Arc::new(fresh);
+        }
+        #[cfg(windows)]
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            () = executor.refresh_codex_receipt_best_effort(&server) => {}
+        }
+        #[cfg(not(windows))]
+        let _ = &executor;
     }
-    Ok(server)
 }

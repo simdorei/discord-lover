@@ -5,7 +5,9 @@ use cdr_app_server::APP_SERVER_STARTUP_TIMEOUT;
 use cdr_runtime::config::RuntimeConfig;
 use cdr_runtime::discord_runtime;
 use cdr_runtime::runtime_paths::RuntimePaths;
-use cdr_runtime::startup::{StartupArgs, config_summary, help_text, load_environment};
+use cdr_runtime::startup::{
+    StartupArgs, config_summary, default_env_path, help_text, load_environment,
+};
 
 fn main() -> ExitCode {
     let raw_args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -65,6 +67,10 @@ async fn run() -> Result<(), (u8, String)> {
             format!("could not resolve runtime executable path: {error}"),
         )
     })?;
+    let env_path = args
+        .env_path
+        .clone()
+        .unwrap_or_else(|| default_env_path(&executable));
     let environment =
         load_environment(&args, &executable).map_err(|error| (1, error.to_string()))?;
     if args.restart_readiness {
@@ -126,7 +132,7 @@ async fn run() -> Result<(), (u8, String)> {
         println!("backup_created path={}", backup.display());
         return Ok(());
     }
-    discord_runtime::run(config, &environment)
+    discord_runtime::run(config, &environment, &env_path)
         .await
         .map_err(|error| (1, error.to_string()))
 }

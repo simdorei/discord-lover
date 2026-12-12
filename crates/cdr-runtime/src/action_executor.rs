@@ -49,6 +49,7 @@ mod usage_format;
 mod writer_recovery_action;
 
 use format::{HELP, immediate};
+pub use service_actions::CodexReloadContext;
 pub use types::{ActionContext, ActionError, ActionResult, ActionUi};
 
 pub struct ActionExecutor<B: TurnBackend> {
@@ -62,8 +63,12 @@ pub struct ActionExecutor<B: TurnBackend> {
     archive_delete_paths: ArchiveDeletePaths,
     prompt_preprocessor: Option<Arc<dyn PromptPreprocessor>>,
     mirror_sync: std::sync::OnceLock<crate::mirror_sync::MirrorSynchronizer>,
+    codex_reload: Option<Arc<CodexReloadContext>>,
+    autocomplete: Option<Arc<std::sync::RwLock<Arc<crate::discord_dispatch::AutocompleteCatalog>>>>,
     #[cfg(windows)]
-    codex_selection: Option<Box<crate::runtime_paths::selection::CodexSelection>>,
+    codex_selections: std::sync::Mutex<Vec<crate::runtime_paths::selection::CodexSelection>>,
+    #[cfg(windows)]
+    runtime_paths_snapshots: std::sync::Mutex<Vec<crate::runtime_paths::RuntimePaths>>,
     #[cfg(test)]
     recovery_root: Option<PathBuf>,
 }
@@ -100,8 +105,12 @@ impl<B: TurnBackend> ActionExecutor<B> {
             archive_delete_paths,
             prompt_preprocessor: None,
             mirror_sync: std::sync::OnceLock::new(),
+            codex_reload: None,
+            autocomplete: None,
             #[cfg(windows)]
-            codex_selection: None,
+            codex_selections: std::sync::Mutex::new(Vec::new()),
+            #[cfg(windows)]
+            runtime_paths_snapshots: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             recovery_root: None,
         }
@@ -113,13 +122,45 @@ impl<B: TurnBackend> ActionExecutor<B> {
         self
     }
 
+    #[must_use]
+    pub fn with_codex_reload(mut self, reload: Option<CodexReloadContext>) -> Self {
+        self.codex_reload = reload.map(Arc::new);
+        self
+    }
+
+    #[must_use]
+    pub fn with_autocomplete(
+        mut self,
+        autocomplete: Option<
+            Arc<std::sync::RwLock<Arc<crate::discord_dispatch::AutocompleteCatalog>>>,
+        >,
+    ) -> Self {
+        self.autocomplete = autocomplete;
+        self
+    }
+
     #[cfg(windows)]
     #[must_use]
     pub fn with_codex_selection(
-        mut self,
+        self,
         selection: Option<crate::runtime_paths::selection::CodexSelection>,
     ) -> Self {
-        self.codex_selection = selection.map(Box::new);
+        if let Some(selection) = selection
+            && let Ok(mut guard) = self.codex_selections.lock()
+        {
+            guard.clear();
+            guard.push(selection);
+        }
+        self
+    }
+
+    #[cfg(windows)]
+    #[must_use]
+    pub fn with_runtime_paths_snapshot(self, paths: crate::runtime_paths::RuntimePaths) -> Self {
+        if let Ok(mut guard) = self.runtime_paths_snapshots.lock() {
+            guard.clear();
+            guard.push(paths);
+        }
         self
     }
 

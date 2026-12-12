@@ -29,6 +29,8 @@ pub(super) async fn build_executor(
     server: Arc<ResidentAppServer>,
     remote_status: RemoteAgentStatus,
     admission: AdmissionGate,
+    codex_reload: Option<crate::action_executor::CodexReloadContext>,
+    autocomplete: Option<Arc<std::sync::RwLock<Arc<AutocompleteCatalog>>>>,
 ) -> Result<
     (
         Arc<QueueCoordinator<AppServerTurnBackend>>,
@@ -110,9 +112,13 @@ pub(super) async fn build_executor(
     .with_app_server_resume_timeout(config.app_server_resume_timeout)
     .with_archive_delete_paths(archive_delete_paths(paths))
     .with_host_commands(config.host_commands)
-    .with_prompt_preprocessor(pro);
+    .with_prompt_preprocessor(pro)
+    .with_codex_reload(codex_reload)
+    .with_autocomplete(autocomplete);
     #[cfg(windows)]
     let executor = executor.with_codex_selection(paths.codex_selection.clone());
+    #[cfg(windows)]
+    let executor = executor.with_runtime_paths_snapshot(paths.clone());
     let executor = Arc::new(executor);
     let recovered_intakes = executor
         .recover_prompt_intakes_on_startup()

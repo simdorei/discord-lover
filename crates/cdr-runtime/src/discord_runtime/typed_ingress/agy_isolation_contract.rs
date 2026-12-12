@@ -31,7 +31,9 @@ pub(crate) async fn assert_common_consumers_survive(
     let resources = InteractionResources::new(
         Arc::new(cdr_discord::interaction_access::InteractionAccessPolicy::default()),
         work,
-        Arc::new(crate::discord_dispatch::AutocompleteCatalog::default()),
+        Arc::new(std::sync::RwLock::new(Arc::new(
+            crate::discord_dispatch::AutocompleteCatalog::default(),
+        ))),
         admission.clone(),
         fixture.executor.mirror_db().into(),
     );

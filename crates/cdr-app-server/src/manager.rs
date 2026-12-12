@@ -32,6 +32,9 @@ mod restart;
 #[cfg(test)]
 #[path = "manager/restart_close_error_tests.rs"]
 mod restart_close_error_tests;
+#[cfg(test)]
+#[path = "manager/restart_config_tests.rs"]
+mod restart_config_tests;
 mod settings_update;
 #[cfg(test)]
 #[path = "manager/startup_cancel_tests.rs"]
@@ -73,10 +76,24 @@ pub struct ResidentLifecycleSnapshot {
     pub process_id: Option<u32>,
 }
 
+pub(super) struct ResidentConfig {
+    pub(super) active: AppServerConfig,
+    pub(super) pending: Option<AppServerConfig>,
+}
+
+impl ResidentConfig {
+    pub(super) const fn new(active: AppServerConfig) -> Self {
+        Self {
+            active,
+            pending: None,
+        }
+    }
+}
+
 pub struct ResidentAppServer {
     instance_id: String,
     state: ResidentState,
-    config: AppServerConfig,
+    config: StdMutex<ResidentConfig>,
     restart_lock: AsyncMutex<()>,
     notifications: broadcast::Sender<ResidentNotificationEvent>,
     server_requests: broadcast::Sender<ResidentServerRequestEvent>,
@@ -122,7 +139,7 @@ impl ResidentAppServer {
         Ok(Self {
             instance_id: uuid::Uuid::new_v4().to_string(),
             state,
-            config,
+            config: StdMutex::new(ResidentConfig::new(config)),
             restart_lock: AsyncMutex::new(()),
             notifications,
             server_requests,
@@ -145,6 +162,21 @@ impl ResidentAppServer {
     #[must_use]
     pub fn subscribe_server_requests(&self) -> broadcast::Receiver<ResidentServerRequestEvent> {
         self.server_requests.subscribe()
+    }
+
+    #[must_use]
+    pub fn subscribe_generation(&self) -> watch::Receiver<u64> {
+        self.forwarder_generation.subscribe()
+    }
+
+    #[must_use]
+    pub fn current_executable(&self) -> std::path::PathBuf {
+        self.config
+            .lock()
+            .expect("resident config lock")
+            .active
+            .executable
+            .clone()
     }
 
     #[allow(clippy::unused_async)] // Preserve the existing async resident API.

@@ -14,7 +14,7 @@ async fn os_exit_before_closure_publication_cannot_skip_empty_generation_capture
     // death publication is delayed deterministically instead of by scheduling.
     let (mut server, client) = test_server();
     let fence = Arc::new(RecordingFence::default());
-    server.config = helper_config();
+    server.config.lock().unwrap().active = helper_config();
     server.dead_generation_fence = Some(fence.clone());
     server.state.mark_timeout(1);
     {
@@ -101,12 +101,15 @@ async fn fenced_idle_restart_can_retry_after_replacement_initialize_cancellation
 #[tokio::test]
 async fn fenced_idle_restart_can_retry_after_replacement_initialize_failure() {
     let fence = Arc::new(RecordingFence::default());
-    let mut server =
+    let server =
         ResidentAppServer::start_with_dead_generation_fence(helper_config(), fence.clone())
             .await
             .unwrap();
     server
         .config
+        .lock()
+        .unwrap()
+        .active
         .environment
         .insert("CDR_STARTUP_INITIALIZE_ERROR".to_owned(), "1".to_owned());
     server.state.mark_timeout(1);
@@ -115,6 +118,9 @@ async fn fenced_idle_restart_can_retry_after_replacement_initialize_failure() {
     assert_eq!(server.generation(), 1);
     server
         .config
+        .lock()
+        .unwrap()
+        .active
         .environment
         .remove("CDR_STARTUP_INITIALIZE_ERROR");
 

@@ -1,6 +1,6 @@
 use std::future::Future;
 
-use crate::{AppServerClient, AppServerError};
+use crate::{AppServerClient, AppServerConfig, AppServerError};
 
 use super::ResidentAppServer;
 use super::admission::{ReplacementCleanup, RestartCandidate};
@@ -26,6 +26,7 @@ impl ResidentAppServer {
             .restart_if_quiescent_using(
                 None,
                 None,
+                None,
                 observe,
                 |client| async move { client.close().await },
                 |_, _| {},
@@ -38,6 +39,7 @@ impl ResidentAppServer {
         &self,
         expected_generation: Option<u64>,
         forced_generation: Option<u64>,
+        override_config: Option<AppServerConfig>,
         observe: impl FnOnce(&AppServerClient),
         mut cleanup: F,
         before_install: BeforeInstall,
@@ -48,14 +50,31 @@ impl ResidentAppServer {
         BeforeInstall: FnOnce(&AppServerClient, &ResidentForwarders),
     {
         let _guard = self.restart_lock.lock().await;
-        if let Some(outcome) = self.unneeded_restart(expected_generation, forced_generation) {
+        let has_override = override_config.is_some();
+        if let Some(mut next_config) = override_config {
+            next_config.startup_deadline = None;
+            let replaced_pending = self
+                .config
+                .lock()
+                .expect("resident config lock")
+                .pending
+                .replace(next_config);
+            drop(replaced_pending);
+            self.state.request_restart();
+        } else if let Some(outcome) = self.unneeded_restart(expected_generation, forced_generation)
+        {
             return Ok(outcome);
         }
         if !self.prepare_replacement_using(&mut cleanup).await? {
             return Ok(RestartOutcome::Deferred);
         }
         let old = match self.state.restart_candidate(expected_generation)? {
-            RestartCandidate::NotPending => return Ok(RestartOutcome::Settled),
+            RestartCandidate::NotPending => {
+                if has_override {
+                    self.clear_pending_config();
+                }
+                return Ok(RestartOutcome::Settled);
+            }
             RestartCandidate::Busy => return Ok(RestartOutcome::Deferred),
             RestartCandidate::Sealed(client) => client,
         };
@@ -64,10 +83,11 @@ impl ResidentAppServer {
         let old_generation = self.state.generation();
         cleanup(old.clone()).await?;
         self.settle_exited_idle_owner(&old, old_generation)?;
+        let (launch_config, using_pending) = self.select_launch_config();
         let generation_rx = self.forwarder_generation.subscribe();
         let mut recorded_cleanup = None;
         let replacement_start =
-            AppServerClient::start_observed_fallible(self.config.clone(), |client| {
+            AppServerClient::start_observed_fallible(launch_config, |client| {
                 self.state.record_replacement(client, new_generation)?;
                 recorded_cleanup = Some(ReplacementCleanup {
                     client: client.clone(),
@@ -86,8 +106,16 @@ impl ResidentAppServer {
             .await;
         let (replacement, forwarders) = match replacement_start {
             Ok(replacement) => replacement,
-            Err(error @ AppServerError::StartupCleanup { .. }) => return Err(error),
+            Err(error @ AppServerError::StartupCleanup { .. }) => {
+                if using_pending {
+                    self.clear_pending_config();
+                }
+                return Err(error);
+            }
             Err(primary) => {
+                if using_pending {
+                    self.clear_pending_config();
+                }
                 let Some(cleanup_debt) = recorded_cleanup else {
                     return Err(primary);
                 };
@@ -102,7 +130,32 @@ impl ResidentAppServer {
         };
         before_install(&replacement, &forwarders);
         let cleanup_debt = recorded_cleanup.expect("successful replacement was recorded");
+        self.install_replacement_client(
+            replacement,
+            forwarders,
+            cleanup_debt,
+            new_generation,
+            using_pending,
+            &mut cleanup,
+        )
+        .await
+    }
+
+    async fn install_replacement_client<F, Fut>(
+        &self,
+        replacement: AppServerClient,
+        forwarders: ResidentForwarders,
+        cleanup_debt: ReplacementCleanup,
+        new_generation: u64,
+        using_pending: bool,
+        cleanup: &mut F,
+    ) -> Result<RestartOutcome, AppServerError>
+    where
+        F: FnMut(AppServerClient) -> Fut,
+        Fut: Future<Output = Result<(), AppServerError>>,
+    {
         let mut staged_forwarders = Some(forwarders);
+        let mut replaced_config = None;
         let install = self
             .state
             .install_replacement_with(&replacement, new_generation, || {
@@ -114,6 +167,9 @@ impl ResidentAppServer {
                     });
                 }
                 *forwarder_slot = staged_forwarders.take();
+                if using_pending {
+                    replaced_config = self.commit_pending_config();
+                }
                 self.forwarder_generation.send_replace(new_generation);
                 forwarder_slot
                     .as_ref()
@@ -121,9 +177,13 @@ impl ResidentAppServer {
                     .activate();
                 Ok(())
             });
+        drop(replaced_config);
         match install {
             Ok(()) => Ok(RestartOutcome::Restarted),
             Err(primary) => {
+                if using_pending {
+                    self.clear_pending_config();
+                }
                 if let Some(forwarders) = staged_forwarders.take() {
                     forwarders.join().await;
                 }
@@ -142,6 +202,31 @@ impl ResidentAppServer {
                 }
             }
         }
+    }
+
+    fn select_launch_config(&self) -> (AppServerConfig, bool) {
+        let cfg = self.config.lock().expect("resident config lock");
+        match &cfg.pending {
+            Some(pending) => (pending.clone(), true),
+            None => (cfg.active.clone(), false),
+        }
+    }
+
+    fn commit_pending_config(&self) -> Option<AppServerConfig> {
+        let mut cfg = self.config.lock().expect("resident config lock");
+        cfg.pending
+            .take()
+            .map(|committed| std::mem::replace(&mut cfg.active, committed))
+    }
+
+    fn clear_pending_config(&self) {
+        let dropped = self
+            .config
+            .lock()
+            .expect("resident config lock")
+            .pending
+            .take();
+        drop(dropped);
     }
 
     fn unneeded_restart(
@@ -186,7 +271,7 @@ impl ResidentAppServer {
         Fut: Future<Output = Result<(), AppServerError>>,
     {
         let outcome = self
-            .restart_if_quiescent_using(None, None, observe, cleanup, |_, _| {})
+            .restart_if_quiescent_using(None, None, None, observe, cleanup, |_, _| {})
             .await?;
         Ok(outcome == RestartOutcome::Restarted)
     }
@@ -198,6 +283,7 @@ impl ResidentAppServer {
     ) -> Result<bool, AppServerError> {
         let outcome = self
             .restart_if_quiescent_using(
+                None,
                 None,
                 None,
                 |_| {},
@@ -214,6 +300,24 @@ impl ResidentAppServer {
             .restart_if_quiescent_using(
                 Some(observed_generation),
                 Some(observed_generation),
+                None,
+                |_| {},
+                |client| async move { client.close().await },
+                |_, _| {},
+            )
+            .await?;
+        Ok(outcome == RestartOutcome::Restarted)
+    }
+
+    pub async fn force_restart_with_config_if_quiescent(
+        &self,
+        config: AppServerConfig,
+    ) -> Result<bool, AppServerError> {
+        let outcome = self
+            .restart_if_quiescent_using(
+                None,
+                None,
+                Some(config),
                 |_| {},
                 |client| async move { client.close().await },
                 |_, _| {},
@@ -229,6 +333,7 @@ impl ResidentAppServer {
         let outcome = self
             .restart_if_quiescent_using(
                 Some(expected_generation),
+                None,
                 None,
                 |_| {},
                 |client| async move { client.close().await },

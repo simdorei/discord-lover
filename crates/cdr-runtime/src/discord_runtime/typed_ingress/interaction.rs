@@ -37,7 +37,7 @@ type InteractionFuture =
 pub(in crate::discord_runtime) struct InteractionResources {
     policy: Arc<InteractionAccessPolicy>,
     work: mpsc::Sender<InboundInteractionWork>,
-    autocomplete: Arc<AutocompleteCatalog>,
+    autocomplete: Arc<std::sync::RwLock<Arc<AutocompleteCatalog>>>,
     claims: InteractionClaimCache,
     admission: AdmissionGate,
     ingress_db: PathBuf,
@@ -47,7 +47,7 @@ impl InteractionResources {
     pub(in crate::discord_runtime) fn new(
         policy: Arc<InteractionAccessPolicy>,
         work: mpsc::Sender<InboundInteractionWork>,
-        autocomplete: Arc<AutocompleteCatalog>,
+        autocomplete: Arc<std::sync::RwLock<Arc<AutocompleteCatalog>>>,
         admission: AdmissionGate,
         ingress_db: PathBuf,
     ) -> Self {
@@ -162,6 +162,11 @@ impl InteractionHandler for DiscordInteractionHandler {
                 &mut policy,
                 &handler.resources.ingress_db,
             )?;
+            let autocomplete = handler
+                .resources
+                .autocomplete
+                .read()
+                .map_or_else(|_| Arc::new(AutocompleteCatalog::default()), |g| Arc::clone(&g));
             let dispatcher = InteractionDispatcher::new(
                 api,
                 Arc::new(policy),
@@ -169,7 +174,7 @@ impl InteractionHandler for DiscordInteractionHandler {
                 handler.resources.work.clone(),
                 handler.resources.ingress_db.clone(),
             )
-            .with_autocomplete_catalog(Arc::clone(&handler.resources.autocomplete))
+            .with_autocomplete_catalog(autocomplete)
             .with_claim_cache(handler.resources.claims.clone())
             .with_admission_gate(handler.resources.admission.clone());
             let dispatcher = dispatcher.with_settings_resolver(handler.settings_resolver.clone());

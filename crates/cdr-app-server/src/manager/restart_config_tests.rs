@@ -1,0 +1,133 @@
+use std::time::Duration;
+
+use tokio::time::timeout;
+
+use super::ResidentAppServer;
+use crate::client::startup_tests::helper_config;
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[tokio::test]
+async fn force_restart_with_config_switches_executable_and_notifies_generation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let copied_exe = dir.path().join(
+        std::env::current_exe()
+            .expect("test exe")
+            .file_name()
+            .expect("exe filename"),
+    );
+    std::fs::copy(std::env::current_exe().expect("test exe"), &copied_exe).expect("copy test exe");
+
+    let initial = helper_config();
+    let initial_exe = initial.executable.clone();
+    let server = ResidentAppServer::start(initial)
+        .await
+        .expect("start resident");
+    let mut gen_rx = server.subscribe_generation();
+    assert_eq!(server.current_executable(), initial_exe);
+    assert_eq!(*gen_rx.borrow_and_update(), 1);
+
+    let mut next = helper_config();
+    next.executable = copied_exe.clone();
+    let restarted = timeout(
+        TEST_TIMEOUT,
+        server.force_restart_with_config_if_quiescent(next),
+    )
+    .await
+    .expect("config restart timed out")
+    .expect("config restart failed");
+
+    assert!(restarted);
+    assert_eq!(server.generation(), 2);
+    assert_eq!(server.current_executable(), copied_exe);
+    assert_eq!(*gen_rx.borrow_and_update(), 2);
+    server.close().await.expect("close resident");
+}
+
+#[tokio::test]
+async fn deferred_force_restart_with_config_applies_new_config_after_turn_finishes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let copied_exe = dir.path().join(
+        std::env::current_exe()
+            .expect("test exe")
+            .file_name()
+            .expect("exe filename"),
+    );
+    std::fs::copy(std::env::current_exe().expect("test exe"), &copied_exe).expect("copy test exe");
+
+    let initial = helper_config();
+    let initial_exe = initial.executable.clone();
+    let server = ResidentAppServer::start(initial)
+        .await
+        .expect("start resident");
+
+    // Hold an admitted operation so the immediate config restart defers cleanly.
+    let admission = server.state.admit_request(Some(1)).expect("admit turn");
+
+    let mut next = helper_config();
+    next.executable = copied_exe.clone();
+    let restarted = timeout(
+        TEST_TIMEOUT,
+        server.force_restart_with_config_if_quiescent(next),
+    )
+    .await
+    .expect("deferred restart timed out")
+    .expect("deferred restart failed");
+    assert!(!restarted, "restart must defer while operation is admitted");
+    assert_eq!(
+        server.current_executable(),
+        initial_exe,
+        "active executable must not change while deferred"
+    );
+
+    drop(admission);
+    let settled = timeout(TEST_TIMEOUT, server.restart_generation_if_quiescent(1))
+        .await
+        .expect("supervisor restart timed out")
+        .expect("supervisor restart failed");
+    assert!(settled);
+    assert_eq!(server.generation(), 2);
+    assert_eq!(server.current_executable(), copied_exe);
+    server.close().await.expect("close resident");
+}
+
+#[tokio::test]
+async fn failed_force_restart_with_config_falls_back_to_last_known_good_config() {
+    let initial = helper_config();
+    let initial_exe = initial.executable.clone();
+    let server = ResidentAppServer::start(initial)
+        .await
+        .expect("start resident");
+
+    let mut broken = helper_config();
+    broken
+        .environment
+        .insert("CDR_STARTUP_INITIALIZE_ERROR".to_owned(), "1".to_owned());
+    let err = timeout(
+        TEST_TIMEOUT,
+        server.force_restart_with_config_if_quiescent(broken),
+    )
+    .await
+    .expect("broken restart timed out")
+    .expect_err("broken candidate must fail");
+    assert!(
+        err.to_string().contains("injected initialization failure"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        server.current_executable(),
+        initial_exe,
+        "failed candidate must not overwrite last-known-good active config"
+    );
+
+    // Subsequent supervisor recovery must succeed using the preserved last-known-good config.
+    let recovered = timeout(TEST_TIMEOUT, server.restart_generation_if_quiescent(1))
+        .await
+        .expect("recovery restart timed out")
+        .expect("recovery restart failed");
+    assert!(recovered);
+    assert_eq!(server.generation(), 2);
+    assert_eq!(server.current_executable(), initial_exe);
+    assert!(server.lifecycle_snapshot().await.healthy);
+    server.close().await.expect("close resident");
+}
