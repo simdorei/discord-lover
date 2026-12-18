@@ -1,0 +1,357 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1780 1180" width="1780" height="1180" role="img" aria-label="discord-lover::agy — End-to-End Runtime Logic &amp; Control Flow (b5f7988)">
+  <defs>
+    <filter id="shadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.08"/>
+    </filter>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#0d9488"/>
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#d97706"/>
+    </marker>
+    <marker id="arrow-violet" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#7c3aed"/>
+    </marker>
+    <marker id="arrow-rose" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#e11d48"/>
+    </marker>
+    <style>
+      .title { font: 700 22px 'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif; fill: #0f172a; }
+      .subtitle { font: 400 13px 'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif; fill: #475569; }
+      .sec-title { font: 700 15px 'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif; fill: #1e293b; }
+      .layer-lbl { font: 700 13px 'Cascadia Code', 'Consolas', 'Courier New', monospace; fill: #334155; }
+      .layer-sub { font: 400 11px 'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif; fill: #64748b; }
+      .node-title { font: 700 13px 'Cascadia Code', 'Consolas', 'Courier New', monospace; fill: #0f172a; }
+      .node-sub { font: 400 11px 'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif; fill: #475569; }
+      .node-loc { font: 600 10.5px 'Cascadia Code', 'Consolas', 'Courier New', monospace; fill: #475569; }
+      .pill { font: 500 10px 'Cascadia Code', 'Consolas', 'Courier New', monospace; fill: #1e293b; }
+      .edge-lbl { font: 600 10.5px 'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif; fill: #334155; }
+      .badge { font: 700 11px 'Cascadia Code', 'Consolas', 'Courier New', monospace; fill: #ffffff; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="1780" height="1180" fill="#f8fafc"/>
+  <rect x="0" y="0" width="1780" height="74" fill="#0f172a"/>
+  <text x="32" y="34" font-family="'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif" font-size="21" font-weight="700" fill="#f8fafc">discord-lover::agy — End-to-End Runtime Logic &amp; Control Flow (b5f7988)</text>
+  <text x="32" y="56" font-family="'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" fill="#94a3b8">Traces exact execution across Discord Ingress, Per-Thread Settings Isolation, Worker/Card/Stream, Persistent ACP Server, and Lifecycle Manager</text>
+  <rect x="24" y="94" width="1732" height="240" rx="12" fill="#eff6ff" stroke="#3b82f6" stroke-opacity="0.35" stroke-width="1.3"/>
+  <rect x="24" y="94" width="170" height="240" rx="12" fill="#1d4ed8" fill-opacity="0.08"/>
+  <text x="42" y="128" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace" font-size="13" font-weight="700" fill="#1d4ed8">LANE 1</text>
+  <text x="42" y="152" font-family="'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#1e293b">Discord Ingress</text>
+  <text x="42" y="170" font-family="'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#1e293b">&amp; Settings Scope</text>
+  <rect x="24" y="352" width="1732" height="250" rx="12" fill="#ecfeff" stroke="#0891b2" stroke-opacity="0.35" stroke-width="1.3"/>
+  <rect x="24" y="352" width="170" height="250" rx="12" fill="#0e7490" fill-opacity="0.08"/>
+  <text x="42" y="386" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace" font-size="13" font-weight="700" fill="#0e7490">LANE 2</text>
+  <text x="42" y="410" font-family="'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#1e293b">Worker, Live Card</text>
+  <text x="42" y="428" font-family="'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#1e293b">&amp; Stream Delivery</text>
+  <rect x="24" y="620" width="1732" height="260" rx="12" fill="#fff1f2" stroke="#e11d48" stroke-opacity="0.35" stroke-width="1.3"/>
+  <rect x="24" y="620" width="170" height="260" rx="12" fill="#be123c" fill-opacity="0.08"/>
+  <text x="42" y="654" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace" font-size="13" font-weight="700" fill="#be123c">LANE 3</text>
+  <text x="42" y="678" font-family="'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#1e293b">Persistent ACP Server</text>
+  <text x="42" y="696" font-family="'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#1e293b">&amp; Settings Sync</text>
+  <rect x="24" y="898" width="1732" height="256" rx="12" fill="#f0fdf4" stroke="#16a34a" stroke-opacity="0.35" stroke-width="1.3"/>
+  <rect x="24" y="898" width="170" height="256" rx="12" fill="#15803d" fill-opacity="0.08"/>
+  <text x="42" y="932" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace" font-size="13" font-weight="700" fill="#15803d">LANE 4</text>
+  <text x="42" y="956" font-family="'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#1e293b">Lifecycle FSM &amp;</text>
+  <text x="42" y="974" font-family="'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#1e293b">Codex Custody Guard</text>
+  <path d="M 454.0 204.0 C 471.1 204.0, 474.9 204.0, 492.0 204.0" fill="none" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+  <path d="M 744.0 204.0 C 761.1 204.0, 764.9 204.0, 782.0 204.0" fill="none" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+  <path d="M 1034.0 175.0 C 1051.1 175.0, 1054.9 164.0, 1072.0 164.0" fill="none" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+  <path d="M 1034.0 240.0 C 1051.1 240.0, 1054.9 268.0, 1072.0 268.0" fill="none" stroke="#64748b" stroke-width="1.8" marker-end="url(#arrow-slate)"/>
+  <path d="M 1384.0 164.0 C 1402.0 164.0, 1406.0 164.0, 1424.0 164.0" fill="none" stroke="#e11d48" stroke-width="1.8" marker-end="url(#arrow-rose)"/>
+  <path d="M 1384.0 194.0 C 1402.0 194.0, 1406.0 256.0, 1424.0 256.0" fill="none" stroke="#e11d48" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrow-rose)"/>
+  <path d="M 909.0 280.0 C 909.0 327.7, 339.0 338.3, 339.0 386.0" fill="none" stroke="#0891b2" stroke-width="2.0" opacity="0.8" marker-end="url(#arrow-teal)"/>
+  <path d="M 1540.0 214.0 C 1540.0 291.4, 650.0 308.6, 650.0 386.0" fill="none" stroke="#059669" stroke-width="1.4" opacity="0.8" stroke-dasharray="5 3" marker-end="url(#arrow-emerald)"/>
+  <path d="M 464.0 477.0 C 481.1 477.0, 484.9 477.0, 502.0 477.0" fill="none" stroke="#0891b2" stroke-width="1.8" marker-end="url(#arrow-teal)"/>
+  <path d="M 790.0 477.0 C 807.1 477.0, 810.9 477.0, 828.0 477.0" fill="none" stroke="#059669" stroke-width="2.0" marker-end="url(#arrow-emerald)"/>
+  <path d="M 1095.0 456.0 C 1112.1 456.0, 1115.9 456.0, 1133.0 456.0" fill="none" stroke="#0891b2" stroke-width="1.8" marker-end="url(#arrow-teal)"/>
+  <path d="M 1135.0 502.0 C 1117.9 502.0, 1114.1 502.0, 1097.0 502.0" fill="none" stroke="#0891b2" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrow-teal)"/>
+  <path d="M 1410.0 477.0 C 1427.1 477.0, 1430.9 477.0, 1448.0 477.0" fill="none" stroke="#0891b2" stroke-width="1.8" marker-end="url(#arrow-teal)"/>
+  <path d="M 962.0 566.0 C 962.0 605.6, 344.0 614.4, 344.0 654.0" fill="none" stroke="#e11d48" stroke-width="2.0" opacity="0.8" marker-end="url(#arrow-rose)"/>
+  <path d="M 474.0 750.0 C 491.1 750.0, 494.9 750.0, 512.0 750.0" fill="none" stroke="#e11d48" stroke-width="2.0" marker-end="url(#arrow-rose)"/>
+  <path d="M 840.0 750.0 C 857.1 750.0, 860.9 750.0, 878.0 750.0" fill="none" stroke="#e11d48" stroke-width="2.0" marker-end="url(#arrow-rose)"/>
+  <path d="M 1140.0 750.0 C 1157.1 750.0, 1160.9 750.0, 1178.0 750.0" fill="none" stroke="#e11d48" stroke-width="2.0" marker-end="url(#arrow-rose)"/>
+  <path d="M 1440.0 750.0 C 1457.1 750.0, 1460.9 750.0, 1478.0 750.0" fill="none" stroke="#16a34a" stroke-width="2.0" marker-end="url(#arrow-emerald)"/>
+  <path d="M 464.0 1026.0 C 481.1 1026.0, 484.9 1026.0, 502.0 1026.0" fill="none" stroke="#16a34a" stroke-width="1.8" marker-end="url(#arrow-emerald)"/>
+  <path d="M 790.0 1026.0 C 807.1 1026.0, 810.9 1026.0, 828.0 1026.0" fill="none" stroke="#16a34a" stroke-width="1.8" marker-end="url(#arrow-emerald)"/>
+  <path d="M 1110.0 1026.0 C 1127.1 1026.0, 1130.9 1026.0, 1148.0 1026.0" fill="none" stroke="#059669" stroke-width="1.8" marker-end="url(#arrow-emerald)"/>
+  <path d="M 1455.0 1026.0 C 1437.9 1026.0, 1434.1 1026.0, 1417.0 1026.0" fill="none" stroke="#d97706" stroke-width="2.2" marker-end="url(#arrow-amber)"/>
+  <path d="M 970.0 934.0 C 970.0 894.4, 1605.0 885.6, 1605.0 846.0" fill="none" stroke="#16a34a" stroke-width="1.4" opacity="0.8" stroke-dasharray="5 3" marker-end="url(#arrow-emerald)"/>
+  <g filter="url(#shadow)">
+    <rect x="214.0" y="128.0" width="240.0" height="152.0" rx="10" fill="#ffffff" stroke="#3b82f6" stroke-width="1.5"/>
+    <rect x="214.0" y="128.0" width="240.0" height="5" rx="2.5" fill="#1d4ed8"/>
+    <text x="226.0" y="153.0" class="node-title">routing + interaction</text>
+    <rect x="400.0" y="139.0" width="44.0" height="18" rx="9" fill="#1d4ed8"/>
+    <text x="422.0" y="151.5" text-anchor="middle" class="badge">L4</text>
+    <text x="226.0" y="171.0" class="node-sub">Message / Slash / Autocomplete</text>
+    <text x="226.0" y="186.5" class="node-sub">Checks AgyOwnership (fast path)</text>
+    <text x="226.0" y="202.0" class="node-sub">Takes ServiceLease (handlers++)</text>
+    <text x="226.0" y="217.5" class="node-sub">Bounded ACK deadline for slash</text>
+    <text x="226.0" y="233.0" class="node-sub">Autocomplete uses ModelSnapshot</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="494.0" y="128.0" width="250.0" height="152.0" rx="10" fill="#ffffff" stroke="#3b82f6" stroke-width="1.5"/>
+    <rect x="494.0" y="128.0" width="250.0" height="5" rx="2.5" fill="#1d4ed8"/>
+    <text x="506.0" y="153.0" class="node-title">ingress/parse.rs</text>
+    <rect x="690.0" y="139.0" width="44.0" height="18" rx="9" fill="#1d4ed8"/>
+    <text x="712.0" y="151.5" text-anchor="middle" class="badge">pure</text>
+    <text x="506.0" y="171.0" class="node-sub">strip_bot_mention + parse()</text>
+    <text x="506.0" y="186.5" class="node-sub">slash_action() / autocomplete()</text>
+    <text x="506.0" y="202.0" class="node-sub">Emits typed Action enum:</text>
+    <text x="506.0" y="217.5" class="node-sub">Prompt | SetModel | SetThinking</text>
+    <text x="506.0" y="233.0" class="node-sub">Stop | Status | List | Usage ...</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="784.0" y="128.0" width="250.0" height="152.0" rx="10" fill="#ffffff" stroke="#3b82f6" stroke-width="1.5"/>
+    <rect x="784.0" y="128.0" width="250.0" height="5" rx="2.5" fill="#1d4ed8"/>
+    <text x="796.0" y="153.0" class="node-title">ingress.rs :: act()</text>
+    <rect x="980.0" y="139.0" width="44.0" height="18" rx="9" fill="#1d4ed8"/>
+    <text x="1002.0" y="151.5" text-anchor="middle" class="badge">L3</text>
+    <text x="796.0" y="171.0" class="node-sub">resolve_room() (adopts #agy-*)</text>
+    <text x="796.0" y="186.5" class="node-sub">Prompt -&gt; worker::submit()</text>
+    <text x="796.0" y="202.0" class="node-sub">Control -&gt; admission + claim_control</text>
+    <text x="796.0" y="217.5" class="node-sub">Routes read cmds -&gt; commands.rs</text>
+    <text x="796.0" y="233.0" class="node-sub">Routes model/effort -&gt; settings.rs</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="1074.0" y="114.0" width="310.0" height="100.0" rx="10" fill="#ffffff" stroke="#2563eb" stroke-width="1.5"/>
+    <rect x="1074.0" y="114.0" width="310.0" height="5" rx="2.5" fill="#1d4ed8"/>
+    <text x="1086.0" y="139.0" class="node-title">ingress/settings.rs</text>
+    <rect x="1319.2" y="125.0" width="54.8" height="18" rx="9" fill="#1d4ed8"/>
+    <text x="1346.6" y="137.5" text-anchor="middle" class="badge">SCOPED</text>
+    <text x="1086.0" y="157.0" class="node-sub">Thread room: store.set_session_settings()</text>
+    <text x="1086.0" y="172.5" class="node-sub">  -&gt; updates ONLY this thread SQLite row</text>
+    <text x="1086.0" y="188.0" class="node-sub">Project room: Configuration.save_async()</text>
+    <text x="1086.0" y="203.5" class="node-sub">  -&gt; updates global codex-agy.json default</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="1074.0" y="226.0" width="310.0" height="92.0" rx="10" fill="#ffffff" stroke="#64748b" stroke-width="1.5"/>
+    <rect x="1074.0" y="226.0" width="310.0" height="5" rx="2.5" fill="#475569"/>
+    <text x="1086.0" y="251.0" class="node-title">ingress/commands.rs</text>
+    <rect x="1330.0" y="237.0" width="44.0" height="18" rx="9" fill="#475569"/>
+    <text x="1352.0" y="249.5" text-anchor="middle" class="badge">read</text>
+    <text x="1086.0" y="269.0" class="node-sub">!status / !list / !archive / !runners / !doctor</text>
+    <text x="1086.0" y="284.5" class="node-sub">!usage &amp; !context -&gt; telemetry::run_bounded()</text>
+    <text x="1086.0" y="300.0" class="node-sub">Reads local brain transcripts safely</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="1426.0" y="114.0" width="304.0" height="100.0" rx="10" fill="#ffffff" stroke="#e11d48" stroke-width="1.5"/>
+    <rect x="1426.0" y="114.0" width="304.0" height="5" rx="2.5" fill="#be123c"/>
+    <text x="1438.0" y="139.0" class="node-title">store.rs (SQLite WAL)</text>
+    <rect x="1676.0" y="125.0" width="44.0" height="18" rx="9" fill="#be123c"/>
+    <text x="1698.0" y="137.5" text-anchor="middle" class="badge">DB</text>
+    <text x="1438.0" y="157.0" class="node-sub">sessions(channel, project, cwd, conv,</text>
+    <text x="1438.0" y="172.5" class="node-sub">  blocked, model, thought_level, archived)</text>
+    <text x="1438.0" y="188.0" class="node-sub">Atomic set_session_settings + validation</text>
+    <text x="1438.0" y="203.5" class="node-sub">requests(id, state, generation, result)</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="1426.0" y="226.0" width="304.0" height="92.0" rx="10" fill="#ffffff" stroke="#e11d48" stroke-width="1.5"/>
+    <rect x="1426.0" y="226.0" width="304.0" height="5" rx="2.5" fill="#be123c"/>
+    <text x="1438.0" y="251.0" class="node-title">configuration + models</text>
+    <rect x="1676.0" y="237.0" width="44.0" height="18" rx="9" fill="#be123c"/>
+    <text x="1698.0" y="249.5" text-anchor="middle" class="badge">cfg</text>
+    <text x="1438.0" y="269.0" class="node-sub">codex-agy.json locked revision writer</text>
+    <text x="1438.0" y="284.5" class="node-sub">ModelCatalog: 10m TTL + CLI coalescing</text>
+    <text x="1438.0" y="300.0" class="node-sub">models/snapshot.rs + models/cli.rs</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="214.0" y="388.0" width="250.0" height="178.0" rx="10" fill="#ffffff" stroke="#0891b2" stroke-width="1.5"/>
+    <rect x="214.0" y="388.0" width="250.0" height="5" rx="2.5" fill="#0e7490"/>
+    <text x="226.0" y="413.0" class="node-title">worker::submit / steer</text>
+    <rect x="410.0" y="399.0" width="44.0" height="18" rx="9" fill="#0e7490"/>
+    <text x="432.0" y="411.5" text-anchor="middle" class="badge">L4</text>
+    <text x="226.0" y="431.0" class="node-sub">Checks acceptance gate &amp; cutoff</text>
+    <text x="226.0" y="446.5" class="node-sub">Busy same thread &amp; steerable?</text>
+    <text x="226.0" y="462.0" class="node-sub">  YES -&gt; steer(): claim_control,</text>
+    <text x="226.0" y="477.5" class="node-sub">    queue steer + stop.send(true)</text>
+    <text x="226.0" y="493.0" class="node-sub">  NO  -&gt; claim_generation + Job</text>
+    <text x="226.0" y="508.5" class="node-sub">    enqueue -&gt; JoinSet(perform)</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="504.0" y="388.0" width="286.0" height="178.0" rx="10" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+    <rect x="504.0" y="388.0" width="286.0" height="5" rx="2.5" fill="#047857"/>
+    <text x="516.0" y="413.0" class="node-title">store::resolve_effective</text>
+    <rect x="736.0" y="399.0" width="44.0" height="18" rx="9" fill="#047857"/>
+    <text x="758.0" y="411.5" text-anchor="middle" class="badge">FIX</text>
+    <text x="516.0" y="431.0" class="node-sub">Single domain truth (per-turn!):</text>
+    <text x="516.0" y="446.5" class="node-sub">1. model = session.model</text>
+    <text x="516.0" y="462.0" class="node-sub">           ?? config.model</text>
+    <text x="516.0" y="477.5" class="node-sub">2. level = session.thought_level</text>
+    <text x="516.0" y="493.0" class="node-sub">           ?? embedded_tier(session.model)</text>
+    <text x="516.0" y="508.5" class="node-sub">           ?? config.thought_level</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="830.0" y="388.0" width="265.0" height="178.0" rx="10" fill="#ffffff" stroke="#0891b2" stroke-width="1.5"/>
+    <rect x="830.0" y="388.0" width="265.0" height="5" rx="2.5" fill="#0e7490"/>
+    <text x="842.0" y="413.0" class="node-title">worker/card :: with_card</text>
+    <rect x="1041.0" y="399.0" width="44.0" height="18" rx="9" fill="#0e7490"/>
+    <text x="1063.0" y="411.5" text-anchor="middle" class="badge">card</text>
+    <text x="842.0" y="431.0" class="node-sub">3s bounded idempotent card POST</text>
+    <text x="842.0" y="446.5" class="node-sub">Tracks card_uncertain (2m nonce)</text>
+    <text x="842.0" y="462.0" class="node-sub">Runs worker::turns() loop</text>
+    <text x="842.0" y="477.5" class="node-sub">1.5s shared teardown deadline:</text>
+    <text x="842.0" y="493.0" class="node-sub">  1st: flush_stream_final()</text>
+    <text x="842.0" y="508.5" class="node-sub">  2nd: final card PATCH headline</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="1135.0" y="388.0" width="275.0" height="178.0" rx="10" fill="#ffffff" stroke="#0891b2" stroke-width="1.5"/>
+    <rect x="1135.0" y="388.0" width="275.0" height="5" rx="2.5" fill="#0e7490"/>
+    <text x="1147.0" y="413.0" class="node-title">worker/stream :: progress</text>
+    <rect x="1356.0" y="399.0" width="44.0" height="18" rx="9" fill="#0e7490"/>
+    <text x="1378.0" y="411.5" text-anchor="middle" class="badge">live</text>
+    <text x="1147.0" y="431.0" class="node-sub">Rate-limited 1.5s card &amp; stream edit</text>
+    <text x="1147.0" y="446.5" class="node-sub">7s typing indicator refresh</text>
+    <text x="1147.0" y="462.0" class="node-sub">reconcile_uncertain_once() retries</text>
+    <text x="1147.0" y="477.5" class="node-sub">  same nonce/msg_id (no dup POST!)</text>
+    <text x="1147.0" y="493.0" class="node-sub">progress.rs LiveStream + redaction</text>
+    <text x="1147.0" y="508.5" class="node-sub">0 dependency on AgyRuntime/store</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="1450.0" y="388.0" width="280.0" height="178.0" rx="10" fill="#ffffff" stroke="#0891b2" stroke-width="1.5"/>
+    <rect x="1450.0" y="388.0" width="280.0" height="5" rx="2.5" fill="#0e7490"/>
+    <text x="1462.0" y="413.0" class="node-title">worker :: perform() Finish</text>
+    <rect x="1676.0" y="399.0" width="44.0" height="18" rx="9" fill="#0e7490"/>
+    <text x="1698.0" y="411.5" text-anchor="middle" class="badge">end</text>
+    <text x="1462.0" y="431.0" class="node-sub">Unsent suffix -&gt; store delivery_pending</text>
+    <text x="1462.0" y="446.5" class="node-sub">processes.cleanup(job.id)</text>
+    <text x="1462.0" y="462.0" class="node-sub">messenger.send(redacted result)</text>
+    <text x="1462.0" y="477.5" class="node-sub">  OK  -&gt; store completed + card OK</text>
+    <text x="1462.0" y="493.0" class="node-sub">  Err -&gt; delivery_failed/uncertain</text>
+    <text x="1462.0" y="508.5" class="node-sub">    + card warning (!status recover)</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="214.0" y="656.0" width="260.0" height="188.0" rx="10" fill="#ffffff" stroke="#e11d48" stroke-width="1.5"/>
+    <rect x="214.0" y="656.0" width="260.0" height="5" rx="2.5" fill="#be123c"/>
+    <text x="226.0" y="681.0" class="node-title">runner::execute_tracked</text>
+    <rect x="420.0" y="667.0" width="44.0" height="18" rx="9" fill="#be123c"/>
+    <text x="442.0" y="679.5" text-anchor="middle" class="badge">L3</text>
+    <text x="226.0" y="699.0" class="node-sub">connect(): reuses Processes::acp</text>
+    <text x="226.0" y="714.5" class="node-sub">  if alive &amp; dirs ok; else reap+spawn</text>
+    <text x="226.0" y="730.0" class="node-sub">Claims TurnGuard (active_turns++)</text>
+    <text x="226.0" y="745.5" class="node-sub">open_session():</text>
+    <text x="226.0" y="761.0" class="node-sub">  loaded -&gt; reuse | resume -&gt; Unknown</text>
+    <text x="226.0" y="776.5" class="node-sub">  new -&gt; session/new + capture defaults</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="514.0" y="656.0" width="326.0" height="188.0" rx="10" fill="#fff1f2" stroke="#e11d48" stroke-width="1.5"/>
+    <rect x="514.0" y="656.0" width="326.0" height="5" rx="2.5" fill="#be123c"/>
+    <text x="526.0" y="681.0" class="node-title">runner/settings :: apply</text>
+    <rect x="786.0" y="667.0" width="44.0" height="18" rx="9" fill="#be123c"/>
+    <text x="808.0" y="679.5" text-anchor="middle" class="badge">FIX</text>
+    <text x="526.0" y="699.0" class="node-sub">Compares desired vs Acp.applied cache</text>
+    <text x="526.0" y="714.5" class="node-sub">Resumed session starts Applied::Unknown</text>
+    <text x="526.0" y="730.0" class="node-sub">TIERED-MODEL DOWNGRADE GUARD:</text>
+    <text x="526.0" y="745.5" class="node-sub">  Explicit(&#x27;…-xhigh&#x27;) + Default level</text>
+    <text x="526.0" y="761.0" class="node-sub">  -&gt; tier_default = Some(&#x27;xhigh&#x27;)</text>
+    <text x="526.0" y="776.5" class="node-sub">  -&gt; skips CLI-default thought_level RPC!</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="880.0" y="656.0" width="260.0" height="188.0" rx="10" fill="#ffffff" stroke="#e11d48" stroke-width="1.5"/>
+    <rect x="880.0" y="656.0" width="260.0" height="5" rx="2.5" fill="#be123c"/>
+    <text x="892.0" y="681.0" class="node-title">runner :: prompt_turn</text>
+    <rect x="1086.0" y="667.0" width="44.0" height="18" rx="9" fill="#be123c"/>
+    <text x="1108.0" y="679.5" text-anchor="middle" class="badge">turn</text>
+    <text x="892.0" y="699.0" class="node-sub">persist(session_id) BEFORE prompt!</text>
+    <text x="892.0" y="714.5" class="node-sub">Registers SessionGuard update route</text>
+    <text x="892.0" y="730.0" class="node-sub">Tracks PromptDeliveryState:</text>
+    <text x="892.0" y="745.5" class="node-sub">  NotSent | Unknown | Written</text>
+    <text x="892.0" y="761.0" class="node-sub">On stop/steer -&gt; session/cancel +</text>
+    <text x="892.0" y="776.5" class="node-sub">  500ms drain; wedge -&gt; retire ACP</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="1180.0" y="656.0" width="260.0" height="188.0" rx="10" fill="#ffffff" stroke="#e11d48" stroke-width="1.5"/>
+    <rect x="1180.0" y="656.0" width="260.0" height="5" rx="2.5" fill="#be123c"/>
+    <text x="1192.0" y="681.0" class="node-title">acp.rs :: Acp Client</text>
+    <rect x="1386.0" y="667.0" width="44.0" height="18" rx="9" fill="#be123c"/>
+    <text x="1408.0" y="679.5" text-anchor="middle" class="badge">L1</text>
+    <text x="1192.0" y="699.0" class="node-sub">Single persistent agy acp --stdio</text>
+    <text x="1192.0" y="714.5" class="node-sub">Async stdin writer w/ flush ack</text>
+    <text x="1192.0" y="730.0" class="node-sub">Stdout JSON-RPC reader routes:</text>
+    <text x="1192.0" y="745.5" class="node-sub">  id -&gt; pending | update -&gt; session</text>
+    <text x="1192.0" y="761.0" class="node-sub">  permission_reply (auto_approve)</text>
+    <text x="1192.0" y="776.5" class="node-sub">Depends ONLY on process.rs (L0)</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="1480.0" y="656.0" width="250.0" height="188.0" rx="10" fill="#ffffff" stroke="#16a34a" stroke-width="1.5"/>
+    <rect x="1480.0" y="656.0" width="250.0" height="5" rx="2.5" fill="#15803d"/>
+    <text x="1492.0" y="681.0" class="node-title">processes + process.rs</text>
+    <rect x="1676.0" y="667.0" width="44.0" height="18" rx="9" fill="#15803d"/>
+    <text x="1698.0" y="679.5" text-anchor="middle" class="badge">L0</text>
+    <text x="1492.0" y="699.0" class="node-sub">Processes: children + Arc&lt;Acp&gt; slot</text>
+    <text x="1492.0" y="714.5" class="node-sub">process::launch_piped (Job Object)</text>
+    <text x="1492.0" y="730.0" class="node-sub">process::bounded_line (1 MiB cap)</text>
+    <text x="1492.0" y="745.5" class="node-sub">cleanup_all() clears Acp slot FIRST,</text>
+    <text x="1492.0" y="761.0" class="node-sub">  then reaps full OS process tree</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="214.0" y="934.0" width="250.0" height="184.0" rx="10" fill="#ffffff" stroke="#16a34a" stroke-width="1.5"/>
+    <rect x="214.0" y="934.0" width="250.0" height="5" rx="2.5" fill="#15803d"/>
+    <text x="226.0" y="959.0" class="node-title">control.rs + ledger.rs</text>
+    <rect x="410.0" y="945.0" width="44.0" height="18" rx="9" fill="#15803d"/>
+    <text x="432.0" y="957.5" text-anchor="middle" class="badge">IPC</text>
+    <text x="226.0" y="977.0" class="node-sub">Windows Named Pipe IPC for Tray</text>
+    <text x="226.0" y="992.5" class="node-sub">Verifies caller PID + replay nonce</text>
+    <text x="226.0" y="1008.0" class="node-sub">Dispatches manager::Command:</text>
+    <text x="226.0" y="1023.5" class="node-sub">  On | Recheck | Off | Configure | Login</text>
+    <text x="226.0" y="1039.0" class="node-sub">Returns live Status snapshot</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="504.0" y="934.0" width="286.0" height="184.0" rx="10" fill="#ffffff" stroke="#16a34a" stroke-width="1.5"/>
+    <rect x="504.0" y="934.0" width="286.0" height="5" rx="2.5" fill="#15803d"/>
+    <text x="516.0" y="959.0" class="node-title">manager + startup/cmds</text>
+    <rect x="736.0" y="945.0" width="44.0" height="18" rx="9" fill="#15803d"/>
+    <text x="758.0" y="957.5" text-anchor="middle" class="badge">L2</text>
+    <text x="516.0" y="977.0" class="node-sub">startup.rs: storage settle -&gt; ownership</text>
+    <text x="516.0" y="992.5" class="node-sub">  -&gt; Configuration::acquire -&gt; auto-On</text>
+    <text x="516.0" y="1008.0" class="node-sub">commands.rs: revision-checked apply()</text>
+    <text x="516.0" y="1023.5" class="node-sub">  Off(immediate) closes admission +</text>
+    <text x="516.0" y="1039.0" class="node-sub">  cancels turns + saves enabled=false</text>
+    <text x="516.0" y="1054.5" class="node-sub">shutdown_cleanup(): 5s bounded reap</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="830.0" y="934.0" width="280.0" height="184.0" rx="10" fill="#ffffff" stroke="#16a34a" stroke-width="1.5"/>
+    <rect x="830.0" y="934.0" width="280.0" height="5" rx="2.5" fill="#15803d"/>
+    <text x="842.0" y="959.0" class="node-title">manager/advance.rs</text>
+    <rect x="1056.0" y="945.0" width="44.0" height="18" rx="9" fill="#15803d"/>
+    <text x="1078.0" y="957.5" text-anchor="middle" class="badge">50ms</text>
+    <text x="842.0" y="977.0" class="node-sub">Off -&gt; Checking (AcpProbe) -&gt;</text>
+    <text x="842.0" y="992.5" class="node-sub">  Provisioning (Rooms) -&gt; Ready</text>
+    <text x="842.0" y="1008.0" class="node-sub">Draining / FaultedCleaning -&gt;</text>
+    <text x="842.0" y="1023.5" class="node-sub">  work_drained() -&gt; worker stop -&gt;</text>
+    <text x="842.0" y="1039.0" class="node-sub">  cleanup_all() -&gt; quiescent() -&gt; Off</text>
+    <text x="842.0" y="1054.5" class="node-sub">5s cleanup timeout -&gt; FaultedBlocked</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="1150.0" y="934.0" width="265.0" height="184.0" rx="10" fill="#ffffff" stroke="#059669" stroke-width="1.5"/>
+    <rect x="1150.0" y="934.0" width="265.0" height="5" rx="2.5" fill="#047857"/>
+    <text x="1162.0" y="959.0" class="node-title">ownership.rs + disk.rs</text>
+    <rect x="1361.0" y="945.0" width="44.0" height="18" rx="9" fill="#047857"/>
+    <text x="1383.0" y="957.5" text-anchor="middle" class="badge">lock</text>
+    <text x="1162.0" y="977.0" class="node-sub">Classifies every Discord channel:</text>
+    <text x="1162.0" y="992.5" class="node-sub">  Agy | Codex | Unmanaged | Conflict</text>
+    <text x="1162.0" y="1008.0" class="node-sub">Survives Off / missing CLI / faults</text>
+    <text x="1162.0" y="1023.5" class="node-sub">Issues CleanupPermit w/ coordination</text>
+    <text x="1162.0" y="1039.0" class="node-sub">  mutex + revision validation</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="1455.0" y="934.0" width="275.0" height="184.0" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+    <rect x="1455.0" y="934.0" width="275.0" height="5" rx="2.5" fill="#b45309"/>
+    <text x="1467.0" y="959.0" class="node-title">mirror_sync -&gt; transport</text>
+    <rect x="1676.0" y="945.0" width="44.0" height="18" rx="9" fill="#b45309"/>
+    <text x="1698.0" y="957.5" text-anchor="middle" class="badge">safe</text>
+    <text x="1467.0" y="977.0" class="node-sub">Codex mirror_sync calls AgyOwnership</text>
+    <text x="1467.0" y="992.5" class="node-sub">  before deleting any Discord room</text>
+    <text x="1467.0" y="1008.0" class="node-sub">Blocked if Agy / Uncertain / Conflict</text>
+    <text x="1467.0" y="1023.5" class="node-sub">Both domains share mirror_transport</text>
+    <text x="1467.0" y="1039.0" class="node-sub">  leaf (0 crate::* deps, 1-way DAG)</text>
+  </g>
+</svg>

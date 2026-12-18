@@ -1,0 +1,274 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1040" width="1600" height="1040" role="img" aria-label="discord-lover — Workspace Crates (11) &amp; cdr-runtime Domain Boundaries (b5f7988)">
+  <defs>
+    <filter id="shadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.08"/>
+    </filter>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#0d9488"/>
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#d97706"/>
+    </marker>
+    <marker id="arrow-violet" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#7c3aed"/>
+    </marker>
+    <marker id="arrow-rose" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#e11d48"/>
+    </marker>
+    <style>
+      .title { font: 700 22px 'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif; fill: #0f172a; }
+      .subtitle { font: 400 13px 'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif; fill: #475569; }
+      .sec-title { font: 700 15px 'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif; fill: #1e293b; }
+      .layer-lbl { font: 700 13px 'Cascadia Code', 'Consolas', 'Courier New', monospace; fill: #334155; }
+      .layer-sub { font: 400 11px 'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif; fill: #64748b; }
+      .node-title { font: 700 13px 'Cascadia Code', 'Consolas', 'Courier New', monospace; fill: #0f172a; }
+      .node-sub { font: 400 11px 'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif; fill: #475569; }
+      .node-loc { font: 600 10.5px 'Cascadia Code', 'Consolas', 'Courier New', monospace; fill: #475569; }
+      .pill { font: 500 10px 'Cascadia Code', 'Consolas', 'Courier New', monospace; fill: #1e293b; }
+      .edge-lbl { font: 600 10.5px 'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif; fill: #334155; }
+      .badge { font: 700 11px 'Cascadia Code', 'Consolas', 'Courier New', monospace; fill: #ffffff; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="1600" height="1040" fill="#f8fafc"/>
+  <rect x="0" y="0" width="1600" height="74" fill="#0f172a"/>
+  <text x="32" y="34" font-family="'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif" font-size="21" font-weight="700" fill="#f8fafc">discord-lover — Workspace Crates (11) &amp; cdr-runtime Domain Boundaries (b5f7988)</text>
+  <text x="32" y="56" font-family="'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" fill="#94a3b8">Verified from Cargo.toml + production import graph | 0 workspace cycles | agy &lt;-&gt; mirror_sync cycle eliminated via mirror_transport</text>
+  <rect x="24" y="94" width="1552" height="390" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  <text x="44" y="122" class="sec-title">1. Workspace Inter-Crate DAG (11 Crates, Rust 2024, unsafe_code = forbid)</text>
+  <path d="M 790.0 342.0 C 790.0 363.6, 1436.0 368.4, 1436.0 390.0" fill="none" stroke="#0891b2" stroke-width="1.4" opacity="0.72" marker-end="url(#arrow-teal)"/>
+  <path d="M 300.0 342.0 C 300.0 363.6, 420.0 368.4, 420.0 390.0" fill="none" stroke="#0891b2" stroke-width="1.4" opacity="0.72" marker-end="url(#arrow-teal)"/>
+  <path d="M 1265.0 224.0 C 1265.0 242.9, 1275.0 247.1, 1275.0 266.0" fill="none" stroke="#7c3aed" stroke-width="1.4" opacity="0.72" marker-end="url(#arrow-violet)"/>
+  <path d="M 1275.0 342.0 C 1275.0 363.6, 1436.0 368.4, 1436.0 390.0" fill="none" stroke="#0891b2" stroke-width="1.4" opacity="0.72" marker-end="url(#arrow-teal)"/>
+  <path d="M 497.8 224.0 C 497.8 298.7, 674.0 315.3, 674.0 390.0" fill="none" stroke="#2563eb" stroke-width="1.4" opacity="0.72" marker-end="url(#arrow-blue)"/>
+  <path d="M 535.6 224.0 C 535.6 298.7, 166.0 315.3, 166.0 390.0" fill="none" stroke="#2563eb" stroke-width="1.4" opacity="0.72" marker-end="url(#arrow-blue)"/>
+  <path d="M 573.3 224.0 C 573.3 242.9, 300.0 247.1, 300.0 266.0" fill="none" stroke="#2563eb" stroke-width="1.4" opacity="0.72" marker-end="url(#arrow-blue)"/>
+  <path d="M 611.1 224.0 C 611.1 298.7, 928.0 315.3, 928.0 390.0" fill="none" stroke="#2563eb" stroke-width="1.4" opacity="0.72" marker-end="url(#arrow-blue)"/>
+  <path d="M 648.9 224.0 C 648.9 242.9, 1275.0 247.1, 1275.0 266.0" fill="none" stroke="#2563eb" stroke-width="1.4" opacity="0.72" marker-end="url(#arrow-blue)"/>
+  <path d="M 686.7 224.0 C 686.7 298.7, 1182.0 315.3, 1182.0 390.0" fill="none" stroke="#2563eb" stroke-width="1.4" opacity="0.72" marker-end="url(#arrow-blue)"/>
+  <path d="M 724.4 224.0 C 724.4 298.7, 420.0 315.3, 420.0 390.0" fill="none" stroke="#2563eb" stroke-width="1.4" opacity="0.72" marker-end="url(#arrow-blue)"/>
+  <path d="M 762.2 224.0 C 762.2 298.7, 1436.0 315.3, 1436.0 390.0" fill="none" stroke="#2563eb" stroke-width="1.4" opacity="0.72" marker-end="url(#arrow-blue)"/>
+  <g filter="url(#shadow)">
+    <rect x="460.0" y="142.0" width="340.0" height="82.0" rx="10" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.5"/>
+    <rect x="460.0" y="142.0" width="340.0" height="5" rx="2.5" fill="#2563eb"/>
+    <text x="472.0" y="167.0" class="node-title">cdr-runtime</text>
+    <rect x="728.4" y="153.0" width="61.6" height="18" rx="9" fill="#2563eb"/>
+    <text x="759.2" y="165.5" text-anchor="middle" class="badge">69,153L</text>
+    <text x="472.0" y="185.0" class="node-sub">Main Discord Bot + AGY + Codex + Embedded Remote MCP</text>
+    <text x="472.0" y="200.5" class="node-sub">Single runtime binary (cdr-runtime.exe)</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="1120.0" y="142.0" width="290.0" height="82.0" rx="10" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.5"/>
+    <rect x="1120.0" y="142.0" width="290.0" height="5" rx="2.5" fill="#7c3aed"/>
+    <text x="1132.0" y="167.0" class="node-title">cdr-mcp-server</text>
+    <rect x="1345.2" y="153.0" width="54.8" height="18" rx="9" fill="#7c3aed"/>
+    <text x="1372.6" y="165.5" text-anchor="middle" class="badge">4,637L</text>
+    <text x="1132.0" y="185.0" class="node-sub">Standalone MCP HTTP/Streamable Server</text>
+    <text x="1132.0" y="200.5" class="node-sub">Depends on cdr-remote-agent</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="160.0" y="268.0" width="280.0" height="74.0" rx="10" fill="#ecfeff" stroke="#06b6d4" stroke-width="1.5"/>
+    <rect x="160.0" y="268.0" width="280.0" height="5" rx="2.5" fill="#0891b2"/>
+    <text x="172.0" y="293.0" class="node-title">cdr-discord</text>
+    <rect x="375.2" y="279.0" width="54.8" height="18" rx="9" fill="#0891b2"/>
+    <text x="402.6" y="291.5" text-anchor="middle" class="badge">4,278L</text>
+    <text x="172.0" y="311.0" class="node-sub">Gateway topology, ingress, text chunking</text>
+    <text x="172.0" y="326.5" class="node-sub">Depends on cdr-store</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="650.0" y="268.0" width="280.0" height="74.0" rx="10" fill="#ecfeff" stroke="#06b6d4" stroke-width="1.5"/>
+    <rect x="650.0" y="268.0" width="280.0" height="5" rx="2.5" fill="#0891b2"/>
+    <text x="662.0" y="293.0" class="node-title">cdr-app-server</text>
+    <rect x="858.4" y="279.0" width="61.6" height="18" rx="9" fill="#0891b2"/>
+    <text x="889.2" y="291.5" text-anchor="middle" class="badge">11,206L</text>
+    <text x="662.0" y="311.0" class="node-sub">Codex app-server lifecycle &amp; restart</text>
+    <text x="662.0" y="326.5" class="node-sub">Depends on cdr-windows-native</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="1120.0" y="268.0" width="310.0" height="74.0" rx="10" fill="#ecfeff" stroke="#06b6d4" stroke-width="1.5"/>
+    <rect x="1120.0" y="268.0" width="310.0" height="5" rx="2.5" fill="#0891b2"/>
+    <text x="1132.0" y="293.0" class="node-title">cdr-remote-agent</text>
+    <rect x="1358.4" y="279.0" width="61.6" height="18" rx="9" fill="#0891b2"/>
+    <text x="1389.2" y="291.5" text-anchor="middle" class="badge">11,360L</text>
+    <text x="1132.0" y="311.0" class="node-sub">Embedded Remote MCP agent (WSS 443)</text>
+    <text x="1132.0" y="326.5" class="node-sub">Depends on cdr-windows-native</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="46.0" y="392.0" width="240.0" height="70.0" rx="10" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.5"/>
+    <rect x="46.0" y="392.0" width="240.0" height="5" rx="2.5" fill="#16a34a"/>
+    <text x="58.0" y="417.0" class="node-title">cdr-core</text>
+    <rect x="232.0" y="403.0" width="44.0" height="18" rx="9" fill="#16a34a"/>
+    <text x="254.0" y="415.5" text-anchor="middle" class="badge">143L</text>
+    <text x="58.0" y="435.0" class="node-sub">Shared IDs &amp; core primitives</text>
+    <text x="58.0" y="450.5" class="node-sub">0 workspace crate deps</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="300.0" y="392.0" width="240.0" height="70.0" rx="10" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.5"/>
+    <rect x="300.0" y="392.0" width="240.0" height="5" rx="2.5" fill="#16a34a"/>
+    <text x="312.0" y="417.0" class="node-title">cdr-store</text>
+    <rect x="468.4" y="403.0" width="61.6" height="18" rx="9" fill="#16a34a"/>
+    <text x="499.2" y="415.5" text-anchor="middle" class="badge">26,229L</text>
+    <text x="312.0" y="435.0" class="node-sub">SQLite mirror &amp; reserve DB</text>
+    <text x="312.0" y="450.5" class="node-sub">0 workspace crate deps</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="554.0" y="392.0" width="240.0" height="70.0" rx="10" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.5"/>
+    <rect x="554.0" y="392.0" width="240.0" height="5" rx="2.5" fill="#16a34a"/>
+    <text x="566.0" y="417.0" class="node-title">cdr-codex-state</text>
+    <rect x="729.2" y="403.0" width="54.8" height="18" rx="9" fill="#16a34a"/>
+    <text x="756.6" y="415.5" text-anchor="middle" class="badge">1,303L</text>
+    <text x="566.0" y="435.0" class="node-sub">Codex rollout &amp; state parser</text>
+    <text x="566.0" y="450.5" class="node-sub">0 workspace crate deps</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="808.0" y="392.0" width="240.0" height="70.0" rx="10" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.5"/>
+    <rect x="808.0" y="392.0" width="240.0" height="5" rx="2.5" fill="#16a34a"/>
+    <text x="820.0" y="417.0" class="node-title">cdr-pro</text>
+    <rect x="983.2" y="403.0" width="54.8" height="18" rx="9" fill="#16a34a"/>
+    <text x="1010.6" y="415.5" text-anchor="middle" class="badge">3,200L</text>
+    <text x="820.0" y="435.0" class="node-sub">Pro/remote tunnel client</text>
+    <text x="820.0" y="450.5" class="node-sub">0 workspace crate deps</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="1062.0" y="392.0" width="240.0" height="70.0" rx="10" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.5"/>
+    <rect x="1062.0" y="392.0" width="240.0" height="5" rx="2.5" fill="#16a34a"/>
+    <text x="1074.0" y="417.0" class="node-title">cdr-remote-protocol</text>
+    <rect x="1237.2" y="403.0" width="54.8" height="18" rx="9" fill="#16a34a"/>
+    <text x="1264.6" y="415.5" text-anchor="middle" class="badge">2,018L</text>
+    <text x="1074.0" y="435.0" class="node-sub">Wire schemas &amp; auth codec</text>
+    <text x="1074.0" y="450.5" class="node-sub">0 workspace crate deps</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="1316.0" y="392.0" width="240.0" height="70.0" rx="10" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.5"/>
+    <rect x="1316.0" y="392.0" width="240.0" height="5" rx="2.5" fill="#16a34a"/>
+    <text x="1328.0" y="417.0" class="node-title">cdr-windows-native</text>
+    <rect x="1491.2" y="403.0" width="54.8" height="18" rx="9" fill="#16a34a"/>
+    <text x="1518.6" y="415.5" text-anchor="middle" class="badge">3,520L</text>
+    <text x="1328.0" y="435.0" class="node-sub">Job objects, pipes, window capture</text>
+    <text x="1328.0" y="450.5" class="node-sub">0 workspace crate deps</text>
+  </g>
+  <rect x="24" y="508" width="1552" height="508" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  <text x="44" y="538" class="sec-title">2. cdr-runtime Top-Level Domain Boundaries (Post Slice 1.5 — Zero Cross-Domain Cycles)</text>
+  <path d="M 260.0 636.0 C 260.0 665.7, 260.0 672.3, 260.0 702.0" fill="none" stroke="#475569" stroke-width="1.5" opacity="0.8" marker-end="url(#arrow-slate)"/>
+  <path d="M 340.0 636.0 C 340.0 665.7, 840.0 672.3, 840.0 702.0" fill="none" stroke="#475569" stroke-width="1.5" opacity="0.8" marker-end="url(#arrow-slate)"/>
+  <path d="M 410.0 636.0 C 410.0 665.7, 1300.0 672.3, 1300.0 702.0" fill="none" stroke="#475569" stroke-width="1.5" opacity="0.8" marker-end="url(#arrow-slate)"/>
+  <path d="M 740.0 636.0 C 740.0 665.7, 360.0 672.3, 360.0 702.0" fill="none" stroke="#475569" stroke-width="1.5" opacity="0.8" marker-end="url(#arrow-slate)"/>
+  <path d="M 840.0 636.0 C 840.0 665.7, 870.0 672.3, 870.0 702.0" fill="none" stroke="#475569" stroke-width="1.5" opacity="0.8" marker-end="url(#arrow-slate)"/>
+  <path d="M 1240.0 636.0 C 1240.0 665.7, 460.0 672.3, 460.0 702.0" fill="none" stroke="#475569" stroke-width="1.5" opacity="0.8" marker-end="url(#arrow-slate)"/>
+  <path d="M 670.0 761.0 C 625.9 761.0, 616.1 761.0, 572.0 761.0" fill="none" stroke="#059669" stroke-width="2.6" marker-end="url(#arrow-emerald)"/>
+  <rect x="577" y="730" width="88" height="22" rx="6" fill="#ecfdf5" stroke="#059669" stroke-width="1"/>
+  <text x="621" y="745" text-anchor="middle" font-family="'Segoe UI', 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif" font-size="10" font-weight="700" fill="#047857">1-WAY ONLY</text>
+  <path d="M 200.0 818.0 C 200.0 850.4, 220.0 857.6, 220.0 890.0" fill="none" stroke="#2563eb" stroke-width="1.6" opacity="0.8" marker-end="url(#arrow-blue)"/>
+  <path d="M 350.0 818.0 C 350.0 850.4, 560.0 857.6, 560.0 890.0" fill="none" stroke="#059669" stroke-width="2.0" opacity="0.8" marker-end="url(#arrow-emerald)"/>
+  <path d="M 450.0 818.0 C 450.0 850.4, 960.0 857.6, 960.0 890.0" fill="none" stroke="#2563eb" stroke-width="1.5" opacity="0.8" marker-end="url(#arrow-blue)"/>
+  <path d="M 520.0 818.0 C 520.0 850.4, 1300.0 857.6, 1300.0 890.0" fill="none" stroke="#2563eb" stroke-width="1.4" opacity="0.8" stroke-dasharray="4 3" marker-end="url(#arrow-blue)"/>
+  <path d="M 820.0 818.0 C 820.0 850.4, 660.0 857.6, 660.0 890.0" fill="none" stroke="#d97706" stroke-width="2.0" opacity="0.8" marker-end="url(#arrow-amber)"/>
+  <path d="M 1280.0 818.0 C 1280.0 850.4, 1050.0 857.6, 1050.0 890.0" fill="none" stroke="#d97706" stroke-width="1.6" opacity="0.8" marker-end="url(#arrow-amber)"/>
+  <path d="M 1380.0 818.0 C 1380.0 850.4, 1370.0 857.6, 1370.0 890.0" fill="none" stroke="#d97706" stroke-width="1.6" opacity="0.8" marker-end="url(#arrow-amber)"/>
+  <path d="M 1160.0 938.0 C 1181.6 938.0, 1186.4 938.0, 1208.0 938.0" fill="none" stroke="#16a34a" stroke-width="1.8" marker-end="url(#arrow-emerald)"/>
+  <g filter="url(#shadow)">
+    <rect x="120.0" y="562.0" width="340.0" height="74.0" rx="10" fill="#f8fafc" stroke="#64748b" stroke-width="1.5"/>
+    <rect x="120.0" y="562.0" width="340.0" height="5" rx="2.5" fill="#475569"/>
+    <text x="132.0" y="587.0" class="node-title">discord_runtime</text>
+    <rect x="406.0" y="573.0" width="44.0" height="18" rx="9" fill="#475569"/>
+    <text x="428.0" y="585.5" text-anchor="middle" class="badge">655L</text>
+    <text x="132.0" y="605.0" class="node-sub">Gateway router, event loop, embedded Remote MCP</text>
+    <text x="132.0" y="620.5" class="node-sub">Routes Codex vs AGY lanes via AgyOwnership</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="620.0" y="562.0" width="340.0" height="74.0" rx="10" fill="#f8fafc" stroke="#64748b" stroke-width="1.5"/>
+    <rect x="620.0" y="562.0" width="340.0" height="5" rx="2.5" fill="#475569"/>
+    <text x="632.0" y="587.0" class="node-title">action_executor / admin</text>
+    <rect x="888.4" y="573.0" width="61.6" height="18" rx="9" fill="#475569"/>
+    <text x="919.2" y="585.5" text-anchor="middle" class="badge">1,089L+</text>
+    <text x="632.0" y="605.0" class="node-sub">Codex slash/prefix commands &amp; service actions</text>
+    <text x="632.0" y="620.5" class="node-sub">Delegates AGY control commands to AgyManager</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="1120.0" y="562.0" width="340.0" height="74.0" rx="10" fill="#f8fafc" stroke="#64748b" stroke-width="1.5"/>
+    <rect x="1120.0" y="562.0" width="340.0" height="5" rx="2.5" fill="#475569"/>
+    <text x="1132.0" y="587.0" class="node-title">history_poll</text>
+    <rect x="1388.4" y="573.0" width="61.6" height="18" rx="9" fill="#475569"/>
+    <text x="1419.2" y="585.5" text-anchor="middle" class="badge">runtime</text>
+    <text x="1132.0" y="605.0" class="node-sub">Reconnect gap catch-up &amp; history replay</text>
+    <text x="1132.0" y="620.5" class="node-sub">Checks AgyOwnership before Codex replay</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="100.0" y="704.0" width="470.0" height="114.0" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+    <rect x="100.0" y="704.0" width="470.0" height="5" rx="2.5" fill="#1d4ed8"/>
+    <text x="112.0" y="729.0" class="node-title">agy/ (21 Modules, 6-Layer DAG)</text>
+    <rect x="498.4" y="715.0" width="61.6" height="18" rx="9" fill="#1d4ed8"/>
+    <text x="529.2" y="727.5" text-anchor="middle" class="badge">11,309L</text>
+    <text x="112.0" y="747.0" class="node-sub">Dedicated AGY CLI + ACP adapter (independent SQLite &amp; rooms)</text>
+    <text x="112.0" y="762.5" class="node-sub">0 internal cycles (SCC = []) | max prod file 653L | 0 .unwrap()</text>
+    <text x="112.0" y="778.0" class="node-sub">Exports AgyOwnership &amp; CleanupPermit (custody boundary)</text>
+    <text x="112.0" y="793.5" class="node-sub">0 references to crate::mirror_sync (prod + tests)</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="670.0" y="704.0" width="410.0" height="114.0" rx="10" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.5"/>
+    <rect x="670.0" y="704.0" width="410.0" height="5" rx="2.5" fill="#d97706"/>
+    <text x="682.0" y="729.0" class="node-title">mirror_sync/ (Codex Mirror Sync)</text>
+    <rect x="1015.2" y="715.0" width="54.8" height="18" rx="9" fill="#d97706"/>
+    <text x="1042.6" y="727.5" text-anchor="middle" class="badge">2,512L</text>
+    <text x="682.0" y="747.0" class="node-sub">Syncs Codex desktop threads &lt;-&gt; Discord channels/threads</text>
+    <text x="682.0" y="762.5" class="node-sub">Re-exports mirror_transport::* via pub use (100% API compat)</text>
+    <text x="682.0" y="778.0" class="node-sub">Calls agy::ownership::CleanupPermit before deleting any room</text>
+    <text x="682.0" y="793.5" class="node-sub">One-way edge: mirror_sync -&gt; agy::ownership (no reverse edge!)</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="1170.0" y="704.0" width="340.0" height="114.0" rx="10" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.5"/>
+    <rect x="1170.0" y="704.0" width="340.0" height="5" rx="2.5" fill="#d97706"/>
+    <text x="1182.0" y="729.0" class="node-title">codex_progress.rs</text>
+    <rect x="1445.2" y="715.0" width="54.8" height="18" rx="9" fill="#d97706"/>
+    <text x="1472.6" y="727.5" text-anchor="middle" class="badge">1,561L</text>
+    <text x="1182.0" y="747.0" class="node-sub">Codex live turn progress cards &amp; tool summaries</text>
+    <text x="1182.0" y="762.5" class="node-sub">0 references to crate::agy (decoupled in Track 1)</text>
+    <text x="1182.0" y="778.0" class="node-sub">Shares pure progress_card &amp; redaction leaves</text>
+    <text x="1182.0" y="793.5" class="node-sub">Independent of AGY card/stream logic</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="80.0" y="892.0" width="310.0" height="92.0" rx="10" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.5"/>
+    <rect x="80.0" y="892.0" width="310.0" height="5" rx="2.5" fill="#15803d"/>
+    <text x="92.0" y="917.0" class="node-title">config / restart_readiness</text>
+    <rect x="325.2" y="903.0" width="54.8" height="18" rx="9" fill="#15803d"/>
+    <text x="352.6" y="915.5" text-anchor="middle" class="badge">shared</text>
+    <text x="92.0" y="935.0" class="node-sub">RuntimeConfig, AdmissionGate, Drain permits</text>
+    <text x="92.0" y="950.5" class="node-sub">Shared lifecycle &amp; admission primitives</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="440.0" y="892.0" width="360.0" height="92.0" rx="10" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+    <rect x="440.0" y="892.0" width="360.0" height="5" rx="2.5" fill="#047857"/>
+    <text x="452.0" y="917.0" class="node-title">mirror_transport/ (NEW Leaf)</text>
+    <rect x="746.0" y="903.0" width="44.0" height="18" rx="9" fill="#047857"/>
+    <text x="768.0" y="915.5" text-anchor="middle" class="badge">341L</text>
+    <text x="452.0" y="935.0" class="node-sub">MirrorTransport, MirrorChannel, MirrorSyncError</text>
+    <text x="452.0" y="950.5" class="node-sub">DiscordMirrorTransport (http.rs + http_cleanup.rs)</text>
+    <text x="452.0" y="966.0" class="node-sub">0 crate::* imports — breaks agy &lt;-&gt; mirror_sync cycle</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="850.0" y="892.0" width="310.0" height="92.0" rx="10" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.5"/>
+    <rect x="850.0" y="892.0" width="310.0" height="5" rx="2.5" fill="#15803d"/>
+    <text x="862.0" y="917.0" class="node-title">progress_card.rs (Shared Leaf)</text>
+    <rect x="1106.0" y="903.0" width="44.0" height="18" rx="9" fill="#15803d"/>
+    <text x="1128.0" y="915.5" text-anchor="middle" class="badge">602L</text>
+    <text x="862.0" y="935.0" class="node-sub">Shared live card renderer &amp; formatting helpers</text>
+    <text x="862.0" y="950.5" class="node-sub">Depends ONLY on redaction.rs</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="1210.0" y="892.0" width="310.0" height="92.0" rx="10" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.5"/>
+    <rect x="1210.0" y="892.0" width="310.0" height="5" rx="2.5" fill="#15803d"/>
+    <text x="1222.0" y="917.0" class="node-title">redaction.rs (Pure Leaf)</text>
+    <rect x="1455.2" y="903.0" width="54.8" height="18" rx="9" fill="#15803d"/>
+    <text x="1482.6" y="915.5" text-anchor="middle" class="badge">1,010L</text>
+    <text x="1222.0" y="935.0" class="node-sub">Sensitive token/secret redaction patterns</text>
+    <text x="1222.0" y="950.5" class="node-sub">0 internal crate::* imports</text>
+  </g>
+</svg>
