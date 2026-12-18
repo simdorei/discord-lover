@@ -131,8 +131,11 @@ async fn a_message_to_a_busy_conversation_cancels_the_turn_and_runs_it_next() {
         .await
         .unwrap();
     assert!(answered(&messages, thread, worker::STEERED));
-    until("the steered answer", || {
+    until("the steered answer and finalized completion card", || {
         answered(&messages, thread, "첫 답변 pid=")
+            && card_texts(&messages, thread)
+                .last()
+                .is_some_and(|c| c.starts_with("✅ AGY 작업 완료"))
     })
     .await;
 

@@ -924,3 +924,271 @@ async fn projects_bound_in_sqlite_survive_a_failed_settings_save_on_restart() {
         "recovery reuses the saved room"
     );
 }
+
+fn strip_rust_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut block_depth: usize = 0;
+    while i < bytes.len() {
+        if block_depth > 0 {
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                block_depth += 1;
+                i += 2;
+            } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if in_string {
+            let ch = src[i..].chars().next().unwrap();
+            if ch == '\\' && i + 1 < bytes.len() {
+                let next = src[i + 1..].chars().next().unwrap();
+                out.push(ch);
+                out.push(next);
+                i += 1 + next.len_utf8();
+                continue;
+            }
+            if ch == '"' {
+                in_string = false;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            block_depth = 1;
+            i += 2;
+        } else if bytes[i] == b'\''
+            && bytes.get(i + 1) == Some(&b'"')
+            && bytes.get(i + 2) == Some(&b'\'')
+        {
+            out.push_str("'\"'");
+            i += 3;
+        } else if bytes[i] == b'\''
+            && bytes.get(i + 1) == Some(&b'\\')
+            && bytes.get(i + 2) == Some(&b'"')
+            && bytes.get(i + 3) == Some(&b'\'')
+        {
+            out.push_str("'\\\"'");
+            i += 4;
+        } else {
+            let ch = src[i..].chars().next().unwrap();
+            if ch == '"' {
+                in_string = true;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn prod_code_without_tests(path: &Path) -> String {
+    let raw = std::fs::read_to_string(path).unwrap();
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut cut = lines.len();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        let is_cfg_test = trimmed == "#[cfg(test)]"
+            || (trimmed.starts_with("#[cfg(all(test") && trimmed.ends_with("))]"));
+        if trimmed.starts_with("#[cfg(test)]") && trimmed.contains("mod ") {
+            cut = idx;
+            break;
+        }
+        if is_cfg_test
+            && lines[idx + 1..]
+                .iter()
+                .map(|l| l.trim())
+                .find(|l| !l.is_empty() && !l.starts_with("#[") && !l.starts_with("//"))
+                .is_some_and(|next| {
+                    next.starts_with("mod ") || (next.starts_with("pub") && next.contains(" mod "))
+                })
+        {
+            cut = idx;
+            break;
+        }
+    }
+    strip_rust_comments(&lines[..cut].join("\n"))
+}
+
+fn contains_token_needle(code: &str, needle: &str) -> bool {
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let check_left = needle.as_bytes().first().is_some_and(|&b| is_ident(b));
+    let check_right = needle.as_bytes().last().is_some_and(|&b| is_ident(b));
+    let bytes = code.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = code[start..].find(needle) {
+        let pos = start + rel;
+        let end = pos + needle.len();
+        let left_ok = !check_left || pos == 0 || !is_ident(bytes[pos - 1]);
+        let right_ok = !check_right || end == bytes.len() || !is_ident(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn collect_prod_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy();
+        if path.is_dir() {
+            if name != "tests" {
+                collect_prod_rs(&path, out);
+            }
+        } else if path.extension().is_some_and(|ext| ext == "rs")
+            && name != "tests.rs"
+            && !name.ends_with("_tests.rs")
+        {
+            out.push(path);
+        }
+    }
+}
+
+const LAYERING_RULES: &[(&[&str], &[&str])] = &[
+    // 1. No upward inversion into ingress from telemetry or worker.
+    (
+        &[
+            "agy/telemetry.rs",
+            "agy/worker.rs",
+            "agy/worker/stream.rs",
+            "agy/worker/card.rs",
+        ],
+        &["ingress"],
+    ),
+    // 2. No cycle back into runner from models, processes, or manager.
+    (
+        &[
+            "agy/models.rs",
+            "agy/models/snapshot.rs",
+            "agy/models/cli.rs",
+            "agy/processes.rs",
+            "agy/manager.rs",
+            "agy/manager/activation.rs",
+            "agy/manager/startup.rs",
+            "agy/manager/commands.rs",
+            "agy/manager/advance.rs",
+            "agy/manager/login.rs",
+        ],
+        &["runner"],
+    ),
+    // 3. Layer 0/1 purity: process, acp, ingress/parse, models/{snapshot,cli}.
+    (
+        &["agy/process.rs"],
+        &[
+            "super::",
+            "crate::agy::config",
+            "crate::agy::acp",
+            "crate::agy::runner",
+            "crate::agy::processes",
+            "crate::agy::models",
+            "crate::agy::store",
+            "crate::agy::worker",
+            "crate::agy::ingress",
+            "crate::agy::manager",
+        ],
+    ),
+    (
+        &["agy/acp.rs"],
+        &[
+            "processes::",
+            "models::",
+            "runner::",
+            "worker::",
+            "ingress::",
+            "manager::",
+            "store::",
+            "config::",
+            "runner",
+            "ingress",
+        ],
+    ),
+    (
+        &["agy/ingress/parse.rs"],
+        &[
+            "AgyRuntime",
+            "store::",
+            "telemetry::",
+            "transport::",
+            "progress::",
+            "tokio::",
+        ],
+    ),
+    (
+        &["agy/models/snapshot.rs"],
+        &["process::", "tokio::", "cli::"],
+    ),
+    (
+        &["agy/models/cli.rs"],
+        &["config::", "snapshot::", "ModelCatalog"],
+    ),
+];
+
+#[test]
+fn agy_layering_and_mirror_transport_boundaries_stay_acyclic() {
+    assert!(contains_token_needle("use super::runner;", "runner"));
+    assert!(contains_token_needle(
+        "use super::{acp, ingress};",
+        "ingress"
+    ));
+    assert!(!contains_token_needle("use subconfig::Foo;", "config::"));
+    assert!(contains_token_needle(
+        &strip_rust_comments(
+            "let u = \"https://x\"; runner::go(); /* ingress */ let q = '\"'; // store::x"
+        ),
+        "runner"
+    ));
+    assert!(!contains_token_needle(
+        &strip_rust_comments("let q = '\"'; /* /* nested runner */ */ // ingress"),
+        "runner"
+    ));
+
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for (files, forbidden) in LAYERING_RULES {
+        for rel in *files {
+            let code = prod_code_without_tests(&src.join(rel));
+            for needle in *forbidden {
+                assert!(
+                    !contains_token_needle(&code, needle),
+                    "layering violation in {rel}: forbidden reference `{needle}`"
+                );
+            }
+        }
+    }
+    // 4. Layer-0 leaf purity: mirror_transport never imports other crate modules (self-paths allowed).
+    for rel in [
+        "mirror_transport.rs",
+        "mirror_transport/http.rs",
+        "mirror_transport/http_cleanup.rs",
+    ] {
+        let code = prod_code_without_tests(&src.join(rel)).replace("crate::mirror_transport", "");
+        assert!(
+            !contains_token_needle(&code, "crate::"),
+            "layering violation in {rel}: mirror_transport must not depend on other crate modules"
+        );
+    }
+    // 5. Top-level domain isolation: AGY never imports Codex mirror_sync.
+    let mut agy_prod_files = vec![src.join("agy.rs")];
+    collect_prod_rs(&src.join("agy"), &mut agy_prod_files);
+    for path in agy_prod_files {
+        assert!(
+            !contains_token_needle(&prod_code_without_tests(&path), "mirror_sync"),
+            "top-level cycle risk: {} references `mirror_sync` instead of `mirror_transport`",
+            path.display()
+        );
+    }
+}
