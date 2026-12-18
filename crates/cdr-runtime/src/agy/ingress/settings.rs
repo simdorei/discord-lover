@@ -1,6 +1,6 @@
 //! `!model` / `!thinking`: inside a thread only that thread's `sessions` row
 //! changes; in a project room only the global `codex-agy.json` default changes.
-use super::{MODEL_USAGE, THINKING_USAGE};
+use super::parse::{MODEL_USAGE, THINKING_USAGE};
 use crate::agy::{
     AgyError, AgyRuntime, Result, Room,
     config::{self, AgyConfig},
