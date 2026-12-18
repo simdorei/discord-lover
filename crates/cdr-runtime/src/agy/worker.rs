@@ -803,10 +803,9 @@ async fn execute(service: &AgyRuntime, job: &Job, target: &mut u64) -> Result<Tu
             )
             .await?;
     }
-    let label = progress::label(
-        session.model.as_deref().or(config.model.as_deref()),
-        config.thought_level.as_deref(),
-    );
+    let (model, thought_level) =
+        super::ingress::settings::resolve_effective_settings(&session, &config);
+    let label = progress::label(model.as_deref(), thought_level.as_deref());
     with_card(service, job, *target, label).await
 }
 
@@ -1083,9 +1082,8 @@ async fn turns(
             .await?
             .ok_or_else(|| AgyError::Invalid("AGY session missing".into()))?;
         let mut config = service.config()?;
-        if session.model.is_some() {
-            config.model = session.model;
-        }
+        (config.model, config.thought_level) =
+            super::ingress::settings::resolve_effective_settings(&session, &config);
         if let Ok(mut card) = card.lock() {
             card.label = progress::label(config.model.as_deref(), config.thought_level.as_deref());
         }

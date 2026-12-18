@@ -59,8 +59,13 @@ impl Database {
         self.call(move |s| s.save_conversation(id, &conversation))
             .await
     }
-    pub async fn set_session_model(&self, id: u64, model: Option<String>) -> Result<()> {
-        self.call(move |s| s.set_session_model(id, model.as_deref()))
+    pub async fn set_session_settings(
+        &self,
+        id: u64,
+        model: Option<String>,
+        thought_level: Option<String>,
+    ) -> Result<()> {
+        self.call(move |s| s.set_session_settings(id, model.as_deref(), thought_level.as_deref()))
             .await
     }
     pub async fn set_session_archived(&self, id: u64, archived: bool) -> Result<()> {

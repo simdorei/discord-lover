@@ -1,7 +1,7 @@
 //! Independent best-effort live progress card worker for Discord-originated Codex turns.
 //! Subscribes to `ResidentAppServer` notifications without touching `completion_worker`,
 //! `delivery_outbox`, `commentary_outbox`, or `session_mirror`.
-use crate::agy::progress::{Card, redact_sensitive_text};
+use crate::{progress_card::Card, redaction::redact_sensitive_text};
 use cdr_app_server::{
     Notification, ResidentAppServer, ResidentNotificationEvent, extract_thread_id, extract_turn_id,
     outcomes::{TurnStatus, parse_turn_completion},

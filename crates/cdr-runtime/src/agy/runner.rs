@@ -3,7 +3,7 @@
 //! it never reads Google tokens.
 use super::{
     AgyError, Result,
-    config::AgyConfig,
+    config::{self, AgyConfig},
     models::{ModelCatalog, ModelSnapshot},
     processes::{ACP_KEY, Processes},
 };
@@ -497,16 +497,24 @@ async fn apply_session_settings(
     if previous.as_ref() == Some(&desired) {
         return Ok(());
     }
-    // New session starts at server defaults; resumed session removed its entry so previous is None.
+    // A new session starts at server defaults; a resumed one is recorded as `Unknown`.
     let prev = previous.unwrap_or(AppliedSettings {
         model: AppliedField::Default,
         level: AppliedField::Default,
     });
     let reset_model = prev.model.needs_default_reset(&desired.model);
     let reset_level = prev.level.needs_default_reset(&desired.level);
+    // `set_model("…-xhigh")` already applies its own effort; resetting `thought_level` to
+    // the CLI default afterwards would silently downgrade it (e.g. to `…-high`).
+    let tier_default = match &desired.model {
+        AppliedField::Explicit(m) if desired.level == AppliedField::Default => {
+            config::embedded_tier(m)
+        }
+        _ => None,
+    };
     let (mut default_model, mut default_level) = lock(&acp.default_settings)?.clone();
     let need_model = reset_model && default_model.is_none();
-    let need_level = reset_level && default_level.is_none();
+    let need_level = reset_level && default_level.is_none() && tier_default.is_none();
     if (need_model || need_level)
         && let Some(catalog) = catalog
     {
@@ -559,12 +567,13 @@ async fn apply_session_settings(
                         model_changed = true;
                         // Persist confirmed new model with unconfirmed effort immediately so
                         // cancellation during set_config_option still remembers the new model.
-                        let post_model_level =
-                            if matches!(desired.level, AppliedField::Default) && !reset_level {
-                                AppliedField::Default
-                            } else {
-                                AppliedField::Unknown
-                            };
+                        let post_model_level = if matches!(desired.level, AppliedField::Default)
+                            && (!reset_level || tier_default.is_some())
+                        {
+                            AppliedField::Default
+                        } else {
+                            AppliedField::Unknown
+                        };
                         current.level = post_model_level.clone();
                         lock(&acp.applied)?.insert(
                             session.to_owned(),
@@ -594,6 +603,8 @@ async fn apply_session_settings(
     if level_dirty {
         let level_to_send = match &desired.level {
             AppliedField::Explicit(level) => Some(level.as_str()),
+            // Same tiered model with an explicit effort reset: restore its own tier.
+            AppliedField::Default if tier_default.is_some() => tier_default,
             AppliedField::Default
                 if reset_level || matches!(current.level, AppliedField::Unknown) =>
             {

@@ -16,6 +16,8 @@ const MODEL_USAGE: &str = "사용법: /model · !model [refresh] · !model 모�
 const THINKING_USAGE: &str = "사용법: !thinking none|low|medium|high|xhigh|max|default";
 const INTERVIEW_PREFIX: &str = include_str!("../action_executor/interview_prompt.txt");
 
+pub(super) mod settings;
+
 #[derive(Debug, PartialEq, Eq)]
 #[allow(
     clippy::option_option,
@@ -443,10 +445,7 @@ impl AgyRuntime {
             Action::SetModel { model, effort } => {
                 self.set_model(channel, &room, model, effort).await?
             }
-            Action::ThinkingView => format!(
-                "AGY 추론 수준: {}\n{THINKING_USAGE}",
-                self.config()?.thought_level.as_deref().unwrap_or("기본")
-            ),
+            Action::ThinkingView => self.thinking_view(channel, &room).await?,
             Action::SetThinking(level) => self.set_thinking(channel, &room, level).await?,
             Action::ProjectAdd { name, path } => {
                 match self.add_project(&name, path.as_deref(), None).await {
@@ -464,175 +463,6 @@ impl AgyRuntime {
         };
         self.store.finish(id, "control", &response).await?;
         Ok(response)
-    }
-
-    async fn model_view(&self, channel: u64, room: &Room, refresh: bool) -> Result<String> {
-        let config = self.config()?;
-        let (snapshot, fetch_error) = self.models.ensure_fresh(&config.executable, refresh).await;
-        let mut text = String::from("AGY 모델 설정");
-        if matches!(room, Room::Session(_)) {
-            let session = self.store.session(channel).await?;
-            let _ = write!(
-                text,
-                "\n- 이 대화: {}",
-                session
-                    .and_then(|s| s.model)
-                    .as_deref()
-                    .unwrap_or("전역 설정 사용")
-            );
-        }
-        let _ = write!(
-            text,
-            "\n- 전역 기본: {}\n- 추론 수준: {}",
-            config.model.as_deref().unwrap_or("AGY CLI 기본"),
-            config.thought_level.as_deref().unwrap_or("기본")
-        );
-        if snapshot.is_empty() {
-            let detail = fetch_error.unwrap_or_else(|| "모델 목록이 비어 있습니다.".into());
-            let _ = write!(
-                text,
-                "\n⚠️ 사용 가능한 모델 목록을 조회하지 못했습니다({detail}). 모델 ID를 직접 입력해 설정할 수 있습니다."
-            );
-        } else {
-            let _ = write!(
-                text,
-                "\n사용 가능한 모델 (동적 조회 · {}개):",
-                snapshot.models.len()
-            );
-            for entry in &snapshot.models {
-                let _ = write!(text, "\n- {}", entry.id);
-            }
-            if let Some(error) = fetch_error {
-                let _ = write!(text, "\n⚠️ 최신 목록 갱신 실패(이전 캐시 표시): {error}");
-            }
-        }
-        let _ = write!(text, "\n{MODEL_USAGE} · {THINKING_USAGE}");
-        Ok(text)
-    }
-
-    /// Sets the global model (and optional thinking effort) and, inside a conversation,
-    /// its session override too, so the change reaches this thread's next turn and every new thread.
-    #[allow(
-        clippy::option_option,
-        reason = "outer Option indicates whether effort was specified; inner Option is Some(level) vs None (default)"
-    )]
-    async fn set_model(
-        &self,
-        channel: u64,
-        room: &Room,
-        model: Option<String>,
-        effort: Option<Option<String>>,
-    ) -> Result<String> {
-        let config = self.config()?;
-        let snapshot = if self.models.snapshot().is_empty() {
-            self.models.ensure_fresh(&config.executable, false).await.0
-        } else {
-            self.models.snapshot()
-        };
-        let resolved = match (&model, &effort) {
-            (Some(raw), Some(level)) => Some(snapshot.resolve_model(raw, level.as_deref())),
-            (Some(raw), None) => {
-                // Only combine with the current thought_level when the user typed a base family name.
-                let fallback_level = snapshot
-                    .is_base_model(raw)
-                    .then(|| self.config().ok().and_then(|c| c.thought_level))
-                    .flatten();
-                Some(snapshot.resolve_model(raw, fallback_level.as_deref()))
-            }
-            (None, _) => None,
-        };
-        let inferred_effort = match &effort {
-            Some(level) => Some(level.clone()),
-            None => resolved
-                .as_deref()
-                .and_then(|id| snapshot.model_tier(id))
-                .map(|tier| Some(tier.to_owned())),
-        };
-        let (_, warning) = self
-            .update_config(|c| {
-                c.model.clone_from(&resolved);
-                if let Some(level) = &inferred_effort {
-                    c.thought_level.clone_from(level);
-                }
-            })
-            .await?;
-        if matches!(room, Room::Session(_)) {
-            self.store
-                .set_session_model(channel, resolved.clone())
-                .await?;
-        }
-        let mut text = if let Some(level) = &effort {
-            format!(
-                "AGY 모델을 {}(으)로, 추론 수준을 {}(으)로 변경했습니다. 다음 실행부터 적용됩니다.",
-                resolved.as_deref().unwrap_or("AGY CLI 기본"),
-                level.as_deref().unwrap_or("기본")
-            )
-        } else {
-            format!(
-                "AGY 모델을 {}(으)로 변경했습니다. 다음 실행부터 적용됩니다.",
-                resolved.as_deref().unwrap_or("AGY CLI 기본")
-            )
-        };
-        if !snapshot.is_empty()
-            && resolved
-                .as_deref()
-                .is_some_and(|m| !snapshot.contains_model(m))
-        {
-            text.push_str(
-                "\n⚠️ 조회된 모델 목록에 없는 ID입니다. AGY가 거부하면 기본 모델로 실행됩니다.",
-            );
-        }
-        text.push_str(&warning);
-        Ok(text)
-    }
-
-    /// Sets the thought level; a tiered model ID (`…-high`) moves to the
-    /// matching known tier, otherwise `session/set_config_option` carries it.
-    async fn set_thinking(
-        &self,
-        channel: u64,
-        room: &Room,
-        level: Option<String>,
-    ) -> Result<String> {
-        let config = self.config()?;
-        let snapshot = if self.models.snapshot().is_empty() {
-            self.models.ensure_fresh(&config.executable, false).await.0
-        } else {
-            self.models.snapshot()
-        };
-        let mut session_model = if matches!(room, Room::Session(_)) {
-            self.store.session(channel).await?.and_then(|s| s.model)
-        } else {
-            None
-        };
-        let (next, warning) = self
-            .update_config(|c| {
-                c.thought_level.clone_from(&level);
-                if let (Some(model), Some(level)) = (c.model.as_deref(), &level)
-                    && let Some(tiered) = snapshot.retier(model, level)
-                {
-                    c.model = Some(tiered);
-                }
-            })
-            .await?;
-        if matches!(room, Room::Session(_))
-            && let (Some(model), Some(level)) = (&session_model, &level)
-            && let Some(tiered) = snapshot.retier(model, level)
-        {
-            self.store
-                .set_session_model(channel, Some(tiered.clone()))
-                .await?;
-            session_model = Some(tiered);
-        }
-        let mut text = format!(
-            "AGY 추론 수준을 {}(으)로 변경했습니다. 다음 실행부터 적용됩니다.",
-            level.as_deref().unwrap_or("기본")
-        );
-        if let Some(model) = session_model.or(next.model) {
-            let _ = write!(text, "\n적용 모델: {model}");
-        }
-        text.push_str(&warning);
-        Ok(text)
     }
 
     fn project_list(&self) -> Result<String> {
@@ -713,7 +543,7 @@ impl AgyRuntime {
             .values()
             .map(|a| (a.origin, a.target))
             .collect();
-        let global_model = self.config()?.model;
+        let config = self.config()?;
         let label = if archived {
             "AGY 보관된 대화 목록"
         } else {
@@ -747,11 +577,8 @@ impl AgyRuntime {
             } else {
                 "대기 중"
             };
-            let model = session
-                .model
-                .as_deref()
-                .or(global_model.as_deref())
-                .unwrap_or("기본 모델");
+            let (model, level) = settings::resolve_effective_settings(&session, &config);
+            let model = super::progress::label(model.as_deref(), level.as_deref());
             let conv = session.conversation.as_deref().unwrap_or("시작 전");
             let _ = write!(
                 text,
@@ -842,8 +669,7 @@ impl AgyRuntime {
             super::telemetry::format_context(
                 super::telemetry::brain_root().as_deref(),
                 &sessions,
-                config.model.as_deref(),
-                config.thought_level.as_deref(),
+                &config,
                 now,
             )
         })

@@ -66,6 +66,36 @@ fn store_rejects_workspace_retargeting_identity_changes_and_corruption() {
 }
 
 #[test]
+fn session_settings_migrate_legacy_rows_and_update_model_and_effort_together() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("agy.sqlite");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE sessions (channel TEXT PRIMARY KEY, project TEXT NOT NULL, cwd TEXT NOT NULL, conversation TEXT, blocked INTEGER NOT NULL DEFAULT 0, model TEXT, archived INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO sessions(channel,project,cwd,model) VALUES('100','test','C:/w','gemini-4-neon-xhigh');",
+        )
+        .unwrap();
+    let store = Store::open(&path, 10).unwrap();
+    let legacy = store.session(100).unwrap().unwrap();
+    assert_eq!(
+        (legacy.model.as_deref(), legacy.thought_level),
+        (Some("gemini-4-neon-xhigh"), None)
+    );
+    store
+        .set_session_settings(100, Some("gemini-4-neon-high"), Some("high"))
+        .unwrap();
+    let listed = &store.sessions().unwrap()[0];
+    assert_eq!(
+        (listed.model.as_deref(), listed.thought_level.as_deref()),
+        (Some("gemini-4-neon-high"), Some("high"))
+    );
+    store.set_session_settings(100, None, None).unwrap();
+    let cleared = store.session(100).unwrap().unwrap();
+    assert_eq!((cleared.model, cleared.thought_level), (None, None));
+}
+
+#[test]
 fn disabled_configuration_has_no_cli_or_filesystem_dependency() {
     assert!(
         config::AgyConfig::from_environment(
@@ -162,8 +192,14 @@ async fn agy_prompts_are_deduplicated_and_a_busy_conversation_is_steered_until_s
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
-async fn model_and_thinking_commands_update_live_config_session_and_settings_file() {
+#[allow(
+    clippy::too_many_lines,
+    reason = "one ordered scenario proves thread and global settings never leak into each other"
+)]
+async fn model_and_thinking_commands_scope_to_the_thread_or_the_global_default() {
+    fn some(model: &str, level: &str) -> (Option<String>, Option<String>) {
+        (Some(model.into()), Some(level.into()))
+    }
     let f = fixture().await;
     let send = |id: u64, channel: u64, text: &'static str| {
         let service = Arc::clone(&f.service);
@@ -175,20 +211,30 @@ async fn model_and_thinking_commands_update_live_config_session_and_settings_fil
         }
     };
     let reply = || f.messages.0.lock().unwrap().last().unwrap().1.clone();
-    let saved = || {
-        config::Settings::read(&f.temp.path().join("codex-agy.json"))
+    let global = || {
+        let file = config::Settings::read(&f.temp.path().join("codex-agy.json"))
             .unwrap()
-            .config
+            .config;
+        let live = f.service.config().unwrap();
+        assert_eq!(
+            (&live.model, &live.thought_level),
+            (&file.model, &file.thought_level)
+        );
+        (file.model, file.thought_level)
     };
-    let session_model = || async {
-        f.service
-            .store
-            .session(f.thread)
-            .await
-            .unwrap()
-            .unwrap()
-            .model
+    let row = |channel: u64| {
+        let service = Arc::clone(&f.service);
+        async move {
+            let session = service.store.session(channel).await.unwrap().unwrap();
+            (session.model, session.thought_level)
+        }
     };
+    let thread_b = 201;
+    f.service
+        .store
+        .create_session(thread_b, "test", f.temp.path())
+        .await
+        .unwrap();
 
     // Unseeded catalog with unavailable CLI lookup degrades gracefully without hardcoded lists.
     send(1, f.thread, "!model").await;
@@ -197,7 +243,6 @@ async fn model_and_thinking_commands_update_live_config_session_and_settings_fil
         empty_view.contains("사용 가능한 모델 목록을 조회하지 못했습니다"),
         "{empty_view}"
     );
-
     f.service.models.seed(models::ModelSnapshot::parse_cli_tsv(
         "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n\
          gemini-4-neon-high\tGemini 4 Neon (High)\n\
@@ -205,13 +250,11 @@ async fn model_and_thinking_commands_update_live_config_session_and_settings_fil
          claude-opus-5-5-high\tClaude Opus 5.5 (High)\n\
          future-9-nova-medium\tFuture 9 Nova (Medium)\n",
     ));
-
-    send(11, f.thread, "!model").await;
+    send(2, f.thread, "!model").await;
     let view = reply();
     for line in [
-        "- 이 대화: 전역 설정 사용",
-        "- 전역 기본: AGY CLI 기본",
-        "- 추론 수준: 기본",
+        "- 이 스레드: 전역 설정 사용",
+        "- 전역 기본: AGY CLI 기본 · 추론 기본",
         "사용 가능한 모델 (동적 조회 · 5개):",
         "- gemini-4-neon-xhigh",
         "- claude-opus-5-5-high",
@@ -220,89 +263,84 @@ async fn model_and_thinking_commands_update_live_config_session_and_settings_fil
         assert!(view.contains(line), "{line}: {view}");
     }
 
-    send(2, f.thread, "!model claude-opus-5-5-high").await;
+    // Thread A: only its own row changes, and the model tier becomes its effort.
+    send(3, f.thread, "!model claude-opus-5-5-high").await;
     assert_eq!(
         reply(),
-        "AGY 모델을 claude-opus-5-5-high(으)로 변경했습니다. 다음 실행부터 적용됩니다."
+        "이 스레드의 AGY 모델을 claude-opus-5-5-high(으)로 변경했습니다 (전역 설정 유지). 다음 실행부터 적용됩니다."
     );
-    assert_eq!(
-        f.service.config().unwrap().model.as_deref(),
-        Some("claude-opus-5-5-high")
-    );
-    assert_eq!(saved().model.as_deref(), Some("claude-opus-5-5-high"));
-    assert_eq!(
-        session_model().await.as_deref(),
-        Some("claude-opus-5-5-high")
-    );
+    assert_eq!(row(f.thread).await, some("claude-opus-5-5-high", "high"));
+    assert_eq!(global(), (None, None));
+    assert_eq!(row(thread_b).await, (None, None));
 
-    // From the project room only the global default changes.
-    send(3, f.project, "!model gemini-4-neon-high").await;
-    assert_eq!(saved().model.as_deref(), Some("gemini-4-neon-high"));
+    // Project room: only the global default changes; Thread A keeps its override.
+    send(4, f.project, "!model gemini-4-neon-high").await;
     assert_eq!(
-        session_model().await.as_deref(),
-        Some("claude-opus-5-5-high")
+        reply(),
+        "전역 기본 AGY 모델을 gemini-4-neon-high(으)로 변경했습니다. 다음 실행부터 적용됩니다."
     );
-
-    // xhigh retiers the global neon model; Opus has no xhigh tier and stays.
-    send(4, f.thread, "!thinking XHigh").await;
+    send(5, f.project, "!thinking xhigh").await;
     let set = reply();
     assert!(
-        set.starts_with("AGY 추론 수준을 xhigh(으)로 변경했습니다.")
-            && set.contains("적용 모델: claude-opus-5-5-high"),
+        set.starts_with("전역 기본 AGY 추론 수준을 xhigh(으)로 변경했습니다."),
         "{set}"
     );
-    let live = f.service.config().unwrap();
-    assert_eq!(
-        (live.model.as_deref(), live.thought_level.as_deref()),
-        (Some("gemini-4-neon-xhigh"), Some("xhigh"))
+    assert_eq!(global(), some("gemini-4-neon-xhigh", "xhigh"));
+    assert_eq!(row(f.thread).await, some("claude-opus-5-5-high", "high"));
+    assert_eq!(row(thread_b).await, (None, None));
+
+    // `!model default` in Thread A clears its override back to inheriting the global default.
+    send(6, f.thread, "!model default").await;
+    let set = reply();
+    assert!(
+        set.starts_with("이 스레드의 AGY 모델을 전역 설정(으)로 변경했습니다 (전역 설정 유지)."),
+        "{set}"
     );
-    let file = saved();
-    assert_eq!(
-        (file.model.as_deref(), file.thought_level.as_deref()),
-        (Some("gemini-4-neon-xhigh"), Some("xhigh"))
+    assert_eq!(row(f.thread).await, (None, None));
+
+    // Inheriting the global `-xhigh`, `!thinking high` retiers Thread A only.
+    send(7, f.thread, "!thinking high").await;
+    let set = reply();
+    assert!(
+        set.starts_with("이 스레드의 AGY 추론 수준을 high(으)로 변경했습니다 (전역 설정 유지).")
+            && set.contains("적용 모델: gemini-4-neon-high"),
+        "{set}"
     );
-    send(5, f.thread, "!effort").await;
-    assert!(reply().starts_with("AGY 추론 수준: xhigh"));
-    send(6, f.thread, "!thought ultra").await;
+    assert_eq!(row(f.thread).await, some("gemini-4-neon-high", "high"));
+    assert_eq!(global(), some("gemini-4-neon-xhigh", "xhigh"));
+    assert_eq!(row(thread_b).await, (None, None));
+
+    // A base family combines with this thread's effort (`high`), not the global `xhigh`.
+    send(8, f.thread, "!model gemini-4-neon").await;
+    assert_eq!(row(f.thread).await, some("gemini-4-neon-high", "high"));
+    send(9, f.thread, "!thinking").await;
+    let view = reply();
+    assert!(
+        view.starts_with("AGY 추론 수준")
+            && view.contains("- 이 스레드: gemini-4-neon-high · 추론 high")
+            && view.contains("- 전역 기본: gemini-4-neon-xhigh · 추론 xhigh"),
+        "{view}"
+    );
+    send(10, f.thread, "!thought ultra").await;
     assert!(reply().starts_with("사용법: !thinking"));
-    send(7, f.thread, "!model my-custom.model").await;
+    send(11, f.thread, "!model my-custom.model").await;
     assert!(reply().contains("⚠️ 조회된 모델 목록에 없는 ID입니다."));
-    send(8, f.thread, "!model gemini-4-neon xhigh").await;
+    assert_eq!(row(f.thread).await, some("my-custom.model", "high"));
+    send(12, f.thread, "!model gemini-4-neon xhigh").await;
     assert_eq!(
         reply(),
-        "AGY 모델을 gemini-4-neon-xhigh(으)로, 추론 수준을 xhigh(으)로 변경했습니다. 다음 실행부터 적용됩니다."
+        "이 스레드의 AGY 모델을 gemini-4-neon-xhigh(으)로, 추론 수준을 xhigh(으)로 변경했습니다 (전역 설정 유지). 다음 실행부터 적용됩니다."
     );
-    assert_eq!(
-        session_model().await.as_deref(),
-        Some("gemini-4-neon-xhigh")
-    );
-    assert_eq!(
-        (saved().model.as_deref(), saved().thought_level.as_deref()),
-        (Some("gemini-4-neon-xhigh"), Some("xhigh"))
-    );
-    send(9, f.thread, "!model gemini-4-neon-low").await;
-    assert_eq!(session_model().await.as_deref(), Some("gemini-4-neon-low"));
-    assert_eq!(
-        (saved().model.as_deref(), saved().thought_level.as_deref()),
-        (Some("gemini-4-neon-low"), Some("low"))
-    );
-    send(10, f.thread, "!model default default").await;
-    assert!(
-        reply().starts_with("AGY 모델을 AGY CLI 기본(으)로, 추론 수준을 기본(으)로 변경했습니다.")
-    );
-    assert_eq!(
-        (session_model().await, saved().model, saved().thought_level),
-        (None, None, None)
-    );
-    // L3: `max` and `none` are accepted consistently, while an invalid config fails
-    // validation before mutating in-memory state.
-    send(12, f.thread, "!thinking max").await;
-    assert!(reply().starts_with("AGY 추론 수준을 max(으)로 변경했습니다."));
-    assert_eq!(
-        f.service.config().unwrap().thought_level.as_deref(),
-        Some("max")
-    );
-    assert_eq!(saved().thought_level.as_deref(), Some("max"));
+    assert_eq!(row(f.thread).await, some("gemini-4-neon-xhigh", "xhigh"));
+    send(13, f.thread, "!model default default").await;
+    assert_eq!(row(f.thread).await, (None, None));
+    assert_eq!(global(), some("gemini-4-neon-xhigh", "xhigh"));
+
+    // L3: `max` is accepted, while an invalid config fails validation before
+    // mutating in-memory state.
+    send(14, f.project, "!thinking max").await;
+    assert!(reply().starts_with("전역 기본 AGY 추론 수준을 max(으)로 변경했습니다."));
+    assert_eq!(global().1.as_deref(), Some("max"));
     let invalid = f
         .service
         .update_config(|c| c.thought_level = Some("unsupported-tier".into()))
@@ -312,6 +350,31 @@ async fn model_and_thinking_commands_update_live_config_session_and_settings_fil
         f.service.config().unwrap().thought_level.as_deref(),
         Some("max"),
         "failed validation must not mutate live in-memory config"
+    );
+    // Trust-boundary check: store rejects invalid session thought_level too, and
+    // a legacy tiered thread (`model=Some(…-xhigh)`, `thought_level=None`) displays
+    // its model-embedded tier rather than claiming global inheritance.
+    assert!(
+        f.service
+            .store
+            .set_session_settings(
+                f.thread,
+                Some("gemini-4-neon-xhigh".into()),
+                Some("unsupported-tier".into()),
+            )
+            .await
+            .is_err()
+    );
+    f.service
+        .store
+        .set_session_settings(f.thread, Some("gemini-4-neon-xhigh".into()), None)
+        .await
+        .unwrap();
+    send(15, f.thread, "!thinking").await;
+    let legacy_view = reply();
+    assert!(
+        legacy_view.contains("- 이 스레드: gemini-4-neon-xhigh · 추론 xhigh (모델 기본)"),
+        "{legacy_view}"
     );
 }
 

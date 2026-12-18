@@ -715,6 +715,110 @@ while ($true) {
         processes.cleanup_all().await.unwrap();
     }
 
+    /// Mirrors live `agy acp`: `session/new` reports the CLI defaults
+    /// (`gemini-4-neon-high` + `high`) and `session/resume` accepts any id.
+    const TIERED_STUB: &str = r#"
+$log = Join-Path $PSScriptRoot 'acp.log'
+function Log($text) {
+  $f = [System.IO.File]::Open($log, 'Append', 'Write', 'ReadWrite')
+  $b = [System.Text.Encoding]::UTF8.GetBytes($text + "`n")
+  $f.Write($b, 0, $b.Length)
+  $f.Close()
+}
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ($null -eq $line) { break }
+  Log $line
+  $m = $line | ConvertFrom-Json
+  $head = '{"jsonrpc":"2.0","id":' + $m.id + ','
+  $sid = $m.params.sessionId
+  switch ($m.method) {
+    'initialize' { [Console]::Out.WriteLine($head + '"result":{"protocolVersion":1}}') }
+    'session/new' {
+      [Console]::Out.WriteLine($head + '"result":{"sessionId":"tier-1","models":{"availableModels":[{"modelId":"gemini-4-neon-high"},{"modelId":"gemini-4-neon-xhigh"}],"currentModelId":"gemini-4-neon-high"},"configOptions":[{"id":"thought_level","currentValue":"high","options":[{"value":"low"},{"value":"high"},{"value":"xhigh"}]}]}}')
+    }
+    'session/resume' { [Console]::Out.WriteLine($head + '"result":{}}') }
+    'session/set_model' { [Console]::Out.WriteLine($head + '"result":{}}') }
+    'session/set_config_option' { [Console]::Out.WriteLine($head + '"result":{}}') }
+    'session/prompt' {
+      [Console]::Out.WriteLine('{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"' + $sid + '","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}')
+      [Console]::Out.WriteLine($head + '"result":{"stopReason":"end_turn"}}')
+    }
+  }
+}
+"#;
+
+    async fn run_tiered(
+        config: &AgyConfig,
+        conversation: Option<&str>,
+        cwd: &Path,
+        processes: &Processes,
+    ) {
+        let (_sender, stop) = watch::channel(false);
+        let ok = |_| std::future::ready(Ok(()));
+        execute(
+            config,
+            "turn",
+            conversation,
+            cwd,
+            stop,
+            processes,
+            ok,
+            |_| {},
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn resumed_tiered_model_without_effort_never_resets_thought_level() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("tiered-acp.ps1");
+        std::fs::write(&script, TIERED_STUB).unwrap();
+        let mut config = config(script, temp.path());
+        let processes = Processes::default();
+        // Turn 1 learns the live CLI default effort (`high`) from `session/new`.
+        run_tiered(&config, None, temp.path(), &processes).await;
+        // Dec 14 regression: a resumed thread pinned to `-xhigh` without an explicit
+        // effort was reset to the CLI default `high`, which downgrades it to `-high`.
+        config.model = Some("gemini-4-neon-xhigh".into());
+        run_tiered(&config, Some("old-conv"), temp.path(), &processes).await;
+        let text = log(temp.path());
+        assert!(text.contains(r#""method":"session/resume""#), "{text}");
+        assert!(
+            text.contains(r#""modelId":"gemini-4-neon-xhigh""#),
+            "{text}"
+        );
+        assert!(!text.contains("session/set_config_option"), "{text}");
+        processes.cleanup_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resetting_effort_on_a_tiered_model_restores_its_embedded_tier() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("tiered-acp.ps1");
+        std::fs::write(&script, TIERED_STUB).unwrap();
+        let mut config = config(script, temp.path());
+        config.model = Some("gemini-4-neon-xhigh".into());
+        config.thought_level = Some("low".into());
+        let processes = Processes::default();
+        run_tiered(&config, None, temp.path(), &processes).await;
+        config.thought_level = None;
+        run_tiered(&config, Some("tier-1"), temp.path(), &processes).await;
+        let text = log(temp.path());
+        let levels: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("session/set_config_option"))
+            .collect();
+        assert_eq!(levels.len(), 2, "{text}");
+        assert!(levels[0].contains(r#""value":"low""#), "{text}");
+        assert!(
+            levels[1].contains(r#""value":"xhigh""#),
+            "the model's own tier, not the CLI default: {text}"
+        );
+        processes.cleanup_all().await.unwrap();
+    }
+
     #[tokio::test]
     async fn acp_session_new_populates_catalog_and_resets_default_without_hardcoding() {
         let temp = tempfile::tempdir().unwrap();

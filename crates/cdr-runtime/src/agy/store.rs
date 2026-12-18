@@ -18,6 +18,8 @@ pub struct Session {
     pub blocked: bool,
     /// `!model` override for this conversation; `None` follows the global model.
     pub model: Option<String>,
+    /// `!thinking` override for this conversation; `None` follows the model tier or global level.
+    pub thought_level: Option<String>,
     pub archived: bool,
 }
 
@@ -48,6 +50,11 @@ impl Store {
                 "sessions",
                 "archived",
                 "ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "sessions",
+                "thought_level",
+                "ALTER TABLE sessions ADD COLUMN thought_level TEXT",
             ),
         ] {
             let present: bool = connection.query_row(
@@ -163,7 +170,7 @@ impl Store {
         Ok(self
             .db()?
             .query_row(
-                "SELECT project,cwd,conversation,blocked,model,archived FROM sessions WHERE channel=?",
+                "SELECT project,cwd,conversation,blocked,model,archived,thought_level FROM sessions WHERE channel=?",
                 [channel.to_string()],
                 |row| {
                     Ok(Session {
@@ -173,6 +180,7 @@ impl Store {
                         conversation: row.get(2)?,
                         blocked: row.get(3)?,
                         model: row.get(4)?,
+                        thought_level: row.get(6)?,
                         archived: row.get(5)?,
                     })
                 },
@@ -183,7 +191,7 @@ impl Store {
     pub fn sessions(&self) -> Result<Vec<Session>> {
         let db = self.db()?;
         let mut statement = db.prepare(
-            "SELECT channel,project,cwd,conversation,blocked,model,archived FROM sessions",
+            "SELECT channel,project,cwd,conversation,blocked,model,archived,thought_level FROM sessions",
         )?;
         let rows = statement.query_map([], |row| {
             Ok((
@@ -194,10 +202,11 @@ impl Store {
                 row.get::<_, bool>(4)?,
                 row.get::<_, Option<String>>(5)?,
                 row.get::<_, bool>(6)?,
+                row.get::<_, Option<String>>(7)?,
             ))
         })?;
         rows.map(|row| {
-            let (id, project, cwd, conversation, blocked, model, archived) = row?;
+            let (id, project, cwd, conversation, blocked, model, archived, thought_level) = row?;
             Ok(Session {
                 channel: parse_id(&id)?,
                 project,
@@ -205,16 +214,30 @@ impl Store {
                 conversation,
                 blocked,
                 model,
+                thought_level,
                 archived,
             })
         })
         .collect()
     }
 
-    pub fn set_session_model(&self, channel: u64, model: Option<&str>) -> Result<()> {
+    /// One `UPDATE` so a thread's model and effort never diverge.
+    pub fn set_session_settings(
+        &self,
+        channel: u64,
+        model: Option<&str>,
+        thought_level: Option<&str>,
+    ) -> Result<()> {
+        if let Some(level) = thought_level
+            && !super::config::is_valid_thought_level(level)
+        {
+            return Err(AgyError::Invalid(
+                "AGY thought_level must be none, low, medium, high, xhigh or max".into(),
+            ));
+        }
         self.db()?.execute(
-            "UPDATE sessions SET model=? WHERE channel=?",
-            params![model, channel.to_string()],
+            "UPDATE sessions SET model=?, thought_level=? WHERE channel=?",
+            params![model, thought_level, channel.to_string()],
         )?;
         Ok(())
     }

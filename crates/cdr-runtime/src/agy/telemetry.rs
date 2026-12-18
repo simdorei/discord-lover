@@ -1,6 +1,9 @@
 //! Bounded inspection of local AGY CLI transcripts (`transcript.jsonl`) for
 //! `/usage` (`!usage`) and `/context` (`!context`).
-use super::{AgyError, Result, store::Session};
+use super::{
+    AgyError, Result, config::AgyConfig, ingress::settings::resolve_effective_settings,
+    store::Session,
+};
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use serde_json::Value;
 use std::{
@@ -135,14 +138,13 @@ pub(super) fn read_session_context(
 pub(super) fn format_context(
     root: Option<&Path>,
     sessions: &[Session],
-    global_model: Option<&str>,
-    thought_level: Option<&str>,
+    config: &AgyConfig,
     now: DateTime<Utc>,
 ) -> String {
     let mut lines = vec![format!(
         "AGY context · 마지막 기록 조회 (전역 모델: {} · 추론: {})",
-        global_model.unwrap_or("AGY CLI 기본"),
-        thought_level.unwrap_or("기본")
+        config.model.as_deref().unwrap_or("AGY CLI 기본"),
+        config.thought_level.as_deref().unwrap_or("기본")
     )];
     if sessions.is_empty() {
         lines.push("등록된 AGY 대화가 없습니다.".into());
@@ -150,14 +152,13 @@ pub(super) fn format_context(
     }
     for session in sessions {
         let conv = session.conversation.as_deref().unwrap_or("시작 전");
-        let configured = session
-            .model
-            .as_deref()
-            .or(global_model)
-            .unwrap_or("AGY CLI 기본");
+        let (model, level) = resolve_effective_settings(session, config);
         lines.push(format!(
-            "\n<#{} > | project={} | conversation={conv} | 설정 model={configured}",
-            session.channel, session.project
+            "\n<#{} > | project={} | conversation={conv} | 설정 model={} · 추론={}",
+            session.channel,
+            session.project,
+            model.as_deref().unwrap_or("AGY CLI 기본"),
+            level.as_deref().unwrap_or("기본")
         ));
         let Some(conversation) = session.conversation.as_deref() else {
             lines.push("아직 실행된 턴이 없습니다.".into());
@@ -457,15 +458,22 @@ mod tests {
             conversation: Some(conv.into()),
             blocked: false,
             model: Some("gemini-4-neon-xhigh".into()),
+            thought_level: None,
             archived: false,
         }];
+        let config = AgyConfig {
+            executable: PathBuf::new(),
+            projects: Vec::new(),
+            category_id: None,
+            model: Some("claude-opus-5-5-high".into()),
+            thought_level: Some("low".into()),
+            auto_approve: false,
+        };
         let now = "2026-11-28T04:06:00Z".parse::<DateTime<Utc>>().unwrap();
-        let ctx = format_context(
-            Some(temp.path()),
-            &sessions,
-            Some("gemini-4-neon-xhigh"),
-            Some("xhigh"),
-            now,
+        let ctx = format_context(Some(temp.path()), &sessions, &config, now);
+        assert!(
+            ctx.contains("설정 model=gemini-4-neon-xhigh · 추론=xhigh"),
+            "{ctx}"
         );
         assert!(
             ctx.contains("turns: 2 · 관측 model: claude-opus-5-5-high"),

@@ -16,6 +16,13 @@ pub fn is_valid_thought_level(level: &str) -> bool {
     THOUGHT_LEVELS.contains(&level)
 }
 
+/// The effort a tiered model ID carries itself, e.g. `xhigh` for `gemini-4-neon-xhigh`.
+#[must_use]
+pub fn embedded_tier(model: &str) -> Option<&str> {
+    let (base, tier) = model.rsplit_once('-')?;
+    (!base.is_empty() && is_valid_thought_level(tier)).then_some(tier)
+}
+
 /// Optional local CLI configuration. No bot token or Google credentials live here.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
