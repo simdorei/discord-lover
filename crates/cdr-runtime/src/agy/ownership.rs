@@ -1,6 +1,6 @@
 //! Custody survives Off, missing CLI/configuration, and lifecycle failures.
 use super::{AgyError, Result};
-use crate::mirror_sync::{MirrorChannel, MirrorTransport};
+use crate::mirror_transport::{MirrorChannel, MirrorTransport};
 use cdr_discord::gateway::topology::{GatewayTopology, TopologySnapshot};
 use std::{
     collections::{HashMap, HashSet},

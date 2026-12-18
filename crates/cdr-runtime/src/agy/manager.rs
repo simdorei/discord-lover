@@ -35,7 +35,7 @@ pub(crate) struct Resources {
     pub runtime_uuid: String,
     pub topology: GatewayTopology,
     #[cfg(test)]
-    pub remote: Option<Arc<dyn crate::mirror_sync::MirrorTransport>>,
+    pub remote: Option<Arc<dyn crate::mirror_transport::MirrorTransport>>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

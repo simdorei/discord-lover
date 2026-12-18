@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     config::RuntimeConfig,
-    mirror_sync::{DiscordMirrorTransport, MirrorTransport},
+    mirror_transport::{DiscordMirrorTransport, MirrorTransport},
 };
 use cdr_discord::gateway::ingress::{
     InteractionIngress, MessageGapNotice, MessageGapReceiver, MessageIngress,

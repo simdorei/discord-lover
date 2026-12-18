@@ -217,8 +217,8 @@ pub(super) async fn prepare(
                 return Err(AgyError::Stopped);
             }
             provisioning.store(true, std::sync::atomic::Ordering::Release);
-            let remote: Arc<dyn crate::mirror_sync::MirrorTransport> = Arc::new(
-                crate::mirror_sync::DiscordMirrorTransport::new(Arc::clone(&resources.http)),
+            let remote: Arc<dyn crate::mirror_transport::MirrorTransport> = Arc::new(
+                crate::mirror_transport::DiscordMirrorTransport::new(Arc::clone(&resources.http)),
             );
             #[cfg(test)]
             let remote = resources.remote.unwrap_or(remote);

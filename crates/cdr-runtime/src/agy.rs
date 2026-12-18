@@ -2,7 +2,7 @@
 //! conversation IDs never enter the Codex mirror or app-server stores.
 use crate::{
     config::RuntimeConfig,
-    mirror_sync::MirrorTransport,
+    mirror_transport::MirrorTransport,
     restart_readiness::drain::{AdmissionGate, AdmissionPermit},
 };
 use std::{
@@ -71,7 +71,7 @@ pub enum AgyError {
     #[error(transparent)]
     Sql(#[from] rusqlite::Error),
     #[error(transparent)]
-    Mirror(#[from] crate::mirror_sync::MirrorSyncError),
+    Mirror(#[from] crate::mirror_transport::MirrorSyncError),
     #[error(transparent)]
     Store(#[from] cdr_store::StoreError),
     #[error(transparent)]

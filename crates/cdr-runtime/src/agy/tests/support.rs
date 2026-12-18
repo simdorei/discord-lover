@@ -1,5 +1,7 @@
 use super::super::*;
-use crate::mirror_sync::{MirrorChannel, MirrorFuture, MirrorInventoryThread, MirrorSyncError};
+use crate::mirror_transport::{
+    MirrorChannel, MirrorFuture, MirrorInventoryThread, MirrorSyncError,
+};
 use std::{
     collections::BTreeMap,
     sync::atomic::{AtomicUsize, Ordering},

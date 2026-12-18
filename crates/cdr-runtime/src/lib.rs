@@ -41,6 +41,7 @@ mod manual_reserve_tests;
 pub mod message_plan;
 pub mod message_worker;
 pub mod mirror_sync;
+pub(crate) mod mirror_transport;
 mod new_reply_worker;
 pub mod operation_marker;
 pub mod prefix_plan;

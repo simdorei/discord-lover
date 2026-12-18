@@ -1,5 +1,5 @@
 use super::*;
-use crate::mirror_sync::MirrorChannel;
+use crate::mirror_transport::MirrorChannel;
 use twilight_model::channel::ChannelType;
 pub(in crate::agy) mod support;
 use support::{fixture, message};

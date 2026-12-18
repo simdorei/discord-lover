@@ -4,7 +4,7 @@ use super::{
     database::Database,
     ownership::{AgyOwnership, Owner},
 };
-use crate::mirror_sync::{MirrorChannel, MirrorTransport};
+use crate::mirror_transport::{MirrorChannel, MirrorTransport};
 use std::{
     collections::HashMap,
     path::Path,

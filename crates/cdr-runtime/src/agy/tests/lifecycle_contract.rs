@@ -117,7 +117,7 @@ async fn custody_read_failure_preserves_verified_codex_execution_but_never_clean
     let fixture = fixture().await;
     let owner = &fixture.service.ownership;
     owner
-        .observe_remote(&crate::mirror_sync::MirrorChannel {
+        .observe_remote(&crate::mirror_transport::MirrorChannel {
             id: 501,
             guild_id: Some(1),
             parent_id: None,
@@ -180,7 +180,7 @@ async fn custody_positive_ids_conflicts_moves_and_reconnect_loss_are_protected()
     let topology = cdr_discord::gateway::topology::GatewayTopology::default();
     owner.attach_topology(topology.clone()).unwrap();
     owner
-        .observe_remote(&crate::mirror_sync::MirrorChannel {
+        .observe_remote(&crate::mirror_transport::MirrorChannel {
             id: 500,
             guild_id: Some(1),
             parent_id: None,
@@ -208,7 +208,7 @@ async fn newly_linked_codex_thread_classifies_without_stale_snapshot() {
     let owner = &fixture.service.ownership;
     owner.remember_codex(910).unwrap();
     owner
-        .observe_remote(&crate::mirror_sync::MirrorChannel {
+        .observe_remote(&crate::mirror_transport::MirrorChannel {
             id: 910,
             guild_id: Some(1),
             parent_id: Some(90),
