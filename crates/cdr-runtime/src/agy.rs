@@ -14,6 +14,7 @@ use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 use twilight_http::Client;
 
+mod acp;
 mod blocking;
 pub mod config;
 mod configuration;
@@ -26,6 +27,7 @@ pub mod lifecycle;
 pub mod manager;
 pub(crate) mod models;
 pub mod ownership;
+mod process;
 mod processes;
 pub(crate) mod progress;
 mod rooms;

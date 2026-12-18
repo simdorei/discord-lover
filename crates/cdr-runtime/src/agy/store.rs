@@ -23,6 +23,27 @@ pub struct Session {
     pub archived: bool,
 }
 
+/// `(model, thought_level)` a thread actually runs with. A tiered thread model
+/// (`…-xhigh`) carries its own effort, so a different global level never overrides it.
+pub(in crate::agy) fn resolve_effective_settings(
+    session: &Session,
+    config: &super::config::AgyConfig,
+) -> (Option<String>, Option<String>) {
+    let model = session.model.clone().or_else(|| config.model.clone());
+    let level = session
+        .thought_level
+        .clone()
+        .or_else(|| {
+            session
+                .model
+                .as_deref()
+                .and_then(super::config::embedded_tier)
+                .map(str::to_owned)
+        })
+        .or_else(|| config.thought_level.clone());
+    (model, level)
+}
+
 impl Store {
     pub fn open(path: &Path, guild: u64) -> Result<Self> {
         let connection = Connection::open(path)?;
@@ -374,4 +395,58 @@ fn parse_id(value: &str) -> Result<u64> {
         .ok()
         .filter(|id| *id != 0)
         .ok_or_else(|| AgyError::Invalid("invalid AGY Discord id in store".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agy::config::AgyConfig;
+
+    #[test]
+    fn legacy_tiered_thread_keeps_its_tier_over_a_different_global_level() {
+        let session = Session {
+            channel: 1,
+            project: "test".into(),
+            cwd: "C:/w".into(),
+            conversation: None,
+            blocked: false,
+            model: Some("gemini-4-neon-xhigh".into()),
+            thought_level: None,
+            archived: false,
+        };
+        let mut config = AgyConfig {
+            executable: "agy.exe".into(),
+            projects: Vec::new(),
+            category_id: None,
+            model: Some("claude-opus-5-5-high".into()),
+            thought_level: Some("low".into()),
+            auto_approve: false,
+        };
+        let some = |m: &str, l: &str| (Some(m.to_owned()), Some(l.to_owned()));
+        assert_eq!(
+            resolve_effective_settings(&session, &config),
+            some("gemini-4-neon-xhigh", "xhigh")
+        );
+        let explicit = Session {
+            thought_level: Some("medium".into()),
+            ..session.clone()
+        };
+        assert_eq!(
+            resolve_effective_settings(&explicit, &config),
+            some("gemini-4-neon-xhigh", "medium")
+        );
+        let inheriting = Session {
+            model: None,
+            ..session
+        };
+        assert_eq!(
+            resolve_effective_settings(&inheriting, &config),
+            some("claude-opus-5-5-high", "low")
+        );
+        config.thought_level = None;
+        assert_eq!(
+            resolve_effective_settings(&inheriting, &config),
+            (Some("claude-opus-5-5-high".to_owned()), None)
+        );
+    }
 }

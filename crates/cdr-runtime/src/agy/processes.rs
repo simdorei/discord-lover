@@ -1,10 +1,8 @@
 //! Retain native process ownership until the complete owned tree is confirmed gone.
 use super::{
     AgyError, Result,
-    runner::{
-        Acp,
-        process::{Child, Reader, Writer},
-    },
+    acp::Acp,
+    process::{self, Child, Reader, Writer},
 };
 use std::time::Duration;
 use std::{
@@ -39,7 +37,7 @@ impl Processes {
         if processes.contains_key(id) {
             return Err(AgyError::Invalid("AGY process already exists".into()));
         }
-        let (child, stdin, out, err) = super::runner::process::launch_piped(exe, args, cwd)?;
+        let (child, stdin, out, err) = process::launch_piped(exe, args, cwd)?;
         processes.insert(id.into(), child);
         Ok((stdin, out, err))
     }

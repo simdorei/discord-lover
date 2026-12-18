@@ -577,7 +577,7 @@ impl AgyRuntime {
             } else {
                 "대기 중"
             };
-            let (model, level) = settings::resolve_effective_settings(&session, &config);
+            let (model, level) = super::store::resolve_effective_settings(&session, &config);
             let model = super::progress::label(model.as_deref(), level.as_deref());
             let conv = session.conversation.as_deref().unwrap_or("시작 전");
             let _ = write!(

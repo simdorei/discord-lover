@@ -1,8 +1,9 @@
 //! Bounded inspection of local AGY CLI transcripts (`transcript.jsonl`) for
 //! `/usage` (`!usage`) and `/context` (`!context`).
 use super::{
-    AgyError, Result, config::AgyConfig, ingress::settings::resolve_effective_settings,
-    store::Session,
+    AgyError, Result,
+    config::AgyConfig,
+    store::{Session, resolve_effective_settings},
 };
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use serde_json::Value;

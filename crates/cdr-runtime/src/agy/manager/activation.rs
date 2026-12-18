@@ -52,7 +52,7 @@ impl Probe for AcpProbe {
                 .projects
                 .first()
                 .map_or_else(|| std::path::Path::new("."), |p| p.cwd.as_path());
-            let (mut child, stdin, stdout, mut stderr) = crate::agy::runner::process::launch_piped(
+            let (mut child, stdin, stdout, mut stderr) = crate::agy::process::launch_piped(
                 &config.executable,
                 &["acp".into(), "--stdio".into()],
                 cwd,
@@ -89,14 +89,11 @@ impl Probe for AcpProbe {
     reason = "two-step initialize + session/list handshake keeps pre/post-init fault boundary explicit"
 )]
 async fn acp_handshake(
-    mut stdin: crate::agy::runner::process::Writer,
-    stdout: crate::agy::runner::process::Reader,
+    mut stdin: crate::agy::process::Writer,
+    stdout: crate::agy::process::Reader,
 ) -> Result<Evidence> {
     use tokio::io::AsyncWriteExt;
-    async fn send(
-        stdin: &mut crate::agy::runner::process::Writer,
-        line: &str,
-    ) -> std::io::Result<()> {
+    async fn send(stdin: &mut crate::agy::process::Writer, line: &str) -> std::io::Result<()> {
         stdin.write_all(line.as_bytes()).await?;
         stdin.flush().await
     }
@@ -120,7 +117,7 @@ async fn acp_handshake(
     loop {
         let line = match tokio::time::timeout_at(
             deadline,
-            crate::agy::runner::bounded_line(&mut stdout, &mut buffer),
+            crate::agy::process::bounded_line(&mut stdout, &mut buffer),
         )
         .await
         {

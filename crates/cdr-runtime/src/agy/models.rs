@@ -1,5 +1,5 @@
 //! Dynamic AGY model catalog populated from `agy models` and ACP session responses.
-use super::{config, runner::process};
+use super::{config, process};
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},

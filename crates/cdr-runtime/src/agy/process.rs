@@ -1,9 +1,33 @@
-use crate::agy::Result;
+use crate::agy::{AgyError, Result};
 use std::{path::Path, pin::Pin};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite};
+
+pub(in crate::agy) const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
 pub(in crate::agy) type Reader = Pin<Box<dyn AsyncRead + Send>>;
 pub(in crate::agy) type Writer = Pin<Box<dyn AsyncWrite + Send>>;
+
+pub(in crate::agy) async fn bounded_line(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    bytes: &mut Vec<u8>,
+) -> Result<Option<String>> {
+    let remaining = MAX_OUTPUT_BYTES
+        .saturating_add(1)
+        .saturating_sub(bytes.len());
+    let read = reader
+        .take(remaining as u64)
+        .read_until(b'\n', bytes)
+        .await?;
+    if bytes.len() > MAX_OUTPUT_BYTES {
+        return Err(AgyError::Protocol("AGY event exceeds output limit".into()));
+    }
+    if read == 0 && bytes.is_empty() {
+        return Ok(None);
+    }
+    let line = String::from_utf8(std::mem::take(bytes))
+        .map_err(|_| AgyError::Protocol("AGY output is not UTF-8".into()))?;
+    Ok(Some(line))
+}
 
 #[cfg(windows)]
 pub(in crate::agy) struct Child(cdr_windows_native::CapturedWindowProcess);
