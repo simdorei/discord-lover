@@ -183,6 +183,8 @@ cargo build --release --locked -p cdr-runtime
 powershell -NoProfile -ExecutionPolicy Bypass -File .\codex-discord-rust-status.ps1
 ```
 
+24시간 무인 Windows 호스트 설정(정전 복구 BIOS, 자동 로그인, Windows 업데이트·자동 재부팅 차단, 절전·빠른 시작·디스크·USB 절전 해제)은 [무인 호스트 운영 가이드](docs/windows-unattended-host.md)와 `scripts/Configure-UnattendedHost.ps1` (`-Audit` / `-Apply` / `-Restore`)을 참고하세요.
+
 이 저장소 공개 작업은 기존 설치의 업데이트나 재시작을 수행하지 않습니다.
 배포·복구 스크립트는 실제 실행 중인 봇에 영향을 줄 수 있으므로
 내용과 대상 폴더를 확인한 뒤 사용하세요.

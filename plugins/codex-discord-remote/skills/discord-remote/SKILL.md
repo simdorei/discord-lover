@@ -37,6 +37,16 @@ Use this skill for this repository and its local Windows bot runtime.
 - `plugins/codex-discord-remote/scripts/status.ps1`: show git state, bot PID/process status, recent bot log tail, and bridge thread list.
 - `plugins/codex-discord-remote/scripts/restart.ps1`: request a verified Rust restart through the Rust restart entry and watchdog.
 - `plugins/codex-discord-remote/scripts/qa-smoke.ps1`: run deploy-oriented smoke checks.
+- `scripts/Configure-UnattendedHost.ps1`: audit (`-Audit`, default read-only), apply (`-Apply`, admin required), or restore (`-Restore`, admin required) 24/7 Windows host settings (Windows Update auto-reboot block, no sleep/hibernate/monitor/disk/USB suspend, disable Fast Startup, enable BSOD auto-reboot).
+
+## Unattended Windows Host Setup
+
+When setting up or auditing a 24/7 unattended Windows PC for this runtime, follow [docs/windows-unattended-host.md](../../../../docs/windows-unattended-host.md):
+
+1. Run read-only audit first:
+   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/Configure-UnattendedHost.ps1 -Audit`
+2. Only run `-Apply` with explicit user approval in an elevated PowerShell prompt.
+3. Never try to mutate consumer BIOS settings from Windows or alter user passwords automatically; guide the user to `shutdown /r /fw /t 0` for `Restore AC Power Loss = Power On` and to blank-password local account (with RustDesk/Tailscale) or Sysinternals `Autologon64` (if RDP/SMB is needed).
 
 ## Sending Files To Discord
 
