@@ -54,6 +54,10 @@ crates/cdr-remote-agent/%SystemDrive%/
 .blocker-pending/
 .codex-discord-attachments/
 .codex_discord_*
+codex-agy.json
+codex-agy.json.cdr-agy-writer.lock
+.cdr-codex-npm-cache/
+.cdr-maintenance/
 maintenance_backups/force-restart/
 .venv/
 .python-portable*/
