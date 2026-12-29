@@ -63,6 +63,7 @@ async fn fixture(temp: &tempfile::TempDir) -> CompletionWorker {
             &scope,
             event.sequence,
             event.notification.as_ref().unwrap(),
+            || false,
         )
         .unwrap();
     }

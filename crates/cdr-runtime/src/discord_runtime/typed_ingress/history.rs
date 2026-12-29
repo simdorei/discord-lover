@@ -12,6 +12,7 @@ use crate::history_poll::HistoryPollState;
 
 mod cycle;
 mod gap;
+mod summary;
 
 pub(super) async fn run(
     mut identity_receiver: GatewayIdentityReceiver,
@@ -31,10 +32,12 @@ pub(super) async fn run(
         timer
     });
     let mut state = HistoryPollState::default();
+    let mut idle = summary::IdlePolls::default();
     let mut gap_due = true;
     let mut poll_due = poll.is_some();
 
     loop {
+        idle.flush_due(Instant::now());
         if *shutdown.borrow() {
             return Ok(());
         }
@@ -49,7 +52,7 @@ pub(super) async fn run(
             continue;
         }
         if poll_due {
-            let cycle = cycle::run_periodic(&mut state, identity, &gaps, &context);
+            let cycle = cycle::run_periodic(&mut state, identity, &gaps, &context, &mut idle);
             let Some(result) = guard(cycle, &mut conflict, &mut shutdown).await? else {
                 return Ok(());
             };
@@ -69,6 +72,7 @@ pub(super) async fn run(
             changed = conflict.changed() => {
                 handle_conflict_change(&changed, &conflict, &shutdown)?;
             }
+            () = idle.wait() => {}
             changed = gaps.changed() => {
                 match changed {
                     Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => gap_due = true,

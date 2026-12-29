@@ -1,6 +1,6 @@
 use super::{
-    COLUMNS, Connection, Gap, OptionalExtension, Path, Result, Scope, TransactionBehavior, active,
-    invalid, open_initialized, params,
+    COLUMNS, Connection, Gap, OptionalExtension, Path, Result, Scope, TransactionBehavior, invalid,
+    open_initialized, params,
 };
 
 /// Installed before observer intake. No new UUID retires an unsealed old stream.
@@ -71,15 +71,23 @@ pub fn discover(path: &Path, scope: &Scope, upper: i64) -> Result<()> {
         return Err(invalid("source sequence exhausted"));
     }
     let mut db = open_initialized(path)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if !active(&tx, scope)? {
-        return Err(invalid("observation scope is not active"));
+    if seen_seq(&db, scope)? >= upper {
+        return Ok(());
     }
-    let seen: i64 = tx.query_row(
-        "SELECT seen_seq FROM cdr_observation_streams WHERE owner_id=?1 AND generation=?2",
+    discover_new(&mut db, scope, upper)
+}
+
+pub(super) fn seen_seq(db: &Connection, scope: &Scope) -> Result<i64> {
+    db.query_row(
+        "SELECT seen_seq FROM cdr_observation_streams WHERE owner_id=?1 AND generation=?2 AND active=1",
         params![scope.owner_id, scope.generation],
         |r| r.get(0),
-    )?;
+    ).optional()?.ok_or_else(|| invalid("observation scope is not active"))
+}
+
+pub(super) fn discover_new(db: &mut Connection, scope: &Scope, upper: i64) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let seen = seen_seq(&tx, scope)?;
     // Two original-window consumers may commit in reverse capture order. An
     // older exact scope snapshot is included, not a backwards source stream.
     if upper <= seen {
@@ -147,45 +155,34 @@ pub fn mark_unknown(path: &Path, scope: &Scope, detail: &str) -> Result<()> {
 /// Persisted finite-cycle keyset: later G2 cannot keep postponing the next G1 pass.
 pub fn next(path: &Path, scope: &Scope) -> Result<Option<Gap>> {
     let mut db = open_initialized(path)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if !active(&tx, scope)? {
-        return Ok(None);
-    }
-    let (mut after,mut upper):(i64,i64)=tx.query_row(
-        "SELECT scan_after,cycle_upper FROM cdr_observation_streams WHERE owner_id=?1 AND generation=?2",
-        params![scope.owner_id,scope.generation],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    let mut found = None;
-    for _ in 0..2 {
-        found = tx
-            .query_row(
-                &format!(
-                    "SELECT {COLUMNS} FROM cdr_observation_gaps
-            WHERE owner_id=?1 AND generation=?2 AND state='Open' AND first_seq>0
-            AND gap_id>?3 AND gap_id<=?4 ORDER BY gap_id LIMIT 1"
-                ),
-                params![scope.owner_id, scope.generation, after, upper],
-                Gap::read,
-            )
-            .optional()?;
-        if found.is_some() {
-            break;
+    for mode in [
+        TransactionBehavior::Deferred,
+        TransactionBehavior::Immediate,
+    ] {
+        let tx = db.transaction_with_behavior(mode)?;
+        let Some(before) = super::retained::position(&tx, scope)? else {
+            return Ok(None);
+        };
+        let (mut found, cycle) = super::retained::select(&tx, scope, before, 1)?;
+        let reset = found.as_ref().is_some_and(|gap| gap.cursor == gap.last);
+        if before != cycle || reset {
+            if matches!(mode, TransactionBehavior::Deferred) {
+                continue; // Restart as a writer and select again under the lock.
+            }
+            super::retained::move_cycle(&tx, scope, before, cycle)?;
+            if let Some(gap) = &mut found
+                && reset
+            {
+                tx.execute("UPDATE cdr_observation_gaps SET scan_cursor=first_seq-1,revision=revision+1 WHERE gap_id=?",
+                    [gap.id])?;
+                gap.cursor = gap.first - 1;
+                gap.revision += 1;
+            }
         }
-        after = 0;
-        upper=tx.query_row("SELECT COALESCE(MAX(gap_id),0) FROM cdr_observation_gaps WHERE owner_id=?1 AND generation=?2",
-            params![scope.owner_id,scope.generation],|r|r.get(0))?;
+        tx.commit()?;
+        return Ok(found);
     }
-    tx.execute("UPDATE cdr_observation_streams SET scan_after=?3,cycle_upper=?4 WHERE owner_id=?1 AND generation=?2",
-        params![scope.owner_id,scope.generation,after,upper])?;
-    if let Some(gap) = &mut found
-        && gap.cursor == gap.last
-    {
-        tx.execute("UPDATE cdr_observation_gaps SET scan_cursor=first_seq-1,revision=revision+1 WHERE gap_id=?",
-            [gap.id])?;
-        gap.cursor = gap.first - 1;
-        gap.revision += 1;
-    }
-    tx.commit()?;
-    Ok(found)
+    unreachable!("writer always resolves the selection")
 }
 
 /// No target-local exception: any unidentified old/current hole keeps optional idle held.

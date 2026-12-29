@@ -41,6 +41,7 @@ pub struct QueueCoordinator<B: TurnBackend> {
     pub(super) recovery_state: Mutex<RecoveryState>,
     pub(super) admission: Option<AdmissionGate>,
     delivery_ready: tokio::sync::Notify,
+    stop_ready: tokio::sync::Notify,
     writer_retries: Mutex<retry_deadlines::WriterRetryDeadlines>,
 }
 
@@ -61,6 +62,7 @@ impl<B: TurnBackend> QueueCoordinator<B> {
             recovery_state: Mutex::new(RecoveryState::default()),
             admission: None,
             delivery_ready: tokio::sync::Notify::new(),
+            stop_ready: tokio::sync::Notify::new(),
             writer_retries: Mutex::default(),
         }
     }
@@ -78,6 +80,14 @@ impl<B: TurnBackend> QueueCoordinator<B> {
 
     pub(crate) fn notify_delivery_ready(&self) {
         self.delivery_ready.notify_one();
+    }
+
+    pub(crate) fn notify_stop_ready(&self) {
+        self.stop_ready.notify_one();
+    }
+
+    pub(crate) async fn wait_for_stop_ready(&self) {
+        self.stop_ready.notified().await;
     }
 
     pub(crate) async fn wait_for_delivery_ready(&self) {

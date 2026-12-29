@@ -41,6 +41,16 @@ impl ResidentAppServer {
     /// A gap only disqualifies optional release, never ordinary execution.
     pub fn mark_idle_observation_gap(&self) {
         self.target_gate.mark_gap();
+        self.record_unattributed_gap();
+    }
+
+    /// The reconciling worker already scheduled a retry. Do not wake it recursively.
+    pub fn mark_reconciliation_failure(&self) {
+        self.target_gate.hold_gap();
+        self.record_unattributed_gap();
+    }
+
+    fn record_unattributed_gap(&self) {
         if self
             .target_gate
             .journal()

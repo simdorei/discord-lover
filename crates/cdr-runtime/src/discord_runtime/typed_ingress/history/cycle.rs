@@ -25,6 +25,7 @@ pub(super) async fn run_periodic(
     identity: GatewayIdentity,
     gaps: &MessageGapReceiver,
     context: &TypedIngressContext,
+    idle: &mut super::summary::IdlePolls,
 ) -> Result<(), DiscordRuntimeError> {
     let targets = match history_poll_targets(
         context.mirror_db(),
@@ -95,6 +96,7 @@ pub(super) async fn run_periodic(
                 .map(crate::agy::routing::AgyRouting::ownership),
         );
         match run_begun_history_poll_cycle(state, target.channel_id, cycle, &mut io).await {
+            Ok(outcome) if idle.record(outcome, tokio::time::Instant::now()) => {}
             Ok(outcome) => eprintln!(
                 "discord_history_poll channel={} source={} phase={:?} fetched={} processed={}",
                 target.channel_id,
