@@ -241,7 +241,13 @@ impl<B: TurnBackend> QueueCoordinator<B> {
             resident.as_deref(),
         )?;
         match running {
-            Some(job) => Ok(Some(job)),
+            Some(job) => {
+                // Late-start stop binding commits with the running attempt.
+                if resident.is_some() {
+                    self.notify_stop_ready();
+                }
+                Ok(Some(job))
+            }
             None => Err(QueueRunnerError::AttemptClaimLost {
                 job_id: job.job_id,
                 observed_turn_id: Some(turn_id),

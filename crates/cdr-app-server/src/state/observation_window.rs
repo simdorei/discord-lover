@@ -52,6 +52,9 @@ impl RuntimeState {
             events: Vec::new(),
         };
         let mut used = 0;
+        if begin > upper {
+            return Ok(page);
+        }
         for (offset, notification) in self.notifications.iter().enumerate() {
             let sequence = first + offset as u64;
             if sequence < begin {
@@ -79,6 +82,12 @@ impl RuntimeState {
         }
         Ok(page)
     }
+    pub(crate) fn observation_prefix_current(&self, through: u64) -> bool {
+        !self.notification_sequence_exhausted
+            && !self.idle_observation_gap
+            && self.notification_revision == through
+            && self.idle_ledger_revision == Some(through)
+    }
     pub(crate) fn certify_observation_prefix(&mut self, through: u64) -> bool {
         if self.notification_sequence_exhausted || through > self.notification_revision {
             return false;
@@ -97,6 +106,20 @@ mod tests {
             method: "fixture/no-effect".into(),
             params: json!({"threadId":"A"}),
         }
+    }
+    #[test]
+    fn scheduling_hint_requires_a_current_clean_ledger() {
+        let mut s = RuntimeState::default();
+        assert!(!s.observation_prefix_current(0));
+        assert!(s.certify_observation_prefix(0));
+        assert!(s.observation_prefix_current(0));
+        s.record_notification(event());
+        assert!(!s.observation_prefix_current(0));
+        assert!(!s.observation_prefix_current(1));
+        assert!(s.certify_observation_prefix(1));
+        assert!(s.observation_prefix_current(1));
+        s.idle_observation_gap = true;
+        assert!(!s.observation_prefix_current(1));
     }
     #[test]
     fn identical_payload_occurrences_keep_original_sequence_and_fixed_upper() {

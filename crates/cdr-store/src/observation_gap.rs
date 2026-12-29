@@ -6,10 +6,12 @@ use std::path::Path;
 
 mod ledger;
 mod proof;
+mod retained;
 mod schema;
 pub(crate) use ledger::scope_verified_in;
 pub use ledger::{activate, discover, mark_unknown, next, scope_verified};
 pub use proof::{Effect, certify, finish_page};
+pub use retained::{RetainedPage, WindowPoll, finish_retained, poll_retained};
 pub(crate) use schema::{migrate_schema, schema_current};
 #[cfg(test)]
 mod review_tests;

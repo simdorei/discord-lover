@@ -18,6 +18,7 @@ struct State {
 pub(crate) struct TargetGate {
     state: Mutex<State>,
     observation_gap: AtomicU64,
+    changes: std::sync::OnceLock<tokio::sync::watch::Sender<u64>>,
 }
 
 pub(crate) enum MutationAdmission {
@@ -121,7 +122,20 @@ impl TargetGate {
             .remove(thread);
     }
 
+    pub(crate) fn observation_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes
+            .get_or_init(|| tokio::sync::watch::channel(0).0)
+            .subscribe()
+    }
+
     pub(crate) fn mark_gap(&self) {
+        self.hold_gap();
+        if let Some(changes) = self.changes.get() {
+            changes.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+
+    pub(crate) fn hold_gap(&self) {
         let _ = self
             .observation_gap
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {

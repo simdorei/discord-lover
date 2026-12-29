@@ -38,6 +38,7 @@ async fn unknown_store_failure_keeps_optional_hold(failure: &str) {
             &s,
             event.sequence,
             event.notification.as_ref().unwrap(),
+            || false,
         )
         .unwrap();
     }
@@ -226,7 +227,15 @@ async fn patch06_required_journal_abort_recovers_retained_source_without_rpc_or_
     .unwrap();
     let mut rejected = 0;
     for e in &page.events {
-        if certify_event(&f.worker, &s, e.sequence, e.notification.as_ref().unwrap()).is_err() {
+        if certify_event(
+            &f.worker,
+            &s,
+            e.sequence,
+            e.notification.as_ref().unwrap(),
+            || false,
+        )
+        .is_err()
+        {
             rejected += 1;
         }
     }
@@ -416,5 +425,78 @@ async fn patch06_cancelled_page_does_not_certify_or_rejournal() {
     assert_eq!(count, 0);
     assert!(!store::scope_verified(&f.db, &s, 1).unwrap());
     assert_eq!(before, f.rpcs());
+    f.worker.server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn advancing_discovery_after_head_still_replays_in_the_same_pass() {
+    let f = Fixture::new(Arc::new(twilight_http::Client::new("fixture".into()))).await;
+    f.seed();
+    let target = scope(&f.worker).unwrap();
+    let stale = super::polling::head(&f.worker, &target).unwrap();
+    assert_eq!(stale.source_upper, 0);
+    f.emit("test/active-turn").await;
+    let fresh = super::polling::head(&f.worker, &target).unwrap();
+    discover(&f.worker, &target, &fresh).unwrap();
+    assert!(!store::scope_verified(&f.db, &target, 1).unwrap());
+    let rpc = f.rpcs();
+    super::polling::poll(&f.worker, &target, &AtomicBool::new(false), stale, None).unwrap();
+    assert!(store::scope_verified(&f.db, &target, 1).unwrap());
+    assert_eq!(rpc, f.rpcs());
+    f.worker.server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn already_proved_source_still_synchronizes_memory_and_rejects_replaced_scope() {
+    let f = Fixture::new(Arc::new(twilight_http::Client::new("fixture".into()))).await;
+    let target = scope(&f.worker).unwrap();
+    let generation = f.worker.server.generation();
+    let cancelled = AtomicBool::new(false);
+    assert_eq!(
+        f.worker
+            .server
+            .current_observation_epoch(generation, 0)
+            .unwrap(),
+        None
+    );
+    let mut window = super::polling::head(&f.worker, &target).unwrap();
+    window.owner_id.push('x');
+    assert!(super::polling::poll(&f.worker, &target, &cancelled, window, None).is_err());
+    reconcile(&f.worker, &target, &cancelled).unwrap();
+    assert!(
+        f.worker
+            .server
+            .current_observation_epoch(generation, 0)
+            .unwrap()
+            .is_some()
+    );
+    let mut intake = f.worker.server.observation_changes();
+    let mut reconciliation = f.worker.server.observation_changes();
+    f.worker.server.mark_source_observation_gap(generation);
+    assert_eq!(
+        *intake.borrow_and_update(),
+        *reconciliation.borrow_and_update()
+    );
+    assert_ne!(*intake.borrow(), 0);
+    assert_eq!(
+        f.worker
+            .server
+            .current_observation_epoch(generation, 0)
+            .unwrap(),
+        None
+    );
+    reconcile(&f.worker, &target, &cancelled).unwrap();
+    assert!(
+        f.worker
+            .server
+            .current_observation_epoch(generation, 0)
+            .unwrap()
+            .is_some()
+    );
+    Connection::open(&f.db)
+        .unwrap()
+        .execute("UPDATE cdr_observation_streams SET active=0", [])
+        .unwrap();
+    assert!(reconcile(&f.worker, &target, &cancelled).is_err());
     f.worker.server.close().await.unwrap();
 }

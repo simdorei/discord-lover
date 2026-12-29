@@ -37,6 +37,7 @@ impl<B: TurnBackend> ActionExecutor<B> {
                 },
             )?;
             if let Some(receipt) = receipt {
+                self.queue.notify_stop_ready();
                 return Ok(immediate(format!(
                     "Stop accepted for {}.\noperation_id: {}\nExecution end is not confirmed; the original turn will be checked separately. Original requests will not be replayed automatically.",
                     binding.target, receipt.operation_id

@@ -141,6 +141,7 @@ async fn patch06_review_p2_delayed_actual_source_page_does_not_create_unknown_ho
             &scope,
             original.sequence,
             original.notification.as_ref().unwrap(),
+            || false,
         )
         .unwrap();
     }
@@ -165,7 +166,8 @@ async fn patch06_review_p2_delayed_actual_source_page_does_not_create_unknown_ho
     assert_eq!(newer.source_upper, 101);
     let (sender, _pending) = mpsc::channel(8);
     let budget = Arc::new(Semaphore::new(super::super::scheduler::lanes::EVENT_BYTES));
-    assert!(process_page(&f.worker, &scope, &older, &sender, &budget).await);
+    let (_stop, shutdown) = watch::channel(false);
+    assert!(process_page(&f.worker, &scope, &older, &sender, &budget, &shutdown).await);
     let db = Connection::open(&f.db).unwrap();
     assert_discovery_prefix(&db);
     let (last,proof):(i64,String)=db.query_row(
@@ -260,4 +262,42 @@ async fn patch06_review_p3_source_activation_does_not_block_async_progress_on_db
         heartbeat < Duration::from_secs(1),
         "source activation blocked the async executor behind an unrelated DB writer for {heartbeat:?}"
     );
+}
+
+#[tokio::test]
+async fn invalid_source_window_immediately_revokes_the_verified_prefix() {
+    let f = Fixture::new().await;
+    let target = super::gap::scope(&f.worker).unwrap();
+    let server = &f.worker.server;
+    let generation = server.generation();
+    assert!(
+        server
+            .reconcile_idle_observation_prefix(generation, 0)
+            .unwrap()
+    );
+    assert!(
+        server
+            .current_observation_epoch(generation, 0)
+            .unwrap()
+            .is_some()
+    );
+    let mut window = server.observation_window(generation, 0, None).unwrap();
+    window.owner_id.push('x');
+    assert!(!super::valid_window(&f.worker, &target, &window));
+    assert!(
+        server
+            .current_observation_epoch(generation, 0)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!store::scope_verified(&f.db, &target, 0).unwrap());
+    assert!(
+        !server
+            .reconcile_idle_observation_prefix(generation, 0)
+            .unwrap()
+    );
+    window.owner_id = target.owner_id.clone();
+    window.source_upper = i64::MAX.unsigned_abs();
+    assert!(!super::valid_window(&f.worker, &target, &window));
+    server.close().await.unwrap();
 }

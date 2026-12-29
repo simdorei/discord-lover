@@ -20,6 +20,8 @@ pub(super) async fn observe(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut current: Option<Scope> = None;
     let mut forwarded = 0;
+    let mut signals = worker.server.observation_changes();
+    let mut discovered = None;
     loop {
         tokio::select! {
             biased;
@@ -38,6 +40,8 @@ pub(super) async fn observe(
                 Err(broadcast::error::RecvError::Closed)=>return,
             }
         }
+        let version = *signals.borrow_and_update();
+        let previous = discovered.take();
         let scope = match gap::scope(&worker) {
             Ok(s) => s,
             Err(e) => {
@@ -66,10 +70,28 @@ pub(super) async fn observe(
                     continue;
                 }
             };
-        if !process_page(&worker, &scope, &page, &sender, &budget).await {
+        if *shutdown.borrow() {
+            return;
+        }
+        if !valid_window(&worker, &scope, &page) {
+            continue;
+        }
+        if page.events.is_empty()
+            && forwarded == page.source_upper
+            && previous
+                .as_ref()
+                .is_some_and(|(s, u, v)| s == &scope && *u == page.source_upper && *v == version)
+        {
+            discovered = previous;
+            continue;
+        }
+        if !process_page(&worker, &scope, &page, &sender, &budget, &shutdown).await {
             continue;
         }
         forwarded = page.scanned_through;
+        if !signals.has_changed().unwrap_or(true) {
+            discovered = Some((scope, page.source_upper, version));
+        }
         tokio::task::yield_now().await;
     }
 }
@@ -77,28 +99,47 @@ async fn activate(
     worker: &Arc<CompletionWorker>,
     scope: &Scope,
 ) -> Result<(), super::CompletionWorkerError> {
-    let path = worker.queue.db_path().to_owned();
+    let owned = Arc::clone(worker);
     let scope = scope.clone();
-    tokio::task::spawn_blocking(move || cdr_store::observation_gap::activate(&path, &scope))
-        .await
-        .map_err(|error| {
-            super::CompletionWorkerError::Held(format!(
-                "observation activation worker failed: {error}"
-            ))
-        })??;
+    tokio::task::spawn_blocking(move || {
+        gap::check_scope(&owned, &scope)?;
+        cdr_store::observation_gap::activate(owned.queue.db_path(), &scope)?;
+        Ok::<_, super::CompletionWorkerError>(())
+    })
+    .await
+    .map_err(|error| {
+        super::CompletionWorkerError::Held(format!("observation activation worker failed: {error}"))
+    })??;
     Ok(())
 }
+fn valid_window(worker: &CompletionWorker, scope: &Scope, page: &ObservationWindow) -> bool {
+    if let Err(error) = gap::check_window(worker, scope, page) {
+        worker.server.mark_idle_observation_gap();
+        CompletionWorker::report(Err(error));
+        return false;
+    }
+    true
+}
+
 async fn process_page(
     worker: &Arc<CompletionWorker>,
     scope: &Scope,
     page: &ObservationWindow,
     sender: &mpsc::Sender<Envelope>,
     budget: &Arc<Semaphore>,
+    shutdown: &watch::Receiver<bool>,
 ) -> bool {
+    if *shutdown.borrow() || !valid_window(worker, scope, page) {
+        return false;
+    }
+    let stop = shutdown.clone();
     let owned = Arc::clone(worker);
     let owned_scope = scope.clone();
     let upper = page.source_upper;
     let saved = tokio::task::spawn_blocking(move || {
+        if *stop.borrow() || gap::check_scope(&owned, &owned_scope).is_err() {
+            return Ok(());
+        }
         cdr_store::observation_gap::discover(
             owned.queue.db_path(),
             &owned_scope,
@@ -107,6 +148,9 @@ async fn process_page(
         )
     })
     .await;
+    if *shutdown.borrow() || gap::check_scope(worker, scope).is_err() {
+        return false;
+    }
     if !matches!(saved, Ok(Ok(()))) {
         worker.server.mark_idle_observation_gap();
         eprintln!("observation_intent_store_error result={saved:?}");
@@ -122,6 +166,9 @@ async fn process_page(
         worker.server.mark_source_observation_gap(page.generation);
     }
     for original in &page.events {
+        if *shutdown.borrow() || gap::check_scope(worker, scope).is_err() {
+            return false;
+        }
         let Some(notification) = original.notification.clone() else {
             worker.server.mark_source_observation_gap(page.generation);
             continue;
@@ -135,11 +182,12 @@ async fn process_page(
                 .stop(page.generation, &completion.thread_id, &completion.turn_id);
         }
         let owned = Arc::clone(worker);
-        let scope = scope.clone();
+        let target = scope.clone();
+        let stop = shutdown.clone();
         let observed = notification.clone();
         let seq = original.sequence;
         match tokio::task::spawn_blocking(move || {
-            gap::certify_event(&owned, &scope, seq, &observed)
+            gap::certify_event(&owned, &target, seq, &observed, || *stop.borrow())
         })
         .await
         {
@@ -160,6 +208,9 @@ async fn process_page(
             generation: page.generation,
             notification,
         };
+        if *shutdown.borrow() || gap::check_scope(worker, scope).is_err() {
+            return false;
+        }
         send(worker, sender, budget, event);
     }
     true

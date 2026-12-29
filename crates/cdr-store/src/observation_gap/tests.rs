@@ -1,4 +1,5 @@
 use super::*;
+mod retained_tests;
 fn setup() -> (tempfile::TempDir, std::path::PathBuf, Scope) {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("db.sqlite");

@@ -143,132 +143,83 @@ fn question_effects(params: &serde_json::Value) -> Result<Vec<Effect>, Completio
         })
         .collect()
 }
-pub(super) fn certify_event(
+pub(super) fn check_scope(
     worker: &CompletionWorker,
-    scope: &Scope,
-    seq: u64,
-    n: &Notification,
+    target: &Scope,
 ) -> Result<(), CompletionWorkerError> {
-    if scope.owner_id != worker.server.instance_id()
-        || sequence(worker.server.generation())? != scope.generation
+    if worker.server.instance_id() != target.owner_id
+        || sequence(worker.server.generation())? != target.generation
     {
         return Err(CompletionWorkerError::Held(
             "original observation scope changed".into(),
         ));
     }
-    let effects = journal_effects(worker, scope, n)?;
-    if sequence(worker.server.generation())? != scope.generation {
-        return Err(CompletionWorkerError::Held(
-            "observation generation changed during journal".into(),
-        ));
-    }
-    let _ = store::certify(worker.queue.db_path(), scope, sequence(seq)?, &effects)?;
     Ok(())
 }
-pub(super) fn discover(
+
+pub(super) fn check_window(
     worker: &CompletionWorker,
-    scope: &Scope,
+    target: &Scope,
     page: &ObservationWindow,
 ) -> Result<(), CompletionWorkerError> {
-    if page.owner_id != scope.owner_id || sequence(page.generation)? != scope.generation {
+    check_scope(worker, target)?;
+    let upper = sequence(page.source_upper)?;
+    if page.owner_id != target.owner_id
+        || sequence(page.generation)? != target.generation
+        || upper == i64::MAX
+        || !(1..=upper + 1).contains(&sequence(page.first_available)?)
+        || page.upper > page.source_upper
+    {
         return Err(CompletionWorkerError::Held(
-            "different original observation stream".into(),
+            "different or invalid original observation stream".into(),
         ));
     }
-    store::discover(worker.queue.db_path(), scope, sequence(page.source_upper)?)?;
     Ok(())
 }
+
+pub(super) fn certify_event(
+    worker: &CompletionWorker,
+    target: &Scope,
+    seq: u64,
+    n: &Notification,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), CompletionWorkerError> {
+    check_scope(worker, target)?;
+    if cancelled() {
+        return Ok(());
+    }
+    let effects = journal_effects(worker, target, n)?;
+    check_scope(worker, target)?;
+    if cancelled() {
+        return Ok(());
+    }
+    let _ = store::certify(worker.queue.db_path(), target, sequence(seq)?, &effects)?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn discover(
+    worker: &CompletionWorker,
+    target: &Scope,
+    page: &ObservationWindow,
+) -> Result<(), CompletionWorkerError> {
+    check_window(worker, target, page)?;
+    store::discover(worker.queue.db_path(), target, sequence(page.source_upper)?)?;
+    Ok(())
+}
+
+mod polling;
+pub(super) use polling::run;
+
+#[cfg(test)]
 fn reconcile(
     worker: &CompletionWorker,
-    scope: &Scope,
+    target: &Scope,
     cancelled: &AtomicBool,
 ) -> Result<(), CompletionWorkerError> {
-    if cancelled.load(Ordering::Acquire) {
-        return Ok(());
-    }
-    let generation = u64::try_from(scope.generation)
-        .map_err(|_| crate::queue_runner::QueueRunnerError::IntegerRange)?;
-    let head = worker.server.observation_window(generation, 0, Some(0))?;
-    discover(worker, scope, &head)?;
-    if let Some(gap) = store::next(worker.queue.db_path(), scope)? {
-        let page = worker.server.observation_window(
-            generation,
-            u64::try_from(gap.cursor)
-                .map_err(|_| crate::queue_runner::QueueRunnerError::IntegerRange)?,
-            Some(
-                u64::try_from(gap.last)
-                    .map_err(|_| crate::queue_runner::QueueRunnerError::IntegerRange)?,
-            ),
-        )?;
-        for original in &page.events {
-            if cancelled.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            if gap.contains_verified(sequence(original.sequence)?) {
-                continue;
-            }
-            if let Some(n) = &original.notification {
-                CompletionWorker::report(certify_event(worker, scope, original.sequence, n));
-            }
-        }
-        // A proof writer may have changed this exact revision. Retry the next
-        // bounded pass rather than acknowledging a stale claim.
-        if !cancelled.load(Ordering::Acquire)
-            && worker.server.generation() == generation
-            && page.scanned_through > u64::try_from(gap.cursor).unwrap_or(u64::MAX)
-        {
-            let _ = store::finish_page(
-                worker.queue.db_path(),
-                &gap,
-                sequence(page.scanned_through)?,
-            )?;
-        }
-    }
-    if cancelled.load(Ordering::Acquire) {
-        return Ok(());
-    }
-    let latest = worker.server.observation_window(generation, 0, Some(0))?;
-    if store::scope_verified(
-        worker.queue.db_path(),
-        scope,
-        sequence(latest.source_upper)?,
-    )? {
-        let _ = worker
-            .server
-            .reconcile_idle_observation_prefix(generation, latest.source_upper)?;
+    if !cancelled.load(Ordering::Acquire) {
+        let head = polling::head(worker, target)?;
+        polling::poll(worker, target, cancelled, head, None)?;
     }
     Ok(())
-}
-pub(super) async fn run(worker: Arc<CompletionWorker>, mut shutdown: watch::Receiver<bool>) {
-    if !worker.server.observation_tracking_enabled() {
-        return;
-    }
-    let mut interval = tokio::time::interval(Duration::from_millis(250));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut current = None;
-    loop {
-        tokio::select! {
-            biased;
-            changed=shutdown.changed()=>{if changed.is_err() || *shutdown.borrow(){return;}},
-            _=interval.tick()=>{
-                if *shutdown.borrow(){return;}
-                let target=match scope(&worker){Ok(s)=>s,Err(e)=>{CompletionWorker::report(Err(e));continue;}};
-                let activate=current.as_ref()!=Some(&target);
-                let owned=Arc::clone(&worker);
-                let target_copy=target.clone();
-                let cancelled=Arc::new(AtomicBool::new(false));
-                let _cancel_page=CancelPage(Arc::clone(&cancelled));
-                let result=tokio::task::spawn_blocking(move|| {
-                    if cancelled.load(Ordering::Acquire) {return Ok(());}
-                    if activate {store::activate(owned.queue.db_path(),&target_copy)?;}
-                    reconcile(&owned,&target_copy,&cancelled)
-                }).await;
-                match result {
-                    Ok(Ok(()))=>current=Some(target),
-                    Ok(Err(error))=>{worker.server.mark_idle_observation_gap();CompletionWorker::report(Err(error));},
-                    Err(error)=>{worker.server.mark_idle_observation_gap();eprintln!("observation_reconcile_join_error error={error}");},
-                }
-            }
-        }
-    }
 }

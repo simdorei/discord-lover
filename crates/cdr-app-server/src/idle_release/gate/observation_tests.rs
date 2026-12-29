@@ -31,10 +31,17 @@ fn new_gap_epoch_cannot_be_cleared_by_an_older_proof() {
 #[test]
 fn exhausted_gap_epoch_remains_dirty_without_aba() {
     let gate = TargetGate::default();
+    let mut intake = gate.observation_changes();
+    let mut reconcile = gate.observation_changes();
     gate.observation_gap.store(u64::MAX - 1, Ordering::Release);
     gate.mark_gap();
+    assert_eq!(*intake.borrow_and_update(), 1);
     assert_eq!(gate.gap_epoch(), u64::MAX);
     gate.mark_gap();
+    assert_eq!(*intake.borrow_and_update(), 2);
+    assert_eq!(*reconcile.borrow_and_update(), 2);
+    gate.hold_gap();
+    assert!(!reconcile.has_changed().unwrap());
     assert!(!gate.clear_gap(u64::MAX));
     assert!(!gate.observations_verified());
 }
